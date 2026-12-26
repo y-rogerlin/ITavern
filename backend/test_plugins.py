@@ -159,6 +159,9 @@ def running_server(root: pathlib.Path, *, catalog: pathlib.Path | None = None):
         yield Api(port), server, root / "data", root / "plugins", catalog if catalog is not None else root / "catalog"
     finally:
         server.shutdown()
+        manager = getattr(server, "plugin_manager", None)
+        if manager is not None:
+            manager.shutdown()
         server.server_close()
         thread.join(timeout=5)
 
@@ -619,7 +622,8 @@ class PluginHttpTests(unittest.TestCase):
 
     def test_failed_activation_rolls_back_install(self):
         source = self.tmp / "broken-source"
-        shutil.copytree(ROOT / "plugins" / "stage" / "backend", source / "backend")
+        # Testing source faults must compile from the intentionally broken .py, never reuse copied bytecode.
+        shutil.copytree(ROOT / "plugins" / "stage" / "backend", source / "backend", ignore=shutil.ignore_patterns("__pycache__", "*.pyc"))
         service_file = source / "backend" / "stage" / "service.py"
         service_file.write_text(service_file.read_text(encoding="utf-8") + "\nthis is not valid python !!!\n", encoding="utf-8")
         broken_raw = make_stage_package(source_dir=source)

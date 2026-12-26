@@ -1094,6 +1094,15 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | Non
     PLUGIN_MANAGER = manager
     server.plugin_manager = manager  # type: ignore[attr-defined]
     server.stage = None  # type: ignore[attr-defined]
+    raw_server_close = server.server_close
+
+    def close_server_and_plugins():
+        try:
+            manager.shutdown()
+        finally:
+            raw_server_close()
+
+    server.server_close = close_server_and_plugins  # type: ignore[method-assign]
     try:
         manager.initialize()
     except Exception:
