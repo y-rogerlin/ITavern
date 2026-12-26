@@ -78,7 +78,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Content-Type-Options", "nosniff")
         self.send_header("Referrer-Policy", "no-referrer")
         self.send_header("X-Frame-Options", "SAMEORIGIN")
-        self.send_header("Permissions-Policy", "camera=(), microphone=(), geolocation=()")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
         if getattr(self.server, "tls_enabled", False):
             self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
         for k, v in (extra or {}).items():
@@ -298,9 +298,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "3.2.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.0.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "3.2.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.0.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -333,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "3.2.0"
+                data["version"] = "1.0.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return

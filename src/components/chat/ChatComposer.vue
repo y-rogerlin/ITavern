@@ -349,4 +349,11 @@ onBeforeUnmount(() => {
 @keyframes vComposerRecPulse{0%{box-shadow:0 0 0 0 rgba(229,126,112,.5)}70%{box-shadow:0 0 0 5px rgba(229,126,112,0)}100%{box-shadow:0 0 0 0 rgba(229,126,112,0)}}
 @keyframes vComposerMicPulse{0%,100%{box-shadow:0 0 0 0 rgba(225,138,128,0)}50%{box-shadow:0 0 0 3px rgba(225,138,128,.14)}}
 @media(max-width:640px){.v-voice-chip{font-size:10px}.v-composer-media-tools{padding-left:2px}}
+@media(max-width:760px){
+  .v-composer-icon-btn{width:44px;height:44px;border-radius:10px}
+  .v-composer-media-tools{gap:2px;padding-left:4px}
+  .v-composer-textarea{font-size:16px;line-height:1.6}
+  .v-author-note .input{height:44px;font-size:16px}
+  .v-voice-chip-action{min-height:32px;padding:3px 10px}
+}
 </style>

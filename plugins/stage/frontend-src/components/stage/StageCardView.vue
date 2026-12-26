@@ -350,6 +350,20 @@ onBeforeUnmount(() => {
     </aside>
 
     <section class="v-card-main">
+      <nav class="v-card-mobile-nav" aria-label="剧情导航" data-testid="card-mobile-nav">
+        <div class="v-card-mobile-actions">
+          <button class="v-card-mobile-btn is-primary" type="button" data-action="card-mobile-new" @click="openWizard"><span aria-hidden="true">＋</span>新建剧情</button>
+          <button class="v-card-mobile-btn" :class="{ 'is-active': panel === 'cast' }" type="button" data-action="card-mobile-cast" :aria-pressed="panel === 'cast'" :aria-label="panel === 'cast' ? '返回剧情' : '管理角色'" @click="panel === 'cast' ? (panel = 'show') : goCast()">{{ panel === 'cast' ? '剧情' : '角色' }}</button>
+          <button class="v-card-mobile-btn" :class="{ 'is-active': app.settingsOpen }" type="button" data-action="card-mobile-settings" :aria-pressed="app.settingsOpen" @click="openSettings">设置</button>
+        </div>
+        <div class="v-card-mobile-sessions" role="group" aria-label="剧情记录">
+          <button
+            v-for="s in show.sessions" :key="'mobile-' + s.id" class="v-card-mobile-session" :class="{ active: s.id === show.activeId }"
+            type="button" :data-mobile-session="s.id" :aria-current="s.id === show.activeId ? 'true' : undefined" @click="choose(s.id)"
+          ><i :class="'is-' + s.status" aria-hidden="true"></i><span>{{ displayStoryTitle(s.title) || '未命名剧情' }}</span></button>
+          <span v-if="!show.sessions.length" class="v-card-mobile-empty">暂无剧情记录</span>
+        </div>
+      </nav>
       <StageCastView v-if="panel === 'cast'" @back="panel = 'show'" />
       <div v-else-if="!active" class="v-card-landing">
         <div class="v-card-landing-mist" aria-hidden="true"></div>
@@ -613,6 +627,53 @@ onBeforeUnmount(() => {
 .v-bg-file{display:none}
 .v-bg-footer{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:13px 23px;border-top:1px solid rgba(255,235,215,.07);background:rgba(16,17,19,.27)}
 .v-bg-footer .v-card-dialog-hint{margin-right:auto}.v-bg-footer .v-card-ctl.is-danger{margin-right:0;border-color:rgba(225,138,128,.24);color:#e4b2a8}.v-bg-footer .v-card-ctl:disabled,.v-bg-footer .v-card-send:disabled{opacity:.5;cursor:wait}
+
+/* Phone navigation mirrors the desktop aside so every story action stays reachable inside the iframe. */
+.v-card-mobile-nav{display:none}
+@media(max-width:760px){
+  .v-card-mobile-nav{display:flex;flex:none;flex-direction:column;gap:6px;min-width:0;padding:8px 10px 7px;background:linear-gradient(180deg,#1d1b19,#16181b);border-bottom:1px solid rgba(255,235,215,.085);position:relative;z-index:22}
+  .v-card-stage.has-custom-bg .v-card-mobile-nav{background:linear-gradient(180deg,rgba(22,24,27,.96),rgba(17,19,22,.9))}
+  .v-card-mobile-actions{display:flex;align-items:stretch;gap:6px;min-width:0}
+  .v-card-mobile-btn{display:inline-flex;align-items:center;justify-content:center;gap:4px;flex:1 1 0;min-width:0;min-height:44px;padding:0 8px;border:1px solid rgba(255,233,210,.15);border-radius:10px;background:rgba(255,255,255,.035);color:#dccfbd;font:500 12px/1.2 var(--font-ui);letter-spacing:.02em;white-space:nowrap;cursor:pointer;touch-action:manipulation;transition:border-color .15s ease,background .15s ease,color .15s ease}
+  .v-card-mobile-btn:hover{border-color:rgba(226,149,96,.48);background:rgba(218,112,44,.09);color:#ffe0c3}
+  .v-card-mobile-btn.is-primary{border-color:rgba(226,137,84,.55);background:linear-gradient(135deg,#d97d4b,#b65d35);color:#21150f;font-weight:600}
+  .v-card-mobile-btn.is-primary:hover{background:linear-gradient(135deg,#ec9563,#cd7046);color:#17100b}
+  .v-card-mobile-btn.is-active{border-color:rgba(226,149,96,.55);background:rgba(218,112,44,.17);color:#ffe2c6}
+  .v-card-mobile-btn:focus-visible{outline:2px solid rgba(232,161,108,.78);outline-offset:2px}
+  .v-card-mobile-sessions{display:flex;align-items:center;gap:6px;min-width:0;min-height:46px;overflow-x:auto;overflow-y:hidden;overscroll-behavior:contain;-webkit-overflow-scrolling:touch;scrollbar-width:none;padding:1px 0}
+  .v-card-mobile-sessions::-webkit-scrollbar{display:none}
+  .v-card-mobile-session{display:inline-flex;align-items:center;gap:6px;flex:0 0 auto;min-width:0;max-width:min(220px,68vw);min-height:44px;padding:0 12px;border:1px solid rgba(255,233,210,.11);border-radius:999px;background:rgba(255,255,255,.025);color:#cbbdaa;font:500 11.5px/1.3 var(--font-ui);white-space:nowrap;text-align:left;cursor:pointer;touch-action:manipulation}
+  .v-card-mobile-session>i{flex:none;width:6px;height:6px;border-radius:50%;background:#77706a}
+  .v-card-mobile-session>i.is-running{background:#e99a61;box-shadow:0 0 8px rgba(233,154,97,.7)}
+  .v-card-mobile-session>i.is-waiting_player{background:#84ad98}
+  .v-card-mobile-session>i.is-error{background:#df786d}
+  .v-card-mobile-session>i.is-paused,.v-card-mobile-session>i.is-exhausted{background:#c9a66b}
+  .v-card-mobile-session>span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .v-card-mobile-session.active{border-color:rgba(218,112,44,.44);background:rgba(218,112,44,.15);color:#ffe0c3}
+  .v-card-mobile-session:focus-visible{outline:2px solid rgba(232,161,108,.78);outline-offset:2px}
+  .v-card-mobile-empty{display:inline-flex;align-items:center;min-height:44px;padding:0 3px;color:#948677;font-size:11px;white-space:nowrap}
+
+  .v-card-head.v-card-topbar{flex-direction:row}
+  .v-card-deck{justify-content:flex-start}
+  .v-card-composer-tools{flex-direction:row;align-items:center;flex-wrap:nowrap;justify-content:flex-start;gap:8px;width:100%;max-width:100%;overflow-x:auto;overflow-y:hidden;overscroll-behavior:contain;scrollbar-width:none;padding:1px 0}
+  .v-card-composer-tools::-webkit-scrollbar{display:none}
+  .v-card-run-controls{flex:none;flex-wrap:nowrap}
+  .v-card-composer-meta{flex:none;margin-left:0;flex-wrap:nowrap}
+  .v-card-composer-hint{display:none}
+  .v-card-topbar-btn{height:44px;min-width:44px;padding:0 9px;font-size:11px}
+  .v-card-send{height:44px;min-height:44px;padding:0 12px;font-size:11px}
+  .v-card-ctl{min-height:44px}
+  .v-card-textbtn{min-height:44px;padding:0 14px}
+  .v-card-link{display:inline-flex;align-items:center;min-height:44px;padding:0 6px}
+  .v-card-delete-text{min-height:44px;padding:0 8px;font-size:11px}
+  .v-card-dialog>header .v-card-dialog-close{width:44px;height:44px}
+  .v-card-composer{padding-bottom:calc(11px + env(safe-area-inset-bottom,0px))}
+  .v-card-composer textarea,.v-card-world-search input,.v-card-form-grid input,.v-card-scene-desc-field textarea{font-size:16px}
+  .v-card-world-search{height:44px}
+  .v-card-world-search button{width:36px;height:36px}
+  .v-card-form-grid input{height:44px;padding:8px 10px}
+  .v-card-scene-desc-field textarea{min-height:72px;padding:8px 10px}
+}
 </style>
 
 <style>

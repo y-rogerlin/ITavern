@@ -877,4 +877,18 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 @keyframes vPlDrawerUp { from { transform: translateY(34px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
 @keyframes vPlSyncbar { from { transform: translateX(-110%); } to { transform: translateX(310%); } }
 @media (max-width: 680px) { .v-pl-drawer-head, .v-pl-panel-tabs { padding-left: 14px; padding-right: 14px; } .v-pl-panel-tab { padding: 9px 10px; gap: 7px; } .v-pl-panel-tab small { display: none; } .v-plugins-view.v-plugin-bottom-drawer { width: 100%; border-left: 0; border-right: 0; border-radius: 15px 15px 0 0; } }
+
+/* Mobile touch targets and inset-safe bottom sheet; desktop sizing stays untouched. */
+.v-plugins-view.v-plugin-bottom-drawer { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+@media (max-width: 760px) {
+  .v-pl-drawer-close { width: 44px; height: 44px; }
+  .v-pl-panel-tab { min-height: 44px; }
+  .v-plugins-view .btn { min-height: 44px; }
+  .v-pl-actions .btn { height: auto; }
+  .v-pl-switch { width: 44px; height: 44px; margin-top: 0; }
+  .v-pl-file { min-height: 44px; font-size: 16px; }
+  .v-st-field input { height: 44px; font-size: 16px; }
+  .v-st-install-btn { height: 44px; }
+  .v-st-warnings summary { display: inline-flex; align-items: center; min-height: 44px; }
+}
 </style>

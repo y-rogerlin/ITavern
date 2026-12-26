@@ -99,8 +99,9 @@ async function doReset() {
               <div><span>原始上传</span><strong>保存在 data/uploads，未暴露管理界面</strong></div>
             </div>
             <div class="inline-alert"><strong>{{ app.authRequired ? '登录门已开启' : '登录门已关闭' }}</strong><p>{{ app.authRequired ? '页面、静态资源与 API 均需登录后访问；当前仍是 HTTP，退出登录请访问 /logout。' : '当前访问者无需登录即可打开页面并调用 API；请勿在公网填写重要 Key。' }}</p></div>
+            <div class="settings-hint"><strong>导出仅覆盖可移植配置（模型、预设、配置），不是整库备份。</strong> 会话、消息、上传、插件数据及主密钥不在此 JSON 中；完整备份请按 docs/DEPLOYMENT.md 处理，且主密钥必须单独保管。</div>
             <div class="settings-actions">
-              <button class="btn btn-primary btn-sm" type="button" :disabled="exporting" data-action="export-state" @click="exportState">{{ exporting ? '导出中…' : '导出当前数据 JSON' }}</button>
+              <button class="btn btn-primary btn-sm" type="button" :disabled="exporting" data-action="export-state" @click="exportState">{{ exporting ? '导出中…' : '导出配置 JSON' }}</button>
               <button class="btn btn-secondary btn-sm" type="button" :disabled="importing" data-action="import-state" @click="importInput?.click()">{{ importing ? '导入中…' : '导入数据 JSON' }}</button>
               <input ref="importInput" type="file" accept="application/json,.json" hidden @change="importState" />
               <button class="btn btn-secondary btn-sm btn-delete" type="button" @click="confirmReset = true">重置为空状态</button>

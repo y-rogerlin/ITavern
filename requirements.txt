@@ -1,5 +1,6 @@
-# ITavern Python runtime dependencies
-# Classic chat + normalized SQLite backend use the stdlib only; Stage mode adds async upstream streaming/cancellation.
-aiohttp>=3.9,<4
-# Encryption at rest for provider/preset credentials (backend/security.py). AES-256-GCM via cryptography.
+# ITavern Python runtime dependencies (Python 3.10+).
+# The core backend imports cryptography at startup for AES-256-GCM encryption at rest of provider/preset credentials.
 cryptography>=42,<52
+# The optional Stage plugin uses aiohttp for asynchronous model requests, streaming and cancellation.
+# Install this requirements file as-is to make both the core and the Stage plugin runnable.
+aiohttp>=3.9,<4

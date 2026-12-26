@@ -224,6 +224,9 @@ class AuthGate:
         if not self.enabled:
             handler._error_json(404, "当前未启用登录门")
             return
+        if not self._same_origin(handler):
+            handler._error_json(403, "跨站请求已拒绝")
+            return
         ip = handler.client_address[0]
         now = time.time()
         wait = 0
@@ -247,16 +250,27 @@ class AuthGate:
         username = fields.get("username", [""])[0]
         password = fields.get("password", [""])[0]
         next_path = _safe_next(fields.get("next", ["/"])[0])
+        # Keep verification and the resulting session/failure update in one critical section so a
+        # password rotation cannot clear sessions between an old-password check and token creation.
+        token = None
+        locked_now = False
         with self.lock:
             verified = self._verify(username, password)
-        if verified:
-            with self.lock:
+            if verified:
                 self.attempts.pop(ip, None)
                 token = secrets.token_urlsafe(32)
                 expired = [k for k, v in self.sessions.items() if v <= now]
                 for k in expired:
                     self.sessions.pop(k, None)
                 self.sessions[token] = now + self.session_ttl
+            else:
+                state = self.attempts.setdefault(ip, {"count": 0, "blocked_until": 0})
+                state["count"] += 1
+                if state["count"] >= MAX_FAILS:
+                    state["blocked_until"] = now + LOCK_SECONDS
+                    state["count"] = 0
+                    locked_now = True
+        if token is not None:
             secure = _request_is_https(handler)
             handler.send_response(303)
             handler.send_header("Set-Cookie", self._cookie(token, self.session_ttl, secure))
@@ -265,14 +279,6 @@ class AuthGate:
             handler.send_header("Content-Length", "0")
             handler.end_headers()
             return
-        locked_now = False
-        with self.lock:
-            state = self.attempts.setdefault(ip, {"count": 0, "blocked_until": 0})
-            state["count"] += 1
-            if state["count"] >= MAX_FAILS:
-                state["blocked_until"] = now + LOCK_SECONDS
-                state["count"] = 0
-                locked_now = True
         msg = "账号或密码不正确。"
         if locked_now:
             msg += f" 尝试次数过多，请 {LOCK_SECONDS} 秒后再试。"

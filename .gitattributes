@@ -1,0 +1,20 @@
+# Normalize text files to LF on checkout; keep binary assets byte-exact.
+* text=auto eol=lf
+
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.webp binary
+*.ico binary
+*.woff binary
+*.woff2 binary
+*.ttf binary
+*.otf binary
+*.zip binary
+*.db binary
+*.sqlite binary
+*.sqlite3 binary
+*.pdf binary
+*.mp3 binary
+*.wav binary

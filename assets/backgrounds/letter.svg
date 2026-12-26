@@ -1,0 +1,16 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1600" height="1000" viewBox="0 0 1600 1000">
+  <rect width="1600" height="1000" fill="#181411"/>
+  <g stroke="#2A221C" stroke-width="1">
+    <path d="M0 160H1600M0 248H1600M0 336H1600M0 424H1600M0 512H1600M0 600H1600M0 688H1600M0 776H1600M0 864H1600M0 952H1600"/>
+  </g>
+  <line x1="148" y1="0" x2="148" y2="1000" stroke="#3B2C22" stroke-width="2"/>
+  <rect x="1172" y="124" width="188" height="236" fill="#14100E" stroke="#7A5A43" stroke-width="2"/>
+  <rect x="1192" y="144" width="148" height="160" fill="#1F1915" stroke="#4B392B" stroke-width="1"/>
+  <path d="M1212 268L1242 230L1258 246L1276 216L1312 268M1208 180H1322" fill="none" stroke="#654935" stroke-width="2"/>
+  <path d="M1232 181L1245 192L1266 166" fill="none" stroke="#9A7456" stroke-width="2"/>
+  <rect x="1238" y="318" width="56" height="14" fill="#3D2D22"/>
+  <path d="M1172 504L1282 398L1392 504M1172 712L1282 606L1392 712" fill="none" stroke="#3E2A20" stroke-width="2"/>
+  <rect x="1218" y="504" width="128" height="108" fill="#17120F" stroke="#5D4332" stroke-width="2"/>
+  <path d="M1282 560V533M1282 560L1303 574" stroke="#B88963" stroke-width="2"/>
+  <path d="M148 864H386M148 882H338M148 900H294" stroke="#3D2D22" stroke-width="1"/>
+</svg>

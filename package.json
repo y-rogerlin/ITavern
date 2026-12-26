@@ -1,16 +1,20 @@
 {
   "name": "lin-tavern",
-  "version": "3.2.0",
+  "version": "1.0.0",
   "private": true,
-  "description": "ITavern — local-first AI character RP workbench: Vue 3 + asyncio Stage engine + normalized SQLite + typed model configurations (chat/embedding/image/rerank/stt/tts)",
+  "description": "ITavern — local-first AI roleplay and writing workbench with typed multi-model media, optional Stage plugin and isolated SillyTavern compatibility layer",
+  "engines": {
+    "node": "^20.19.0 || >=22.12.0"
+  },
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "build:plugin-stage": "vite build --config vite.plugin.config.ts",
     "typecheck": "vue-tsc --noEmit",
     "typecheck:plugin-stage": "vue-tsc --noEmit -p tsconfig.plugin-stage.json",
-    "serve": "python -m backend.main --host 127.0.0.1 --port 8765 --data-dir data --site-dir dist",
-    "start": "npm run serve",
+    "serve": "node tools/launch.mjs",
+    "start": "node tools/launch.mjs",
+    "start:linux": "node tools/launch.mjs --host 127.0.0.1 --port 8765 --data-dir data --site-dir dist",
     "seed:bench": "python tools/bench_seed.py --data-dir .tmp-bench-data --messages 50000 --force",
     "test": "node tools/vue-e2e-test.mjs",
     "test:perf": "node tools/vue-perf-test.mjs",
@@ -40,7 +44,8 @@
     "test:audit-media-multiprocess": "python tools/audit-media-multiprocess-test.py",
     "test:auth-redirect": "node tools/auth-redirect-e2e.mjs",
     "test:ui-polish": "node tools/ui-polish-e2e.mjs",
-    "test:plugin-drawer": "node tools/plugin-drawer-e2e.mjs"
+    "test:plugin-drawer": "node tools/plugin-drawer-e2e.mjs",
+    "test:mobile": "node tools/mobile-layout-e2e.mjs"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.2.0",

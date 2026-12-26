@@ -1,0 +1,25 @@
+# Linux systemd service template for ITavern.
+# Defaults: code, virtualenv and data under /opt/itavern, service account itavern.
+# See docs/DEPLOYMENT.md for installation, updates, and path/user customization.
+
+[Unit]
+Description=ITavern normalized backend
+After=network.target
+
+[Service]
+Type=simple
+User=itavern
+Group=itavern
+WorkingDirectory=/opt/itavern
+Environment=PYTHONUNBUFFERED=1
+Environment=PYTHONIOENCODING=utf-8
+# Optional KEY=VALUE settings (for example LIN_TAVERN_AUTH_REQUIRED=1
+# and LIN_TAVERN_TLS_CERT / LIN_TAVERN_TLS_KEY). A missing file is allowed.
+EnvironmentFile=-/etc/itavern/itavern.env
+ExecStart=/opt/itavern/.venv/bin/python3 -m backend.main --host 127.0.0.1 --port 8765 --site-dir dist --data-dir data
+Restart=on-failure
+RestartSec=2
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

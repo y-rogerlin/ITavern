@@ -143,7 +143,7 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
 </template>
 
 <style scoped>
-.v-plugin-frame { display: block; width: 100%; height: 100%; border: 0; background: var(--surface-canvas); }
+.v-plugin-frame { display: block; width: 100%; height: 100%; box-sizing: border-box; padding: 0 env(safe-area-inset-right, 0px) env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px); border: 0; background: var(--surface-canvas); }
 .v-app-loading { min-height: calc(100dvh - 54px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 30px; background: radial-gradient(560px 280px at 50% 40%, rgba(218,112,44,.1), transparent 72%), var(--surface-canvas); }
 .v-app-loading-mark { width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid rgba(229,143,87,.55); border-radius: 11px; background: rgba(218,112,44,.1); color: var(--accent-hover); font: 700 13px/1 var(--font-mono); letter-spacing: .04em; }
 .v-app-loading-copy { display: flex; flex-direction: column; align-items: center; gap: 3px; }

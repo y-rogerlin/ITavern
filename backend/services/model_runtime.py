@@ -307,9 +307,14 @@ def _merge_headers(base: dict[str, str], extra: dict[str, str]) -> dict[str, str
     return out
 
 
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _request(url: str, headers: dict[str, str], data: bytes | None, method: str, timeout: int, proxy: str) -> tuple[int, dict[str, str], bytes]:
     req = urllib.request.Request(url, data=data, headers=headers, method=method)
-    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}))
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({"http": proxy, "https": proxy} if proxy else {}), _NoRedirect())
     try:
         resp = opener.open(req, timeout=timeout)
         raw = resp.read(MAX_RESPONSE_BYTES + 1)

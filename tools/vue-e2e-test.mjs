@@ -777,7 +777,7 @@ async function main() {
     await page.locator('.v-settings-drawer .settings-tab', { hasText: '数据备份' }).click(); await sleep(120);
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('规范化表'));
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('6 配置'));
-    const [download] = await Promise.all([page.waitForEvent('download', { timeout: 8000 }), page.locator('.v-settings-drawer .settings-actions .btn-primary', { hasText: '导出当前数据' }).click()]);
+    const [download] = await Promise.all([page.waitForEvent('download', { timeout: 8000 }), page.locator('.v-settings-drawer .settings-actions .btn-primary', { hasText: '导出配置 JSON' }).click()]);
     assert.match(download.suggestedFilename(), /^itavern-export-\d{8}-\d{4}\.json$/);
     const dlPath = await download.path(); const exportedText = fs.readFileSync(dlPath, 'utf8'); const exported = JSON.parse(exportedText);
     // Current backup contract is the portable configuration snapshot, not a full dump of chats or characters.

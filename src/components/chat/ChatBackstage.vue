@@ -274,7 +274,7 @@ defineExpose({ refresh });
 <style scoped>
 .v-chat-bs-layer{position:fixed;inset:0;z-index:190;display:flex;justify-content:flex-end}
 .v-chat-bs-scrim{position:absolute;inset:0;border:0;background:rgba(5,7,10,.46);backdrop-filter:blur(2px);cursor:default}
-.v-chat-bs{position:relative;z-index:1;width:min(476px,96vw);height:100%;display:flex;flex-direction:column;background:linear-gradient(160deg,#201d1d 0%,#191b1e 45%,#14171b 100%);border-left:1px solid rgba(255,231,208,.14);box-shadow:-24px 0 65px rgba(0,0,0,.48);color:#d8d0c3}
+.v-chat-bs{position:relative;z-index:1;width:min(476px,96vw);height:100%;display:flex;flex-direction:column;box-sizing:border-box;padding:env(safe-area-inset-top,0px) env(safe-area-inset-right,0px) env(safe-area-inset-bottom,0px) 0;background:linear-gradient(160deg,#201d1d 0%,#191b1e 45%,#14171b 100%);border-left:1px solid rgba(255,231,208,.14);box-shadow:-24px 0 65px rgba(0,0,0,.48);color:#d8d0c3}
 .v-chat-bs-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:19px 18px 15px;border-bottom:1px solid rgba(255,231,208,.08)}
 .v-chat-bs-eyebrow{font-size:9px;letter-spacing:.16em;color:#dfa273;font-weight:600}.v-chat-bs-head h2{margin:5px 0 3px;color:#f4e8d8;font-size:21px;line-height:1.3;font-weight:600}.v-chat-bs-head p{margin:0;color:#9e9081;font-size:10.5px;line-height:1.65}
 .v-chat-bs-head-actions{display:flex;align-items:center;flex:none;gap:8px}.v-chat-bs-icon{box-sizing:border-box;display:inline-flex;align-items:center;justify-content:center;flex:none;width:31px;height:31px;margin:0;padding:0;border:1px solid rgba(255,235,215,.13);border-radius:50%;background:rgba(255,255,255,.035);color:#d3c0aa;font:400 18px/1 system-ui;cursor:pointer;vertical-align:middle}.v-chat-bs-icon:hover:not(:disabled){border-color:rgba(232,160,108,.5);background:rgba(218,112,44,.12);color:#ffe2c6}.v-chat-bs-icon:disabled{opacity:.45;cursor:wait}
@@ -320,4 +320,10 @@ defineExpose({ refresh });
 .v-bs-media-go{margin-top:3px}
 @keyframes vChatBsPulse{0%,100%{opacity:.45}50%{opacity:1}}
 @media(max-width:560px){.v-chat-bs{width:100vw}.v-chat-bs-body{padding:12px 10px 18px}.v-chat-bs-kv{grid-template-columns:76px minmax(0,1fr)}}
+@media(max-width:760px){
+  .v-chat-bs-icon{width:44px;height:44px}
+  .v-chat-bs-tabs button{min-height:44px;font-size:12px}
+  .v-chat-bs-foot{flex-wrap:wrap;padding-bottom:8px}
+  .v-chat-bs-foot button{min-height:44px;padding:0 12px;font-size:11px}
+}
 </style>

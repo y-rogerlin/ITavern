@@ -543,4 +543,14 @@ onBeforeUnmount(() => { cardSearchSeq++; detailSeq++; linkedSeq++; });
 .v-card-detail .v-card-linked-empty strong{display:block;margin-bottom:3px;font-size:10px;font-weight:600;color:#d9c7b2}
 .v-card-detail .v-card-linked-empty p{display:block;margin:0;color:#a39585;font:400 9.5px/1.75 var(--font-ui)}
 .v-card-detail .v-card-linked-empty p+p{margin-top:3px;color:#8f8173}
+@media(max-width:760px){
+  .v-cast-back{display:inline-flex;align-items:center;justify-content:center;min-height:44px;padding:0 12px;font-size:12px}
+  .v-cast-tabs button{min-height:44px;padding:10px 6px;font-size:12px}
+  .v-cast-card-search .btn{height:auto;min-height:44px;padding:0 12px}
+  .v-cast-row-actions .btn{min-height:44px}
+  .v-card-result{min-height:44px}
+  .v-cast-book-tools input{height:44px;font-size:16px}
+  .v-cast-book-tools button,.v-cast-book-more button,.v-card-linked-more button{min-height:44px;padding:0 10px}
+  .v-cast-search input,.v-cast-manual .input,.v-cast-manual .select,.v-cast-manual .textarea{font-size:16px}
+}
 </style>

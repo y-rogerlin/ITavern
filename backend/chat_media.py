@@ -273,7 +273,7 @@ class ChatMediaManager:
         assignments = ", ".join(f"{k}=?" for k in fields)
         with closing(connect(self.db_path)) as conn:
             with transaction(conn):
-                cur = conn.execute(f"UPDATE chat_media_jobs SET {assignments} WHERE id=? AND status='generating' AND attempts=? AND lease_token=? AND lease_expires_at>?", (*fields.values(), row["id"], row["attempts"], token, time.time()))
+                cur = conn.execute(f"UPDATE chat_media_jobs SET {assignments} WHERE id=? AND status='generating' AND attempts=? AND lease_token=?", (*fields.values(), row["id"], row["attempts"], token))
                 return cur.rowcount == 1
 
     def process_next(self) -> bool:

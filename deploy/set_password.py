@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""Create or replace auth.json for the protected preview server.
+"""Create or replace auth.json for the backend login gate.
 
-Usage:
-    python3 set_password.py --username lin
-    LIN_TAVERN_USER=lin LIN_TAVERN_PASSWORD='...' python3 set_password.py
+The default target matches backend.main: auth.json in the repository root, or
+LIN_TAVERN_AUTH_FILE when set. Use --file to choose another path.
+
+Usage (from the repository root):
+    python3 deploy/set_password.py --username lin
+    LIN_TAVERN_USER=lin LIN_TAVERN_PASSWORD='...' python3 deploy/set_password.py
 
 Only a salted PBKDF2-SHA256 hash is written; the plaintext password is never stored.
 """
@@ -17,14 +20,15 @@ import sys
 import tempfile
 
 BASE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.dirname(BASE)
 ITERATIONS = 210_000
 MIN_PASSWORD_LENGTH = 10
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Set the preview login account.")
+    parser = argparse.ArgumentParser(description="Set the ITavern login account.")
     parser.add_argument("--username", default=os.environ.get("LIN_TAVERN_USER"))
-    parser.add_argument("--file", default=os.path.join(BASE, "auth.json"))
+    parser.add_argument("--file", default=os.environ.get("LIN_TAVERN_AUTH_FILE") or os.path.join(ROOT, "auth.json"), help="auth file to write (default: <repo>/auth.json, or LIN_TAVERN_AUTH_FILE)")
     args = parser.parse_args()
 
     username = (args.username or input("Username: ")).strip()
