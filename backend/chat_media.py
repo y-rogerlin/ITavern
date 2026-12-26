@@ -18,6 +18,7 @@ from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from . import chat_blocks as blocks
 from .database.connection import connect, new_id, now_iso, transaction
 from .security import redact_urls_in_text
 from .services import model_runtime as mr
@@ -60,6 +61,8 @@ class ChatMediaManager:
         self._wake = threading.Event()
         self._thread: threading.Thread | None = None
         self._start_worker = bool(start_worker)
+        self.blocks = blocks.BlockStore(self.db_path)
+        self.blocks.init()
 
     def start(self):
         if self._thread is not None or not self._start_worker:
@@ -84,17 +87,21 @@ class ChatMediaManager:
         kind = row["kind"]
         out = {"id": row["id"], "sessionId": row["session_id"], "messageId": row["message_id"], "kind": kind, "status": status,
                "configId": row["config_id"], "configName": row["config_name"], "model": row["model"], "prompt": row["prompt"] if kind == "image" else "",
-               "attempts": int(row["attempts"] or 0), "maxAttempts": int(row["max_attempts"] or 3), "error": row["error"],
+               "attempts": int(row["attempts"] or 0), "maxAttempts": int(row["max_attempts"] or 3), "error": blocks.safe_error(row["error"]),
                "createdAt": row["created_at"], "updatedAt": row["updated_at"], "completedAt": row["completed_at"],
                "mime": row["output_mime"] or row["input_mime"], "filename": row["output_filename"] or row["input_filename"],
-               "hasOutput": bool(row["output_data"]), "automation": params_public.get("automation") or "", "transcript": row["transcript"] if status == "ready" else "", "result": result}
+               "hasOutput": bool(row["output_data"]), "automation": params_public.get("automation") or "", "transcript": row["transcript"] if status == "ready" else "", "result": result,
+               "blockId": (row["block_id"] if "block_id" in row.keys() else None),
+               "placement": params_public.get("placement") if isinstance(params_public.get("placement"), dict) else None}
         if status == "ready":
             out["contentUrl"] = f"/api/chat/media/{row['id']}/content"
         return out
 
+    _JOB_SELECT = "SELECT j.*, b.id AS block_id FROM chat_media_jobs j LEFT JOIN chat_media_blocks b ON b.job_id=j.id "
+
     def _row(self, job_id: str):
         with closing(connect(self.db_path)) as conn:
-            return conn.execute("SELECT * FROM chat_media_jobs WHERE id=?", (job_id,)).fetchone()
+            return conn.execute(self._JOB_SELECT + "WHERE j.id=?", (job_id,)).fetchone()
 
     def get_job(self, job_id: str) -> dict | None:
         row = self._row(job_id)
@@ -105,8 +112,17 @@ class ChatMediaManager:
         with closing(connect(self.db_path)) as conn:
             if not conn.execute("SELECT 1 FROM sessions WHERE id=?", (session_id,)).fetchone():
                 raise ChatMediaError("会话不存在", 404, "session_not_found")
-            rows = conn.execute("SELECT * FROM chat_media_jobs WHERE session_id=? ORDER BY created_at DESC, rowid DESC LIMIT ?", (session_id, limit)).fetchall()
+            rows = conn.execute(self._JOB_SELECT + "WHERE j.session_id=? ORDER BY j.created_at DESC, j.rowid DESC LIMIT ?", (session_id, limit)).fetchall()
         return [self._public(r) for r in rows]
+
+    def list_blocks(self, session_id: str, limit: int = 200) -> list[dict]:
+        return self.blocks.list_blocks(session_id, limit)
+
+    def bind_turn(self, sid_or_data, turn_id=None, message_id=None) -> dict:
+        return self.blocks.bind_turn(sid_or_data, turn_id, message_id)
+
+    def bind_turn_matches(self, sid: str, message_id: str) -> int:
+        return self.blocks.bind_turn_matches(sid, message_id)
 
     def content(self, job_id: str) -> dict | None:
         row = self._row(job_id)
@@ -185,20 +201,25 @@ class ChatMediaManager:
             filename = re.sub(r"[\x00-\x1f/\\]", "_", str(data.get("filename") or ("recording." + AUDIO_EXT.get(input_mime, "webm"))))[:120]
             params["language"] = str(data.get("language") or "")[:24]
         msg_id = data.get("messageId")
+        msg_role = None
         if msg_id:
             with closing(connect(self.db_path)) as conn:
-                if not conn.execute("SELECT 1 FROM messages WHERE session_id=? AND id=?", (sid, str(msg_id))).fetchone():
-                    raise ChatMediaError("来源消息不存在", 404, "message_not_found")
+                source_row = conn.execute("SELECT role FROM messages WHERE session_id=? AND id=?", (sid, str(msg_id))).fetchone()
+            if not source_row:
+                raise ChatMediaError("来源消息不存在", 404, "message_not_found")
+            msg_role = source_row["role"]
             msg_id = str(msg_id)
         else:
             msg_id = None
+        if kind == "tts" and not msg_id:
+            raise ChatMediaError("朗读任务必须关联已保存的消息", 400, "message_required")
         if automation:
             if not msg_id:
                 raise ChatMediaError("自动媒体任务必须关联已保存的来源消息", 400, "automation_source_missing")
             params["automation"] = automation
             auto_cfg = (self.repo.get_settings() or {}).get("chatAutomation") or {}
             with closing(connect(self.db_path)) as conn:
-                existing = conn.execute("SELECT * FROM chat_media_jobs WHERE session_id=? AND message_id=? AND kind=? AND json_extract(params_json,'$.automation')=? ORDER BY created_at LIMIT 1", (sid, msg_id, kind, automation)).fetchone()
+                existing = conn.execute(self._JOB_SELECT + "WHERE j.session_id=? AND j.message_id=? AND j.kind=? AND json_extract(j.params_json,'$.automation')=? ORDER BY j.created_at LIMIT 1", (sid, msg_id, kind, automation)).fetchone()
                 if existing:
                     return self._public(existing)
                 used = conn.execute("SELECT COUNT(*) AS c, MAX(created_at) AS last FROM chat_media_jobs WHERE session_id=? AND json_extract(params_json,'$.automation')=?", (sid, automation)).fetchone()
@@ -221,8 +242,13 @@ class ChatMediaManager:
         max_attempts = 1 if kind == "stt" else 3
         with closing(connect(self.db_path)) as conn:
             with transaction(conn):
+                plan = blocks.plan_block(conn, job_id=job_id, sid=sid, kind=kind, message_id=msg_id, message_role=msg_role, turn_id=data.get("turnId"), raw_placement=data.get("placement"), now=now)
+                if plan is not None:
+                    params["placement"] = plan["placement"]
                 conn.execute("INSERT INTO chat_media_jobs(id,session_id,message_id,kind,status,config_id,config_name,model,prompt,params_json,input_audio,input_mime,input_filename,attempts,max_attempts,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                              (job_id, sid, msg_id, kind, "pending", cfg_id, cfg_name, str(cfg.get("resolved", {}).get("model") or cfg.get("model") or ""), prompt, json.dumps(params, ensure_ascii=False), sqlite3.Binary(audio) if audio else None, input_mime, filename, 0, max_attempts, now, now))
+                if plan is not None:
+                    blocks.insert_block(conn, plan["fields"])
         self.wake()
         return self.get_job(job_id) or {}
 

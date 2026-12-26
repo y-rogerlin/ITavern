@@ -13,7 +13,6 @@ import MessageList from './MessageList.vue';
 import ChatComposer from './ChatComposer.vue';
 import ContextInspector from '../inspector/ContextInspector.vue';
 import ChatBackstage from './ChatBackstage.vue';
-import ChatMediaDock from './ChatMediaDock.vue';
 
 const app = useAppStore();
 const catalog = useCatalogStore();
@@ -188,7 +187,6 @@ async function removeSession() {
         </header>
         <div class="v-thread-body">
           <MessageList />
-          <ChatMediaDock />
           <ChatComposer />
         </div>
       </template>

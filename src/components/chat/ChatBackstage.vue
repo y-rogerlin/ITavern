@@ -16,10 +16,20 @@ const settings = useSettingsStore();
 const catalog = useCatalogStore();
 const mediaStore = useChatMediaStore();
 const toast = useToastStore();
-const tab = ref<'overview' | 'calls' | 'media' | 'automation'>('overview');
+const tab = computed<'overview' | 'calls' | 'media' | 'automation'>({
+  get: () => chat.backstageTab,
+  set: (value) => { chat.backstageTab = value; },
+});
 const data = ref<any>(null);
 const loading = ref(false);
 const error = ref('');
+const editBindings = ref({ image: null as string | null, tts: null as string | null, stt: null as string | null });
+const toolEnabled = ref(false);
+const plannerId = ref<string | null>(null);
+const autoIllustrate = ref(false);
+const autoNarrate = ref(false);
+const voiceAutoSend = ref(false);
+const savingMediaSettings = ref(false);
 let timer: ReturnType<typeof setInterval> | null = null;
 let seq = 0;
 
@@ -42,6 +52,39 @@ const MEDIA_KINDS: Record<string, string> = { image: '生图', tts: '朗读', st
 const MEDIA_STATUS: Record<string, string> = { pending: '等待中', generating: '生成中', ready: '已完成', failed: '失败', cancelled: '已取消' };
 async function retryMedia(job: any) { try { await mediaStore.retryJob(job.id); await refresh(); } catch (err) { toast.notify('重试失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
 async function cancelMedia(job: any) { try { await mediaStore.cancelJob(job.id); await refresh(); } catch (err) { toast.notify('取消失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
+function syncMediaSettings() {
+  editBindings.value = { image: mediaStore.bindings.image, tts: mediaStore.bindings.tts, stt: mediaStore.bindings.stt };
+  toolEnabled.value = mediaStore.tools.enabled;
+  plannerId.value = mediaStore.tools.plannerConfigId;
+  autoIllustrate.value = mediaStore.automation.autoIllustrate;
+  autoNarrate.value = mediaStore.automation.autoNarrate;
+  voiceAutoSend.value = mediaStore.automation.voiceAutoSend;
+}
+async function saveMediaSettings() {
+  if (savingMediaSettings.value) return;
+  savingMediaSettings.value = true;
+  // Snapshot the whole form before the first store update: store watchers resync the controls for each saved slice.
+  const nextBindings = { ...editBindings.value };
+  const nextTools = { enabled: toolEnabled.value, plannerConfigId: plannerId.value };
+  // Automation can only stay on for a model that is actually bound.
+  const nextAuto = {
+    autoIllustrate: autoIllustrate.value && !!nextBindings.image,
+    autoNarrate: autoNarrate.value && !!nextBindings.tts,
+    voiceAutoSend: voiceAutoSend.value && !!nextBindings.stt,
+  };
+  try {
+    await mediaStore.saveBindings(nextBindings);
+    await mediaStore.saveTools(nextTools);
+    await mediaStore.saveAutomation(nextAuto);
+    autoIllustrate.value = nextAuto.autoIllustrate;
+    autoNarrate.value = nextAuto.autoNarrate;
+    voiceAutoSend.value = nextAuto.voiceAutoSend;
+    await mediaStore.loadSettings();
+    toast.notify('对话媒体、规划与自动化设置已保存');
+  } catch (err) {
+    toast.notify('保存失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' });
+  } finally { savingMediaSettings.value = false; }
+}
 const includedMessages = computed(() => Number(data.value?.messages?.included ?? context.value?.includedMessages ?? 0));
 const totalMessages = computed(() => Number(data.value?.messages?.total ?? active.value?.messageCount ?? 0));
 const ctxBlocks = computed<any[]>(() => Array.isArray(context.value?.blocks) ? context.value.blocks : []);
@@ -78,7 +121,16 @@ function syncPolling(open: boolean) {
   if (open) timer = setInterval(() => { if (active.value?.id) refresh(true); }, 1800);
 }
 watch(() => [session.activeId, chat.isStreaming, chat.contextData?.total], () => { if (props.open && active.value?.id) refresh(true); });
-watch(() => props.open, (open) => { syncPolling(open); if (open) refresh(); }, { immediate: true });
+watch(() => props.open, (open) => {
+  syncPolling(open);
+  if (open) { refresh(); void mediaStore.loadSettings(); }
+}, { immediate: true });
+// Keep the editable settings form in sync with the store whenever the settings surface opens or its saved state changes.
+watch(
+  () => [props.open, tab.value, mediaStore.bindings.image, mediaStore.bindings.tts, mediaStore.bindings.stt, mediaStore.tools.enabled, mediaStore.tools.plannerConfigId, mediaStore.automation.autoIllustrate, mediaStore.automation.autoNarrate, mediaStore.automation.voiceAutoSend],
+  ([open, current]) => { if (open && current === 'media') syncMediaSettings(); },
+  { immediate: true },
+);
 onBeforeUnmount(stopPolling);
 defineExpose({ refresh });
 </script>
@@ -90,9 +142,9 @@ defineExpose({ refresh });
       <aside class="v-chat-bs" role="dialog" aria-modal="true" aria-label="对话后台" data-testid="chat-backstage">
         <header class="v-chat-bs-head">
           <div>
-            <div class="v-chat-bs-eyebrow">CHAT BACKSTAGE · 只读</div>
+            <div class="v-chat-bs-eyebrow">CHAT BACKSTAGE · 设置与观测</div>
             <h2>对话后台</h2>
-            <p>{{ char?.name || '当前角色' }} · 模型调用、上下文与自动化状态</p>
+            <p>{{ char?.name || '当前角色' }} · 模型调用、上下文观测与媒体自动化设置</p>
           </div>
           <div class="v-chat-bs-head-actions">
             <button class="v-chat-bs-icon" type="button" title="刷新" aria-label="刷新后台数据" :disabled="loading" @click="refresh()">↻</button>
@@ -100,7 +152,7 @@ defineExpose({ refresh });
           </div>
         </header>
         <nav class="v-chat-bs-tabs" aria-label="对话后台页签">
-          <button v-for="item in [{id:'overview',label:'概览'},{id:'calls',label:'模型调用'},{id:'media',label:'媒体任务'},{id:'automation',label:'自动化'}]" :key="item.id" type="button" :data-tab="item.id" :class="{ active: tab === item.id }" @click="tab = item.id as any">{{ item.label }}<small v-if="item.id === 'calls' && stats.calls">{{ stats.calls }}</small></button>
+          <button v-for="item in [{id:'overview',label:'概览'},{id:'calls',label:'模型调用'},{id:'media',label:'媒体与自动化'},{id:'automation',label:'自动化'}]" :key="item.id" type="button" :data-tab="item.id" :class="{ active: tab === item.id }" @click="tab = item.id as any">{{ item.label }}<small v-if="item.id === 'calls' && stats.calls">{{ stats.calls }}</small></button>
         </nav>
         <div class="v-chat-bs-body">
           <div v-if="error" class="v-chat-bs-alert" role="alert">后台数据载入失败：{{ error }} <button type="button" @click="refresh()">重试</button></div>
@@ -120,7 +172,7 @@ defineExpose({ refresh });
               <div class="v-chat-bs-budget">
                 <div class="v-chat-bs-row"><span>上下文预算占用</span><strong>{{ contextPct }}%</strong></div>
                 <div class="v-chat-bs-meter" role="meter" :aria-valuenow="contextPct" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: contextPct + '%' }"></i></div>
-                <small>按后端实际下发的上下文估算；窗口来源为当前模型预设。聊天暂无独立费用上限，D 期再加入自动化预算。</small>
+                <small>按后端实际下发的上下文估算；窗口来源为当前模型预设。聊天暂无独立费用上限；媒体自动化的次数预算与冷却由后端强制生效。</small>
               </div>
             </section>
             <section class="v-chat-bs-card">
@@ -161,8 +213,33 @@ defineExpose({ refresh });
           </template>
 
           <template v-else-if="tab === 'media'">
+            <section class="v-chat-bs-card v-bs-media-settings" data-testid="chat-media-bindings">
+              <div class="v-bs-media-head"><h3>对话媒体模型</h3><small>仅绑定已有且有效的对应类型配置，不会自动借用对话模型</small></div>
+              <div class="v-bs-media-grid">
+                <label v-for="kind in (['image','tts','stt'] as const)" :key="kind">
+                  <span>{{ MEDIA_KINDS[kind] }}</span>
+                  <select v-model="editBindings[kind]" class="select" :data-binding="kind"><option :value="null">未绑定</option><option v-for="c in mediaStore.options[kind]" :key="c.id" :value="c.id">{{ c.name }}</option></select>
+                </label>
+              </div>
+              <div class="v-bs-media-sub" data-testid="chat-tool-assist-settings">
+                <label class="v-bs-media-check"><input v-model="toolEnabled" type="checkbox" data-testid="chat-tool-assist-toggle" /><span>启用辅助生图规划（可选、默认关闭）</span></label>
+                <label class="v-bs-media-field"><span>规划文本模型</span><select v-model="plannerId" class="select" :disabled="!toolEnabled" data-testid="chat-planner-select"><option :value="null">未选择</option><option v-for="c in mediaStore.planners" :key="c.id" :value="c.id">{{ c.name }}</option></select></label>
+                <p>开启后每轮仅在主回复前最多调用 1 次规划模型；只允许提出一次生图，由宿主校验并异步执行，失败自动降级纯文本。不会自动朗读或转写。</p>
+              </div>
+              <div class="v-bs-media-sub v-bs-media-auto" data-testid="chat-automation-settings">
+                <strong class="v-bs-media-subtitle">可选自动化 · 默认全部关闭</strong>
+                <label class="v-bs-media-check"><input v-model="autoIllustrate" type="checkbox" data-testid="chat-auto-illustrate" :disabled="!editBindings.image" /><span>自动配图：每个新助手回复生成一张（冷却 {{ mediaStore.automation.autoImageMinIntervalSeconds }} 秒，每会话上限 {{ mediaStore.automation.maxAutoImagesPerSession }} 张）</span></label>
+                <label class="v-bs-media-check"><input v-model="autoNarrate" type="checkbox" data-testid="chat-auto-narrate" :disabled="!editBindings.tts" /><span>自动朗读：每个新助手回复生成语音，不自动播放（每会话上限 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次）</span></label>
+                <label class="v-bs-media-check"><input v-model="voiceAutoSend" type="checkbox" data-testid="chat-voice-auto-send" :disabled="!editBindings.stt" /><span>语音自动发送：转写插入输入框后倒计时 3 秒发送，可取消；编辑输入会取消本次发送</span></label>
+                <p>自动媒体仅由已保存的助手消息异步触发，后端按来源消息去重并强制预算/冷却；不会自动生成文本或修改正文。自动生成的图片与语音会直接嵌入对应回复，语音不会自动播放。</p>
+              </div>
+              <div class="v-bs-media-foot">
+                <span v-if="!mediaStore.options.image.length && !mediaStore.options.tts.length && !mediaStore.options.stt.length">还没有可用的生图、TTS 或 STT 配置，请先到「配置」工作区保存对应模型与预设。</span>
+                <button type="button" class="btn btn-primary btn-sm" data-action="media-bindings-save" :disabled="savingMediaSettings" @click="saveMediaSettings">{{ savingMediaSettings ? '保存中…' : '保存绑定' }}</button>
+              </div>
+            </section>
             <div class="v-chat-bs-statrow"><span>媒体任务 <strong>{{ mediaJobs.length }}</strong></span><span>已完成 <strong>{{ mediaJobs.filter(j => j.status === 'ready').length }}</strong></span><span>进行中 <strong>{{ mediaJobs.filter(j => ['pending','generating'].includes(j.status)).length }}</strong></span><span>失败 <strong>{{ mediaJobs.filter(j => j.status === 'failed').length }}</strong></span></div>
-            <div v-if="!mediaJobs.length" class="v-chat-bs-empty" data-testid="backstage-media-empty">这个会话还没有媒体任务。到输入栏上方点击「生图」「语音输入」或助手消息的「朗读」，任务会在后台异步执行并显示在这里。</div>
+            <div v-if="!mediaJobs.length" class="v-chat-bs-empty" data-testid="backstage-media-empty">这个会话还没有媒体任务。在输入框点击麦克风或回形针即可语音输入；在助手消息下点击朗读生成语音；在输入框输入「/画 画面描述」即可内嵌生图。</div>
             <template v-else><article v-for="job in mediaJobs" :key="job.id" class="v-chat-bs-call" :data-media-kind="job.kind" :data-media-status="job.status" :data-media-job-id="job.id">
               <header><span class="v-chat-bs-call-mode">{{ MEDIA_KINDS[job.kind] || job.kind }}<template v-if="job.automation"> · 自动</template></span><span class="v-chat-bs-call-status" :class="job.status === 'ready' ? 'is-ok' : job.status === 'failed' ? 'is-error' : job.status === 'cancelled' ? 'is-cancelled' : 'is-running'">{{ MEDIA_STATUS[job.status] || job.status }}</span><time>{{ fmtClock(job.createdAt) }}</time></header>
               <strong class="v-chat-bs-call-model">{{ job.model || '未知模型' }}<small v-if="job.configName"> · {{ job.configName }}</small></strong>
@@ -171,22 +248,24 @@ defineExpose({ refresh });
               <div v-if="job.error && job.status !== 'cancelled'" class="v-chat-bs-call-error">{{ job.error }}</div>
               <div class="v-chat-bs-media-actions"><button v-if="['failed','cancelled'].includes(job.status)" type="button" data-action="media-retry" @click="retryMedia(job)">重试</button><button v-if="['pending','generating'].includes(job.status)" type="button" data-action="media-cancel" @click="cancelMedia(job)">取消</button><span v-if="job.status === 'ready' && job.contentUrl">附件只通过登录接口读取，不进入文本上下文</span></div>
             </article></template>
-            <p class="v-chat-bs-note">任务由核心后台 worker 异步执行，失败自动重试至上限；重试/取消只影响该媒体任务，不修改文本消息或重放模型调用。刷新或重启后可恢复待处理任务。</p>
+            <p class="v-chat-bs-note">任务由核心后台 worker 异步执行，失败自动重试至上限；重试/取消只影响该媒体任务，不修改文本消息或重放模型调用。刷新或重启后可恢复待处理任务。生图与朗读结果直接内嵌在对应消息中，角色卡与画廊素材显示在对话流末尾。</p>
           </template>
 
           <template v-else>
             <section v-if="mediaStore.tools.enabled || autoEnabled" class="v-chat-bs-card" data-testid="backstage-automation-assisted">
               <h3>{{ autoEnabled ? '媒体自动化' : '辅助规划' }} · 已开启</h3>
-              <dl class="v-chat-bs-kv"><template v-if="mediaStore.tools.enabled"><dt>规划模型</dt><dd>{{ plannerName }}</dd><dt>允许动作</dt><dd>仅 image.generate，由宿主校验参数与预算后异步入队</dd></template><dt>自动配图</dt><dd>{{ mediaStore.automation.autoIllustrate ? '开启 · 每个新回复最多一张，冷却与次数预算生效' : '关闭' }}</dd><dt>自动朗读</dt><dd>{{ mediaStore.automation.autoNarrate ? '开启 · 生成语音附件但不自动播放' : '关闭' }}</dd><dt>语音自动发送</dt><dd>{{ mediaStore.automation.voiceAutoSend ? '开启 · 转写后倒计时3秒，可取消或编辑取消' : '关闭' }}</dd><dt>次数上限</dt><dd>每会话自动配图 {{ mediaStore.automation.maxAutoImagesPerSession }} 张、自动朗读 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次；按来源消息去重</dd><dt>失败策略</dt><dd>自动任务失败或超预算不回滚已保存正文；可在输入栏「媒体模型」中随时关闭</dd></dl>
-              <div class="v-chat-bs-chips"><span v-if="mediaStore.tools.enabled">辅助规划：开启</span><span>自动配图：{{ mediaStore.automation.autoIllustrate ? '开启' : '关闭' }}</span><span>自动朗读：{{ mediaStore.automation.autoNarrate ? '开启' : '关闭' }}</span><span>语音自动发送：{{ mediaStore.automation.voiceAutoSend ? '开启' : '关闭' }}</span><span>后台读取：只读</span></div>
+              <dl class="v-chat-bs-kv"><template v-if="mediaStore.tools.enabled"><dt>规划模型</dt><dd>{{ plannerName }}</dd><dt>允许动作</dt><dd>仅 image.generate，由宿主校验参数与预算后异步入队</dd></template><dt>自动配图</dt><dd>{{ mediaStore.automation.autoIllustrate ? '开启 · 每个新回复最多一张，冷却与次数预算生效' : '关闭' }}</dd><dt>自动朗读</dt><dd>{{ mediaStore.automation.autoNarrate ? '开启 · 生成语音附件但不自动播放' : '关闭' }}</dd><dt>语音自动发送</dt><dd>{{ mediaStore.automation.voiceAutoSend ? '开启 · 转写后倒计时3秒，可取消或编辑取消' : '关闭' }}</dd><dt>次数上限</dt><dd>每会话自动配图 {{ mediaStore.automation.maxAutoImagesPerSession }} 张、自动朗读 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次；按来源消息去重</dd><dt>失败策略</dt><dd>自动任务失败或超预算不回滚已保存正文；可在「媒体与自动化」页签中随时关闭</dd></dl>
+              <div class="v-chat-bs-chips"><span v-if="mediaStore.tools.enabled">辅助规划：开启</span><span>自动配图：{{ mediaStore.automation.autoIllustrate ? '开启' : '关闭' }}</span><span>自动朗读：{{ mediaStore.automation.autoNarrate ? '开启' : '关闭' }}</span><span>语音自动发送：{{ mediaStore.automation.voiceAutoSend ? '开启' : '关闭' }}</span><span>本页：状态总览</span></div>
+              <div class="v-bs-media-foot v-bs-media-foot-end"><button type="button" class="btn btn-secondary btn-sm" data-action="open-media-settings" @click="tab = 'media'">前往媒体与自动化设置</button></div>
             </section>
             <section v-else class="v-chat-bs-placeholder" data-testid="backstage-automation-placeholder">
-              <span class="v-chat-bs-placeholder-glyph">规</span><h3>自动化策略尚未启用</h3><p>当前只有显式发送一条消息才调用主对话模型。可在输入栏上方「媒体模型」中选择规划文本模型并启用辅助生图规划；自动配图、自动朗读、语音自动发送将在 D 期实现，默认关闭。</p>
-              <div class="v-chat-bs-chips"><span>当前：纯手动</span><span>后台读取：只读</span><span>无隐藏模型调用</span></div>
+              <span class="v-chat-bs-placeholder-glyph">规</span><h3>自动化策略尚未启用</h3><p>当前只有显式发送一条消息才调用主对话模型。请到「媒体与自动化」页签绑定模型、选择规划文本模型，并按需开启自动配图、自动朗读或语音自动发送；自动化默认全部关闭。</p>
+              <div class="v-chat-bs-chips"><span>当前：纯手动</span><span>本页：状态总览</span><span>无隐藏模型调用</span></div>
+              <button type="button" class="btn btn-secondary btn-sm v-bs-media-go" data-action="open-media-settings" @click="tab = 'media'">前往媒体与自动化设置</button>
             </section>
           </template>
         </div>
-        <footer class="v-chat-bs-foot"><span>只读观测 · 仅媒体任务支持重试或取消，不修改聊天正文</span><button type="button" @click="refresh()">刷新数据</button></footer>
+        <footer class="v-chat-bs-foot"><span>媒体设置保存后生效 · 重试/取消仅影响对应媒体任务，不修改聊天正文</span><button type="button" @click="refresh()">刷新数据</button></footer>
       </aside>
     </div>
   </Teleport>
@@ -218,6 +297,27 @@ defineExpose({ refresh });
 .v-chat-bs-media-actions{display:flex;align-items:center;gap:6px;font-size:9px;color:#968675}.v-chat-bs-media-actions button{padding:3px 9px;border:1px solid rgba(226,143,87,.28);border-radius:6px;background:rgba(218,112,44,.09);color:#e9ba90;font:500 9.5px var(--font-ui);cursor:pointer}.v-chat-bs-media-actions button:hover{border-color:rgba(232,160,108,.55);background:rgba(218,112,44,.16);color:#ffe1c6}
 .v-chat-bs-placeholder{display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;padding:32px 23px;border:1px dashed rgba(255,235,215,.14);border-radius:13px;background:rgba(255,255,255,.018)}.v-chat-bs-placeholder-glyph{display:grid;place-items:center;width:43px;height:43px;border:1px solid rgba(226,143,87,.3);border-radius:13px;background:rgba(218,112,44,.09);color:#e4ac79;font:500 18px/1 var(--font-serif)}.v-chat-bs-placeholder h3{margin:2px 0 0;color:#eddfcd;font-size:13px;font-weight:600}.v-chat-bs-placeholder p{margin:0;color:#a49686;font-size:10.5px;line-height:1.85;max-width:330px}.v-chat-bs-placeholder .v-chat-bs-chips{justify-content:center;margin-top:3px}
 .v-chat-bs-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:9px;padding:10px 14px;border-top:1px solid rgba(255,231,208,.075);background:rgba(15,17,20,.4);color:#8f8171;font-size:9px}.v-chat-bs-foot button{padding:4px 9px;border:1px solid rgba(255,233,210,.13);border-radius:6px;background:rgba(255,255,255,.035);color:#d2b796;font-size:9.5px;cursor:pointer}.v-chat-bs-foot button:hover{border-color:rgba(232,160,108,.45);color:#ffe0c1}
+/* media & automation settings (migrated from the retired composer dock) */
+.v-bs-media-settings{display:flex;flex-direction:column;gap:10px;border-color:rgba(240,188,139,.17);background:linear-gradient(145deg,rgba(79,48,31,.2),rgba(255,255,255,.024))}
+.v-bs-media-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap}
+.v-bs-media-settings .v-bs-media-head h3{margin:0;color:#ead8c4;font-size:11.5px}
+.v-bs-media-head small{color:#928474;font-size:9px;line-height:1.6}
+.v-bs-media-grid{display:flex;flex-direction:column;gap:7px}
+.v-bs-media-grid label{display:grid;grid-template-columns:78px minmax(0,1fr);align-items:center;gap:8px;color:#bba993;font-size:10px}
+.v-bs-media-settings .select{width:100%;min-width:0;height:29px;font-size:10px}
+.v-bs-media-sub{display:flex;flex-direction:column;gap:6px;padding-top:9px;border-top:1px solid rgba(255,235,215,.08)}
+.v-bs-media-check{display:flex!important;align-items:flex-start!important;gap:6px!important;color:#e4c49f!important;cursor:pointer;font-size:10px!important;line-height:1.55}
+.v-bs-media-check input{flex:none;margin-top:2px;accent-color:var(--accent)}
+.v-bs-media-check input:disabled{opacity:.4}
+.v-bs-media-auto .v-bs-media-check{color:#d2bca2!important;font-size:9.5px!important}
+.v-bs-media-field{display:grid;grid-template-columns:78px minmax(0,1fr);align-items:center;gap:8px;color:#bba993;font-size:10px}
+.v-bs-media-sub p{margin:0;color:#928473;font-size:9px;line-height:1.65}
+.v-bs-media-subtitle{color:#e0bb92;font-size:10px;font-weight:600;letter-spacing:.02em}
+.v-bs-media-foot{display:flex;align-items:center;justify-content:flex-end;gap:9px;flex-wrap:wrap}
+.v-bs-media-foot>span{flex:1;min-width:180px;color:#928473;font-size:9px;line-height:1.65}
+.v-bs-media-foot .btn{flex:none}
+.v-bs-media-foot-end{justify-content:flex-start;padding-top:9px;border-top:1px solid rgba(255,235,215,.08)}
+.v-bs-media-go{margin-top:3px}
 @keyframes vChatBsPulse{0%,100%{opacity:.45}50%{opacity:1}}
 @media(max-width:560px){.v-chat-bs{width:100vw}.v-chat-bs-body{padding:12px 10px 18px}.v-chat-bs-kv{grid-template-columns:76px minmax(0,1fr)}}
 </style>

@@ -39,6 +39,7 @@ export const useChatStore = defineStore('chat', () => {
   const inspectorOpen = ref(true);
   const fullscreen = ref(true);
   const backstageOpen = ref(false);
+  const backstageTab = ref<'overview' | 'calls' | 'media' | 'automation'>('overview');
   const mobileConvsOpen = ref(false);
   const isStreaming = computed(() => !!streamingId.value);
   const lastAssistant = computed(() => {
@@ -103,6 +104,9 @@ export const useChatStore = defineStore('chat', () => {
     if (ownsVisible()) {
       if (summary) { session.total = summary.messageCount; session.cacheCurrent(); }
       refreshContext().catch(() => {});
+      // A pending inline image submitted against this turn id can now bind to the persisted message.
+      const media = useChatMediaStore();
+      if (media.jobs.length || media.blocks.length) media.refresh(sid, true).catch(() => {});
       return;
     }
     // Origin is in the background: refresh only its own cache key, never the visible session or a newer snapshot.
@@ -121,7 +125,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!text) return;
     const notices: string[] = [];
     if (auto.autoIllustrate) {
-      try { await media.submit({ kind: 'image', messageId: target.id, prompt: `为这段故事配一张插画，柔和叙事氛围。画面内容：${text.slice(0, 900)}`, automation: 'illustrate' }); }
+      try { await media.submit({ kind: 'image', messageId: target.id, prompt: `为这段故事配一张插画，柔和叙事氛围。画面内容：${text.slice(0, 900)}`, automation: 'illustrate', placement: { slot: 'inline', target: 'current_reply', anchor: 'end', owner: 'current_speaker' } }); }
       catch (err) { const msg = err instanceof Error ? err.message : String(err); if (!/冷却|预算/.test(msg)) notices.push('自动配图：' + msg); }
     }
     if (auto.autoNarrate) {
@@ -148,7 +152,7 @@ export const useChatStore = defineStore('chat', () => {
       if (mode === 'send') {
         try {
           const lastUser = [...ctx.messages].reverse().find((m) => m.role === 'user');
-          const plan = await post<any>('/api/chat/tools/plan', { sessionId: origin.sid, messageId: target.id, userText: lastUser?.content || '', recent: ctx.messages.slice(-7, -1) });
+          const plan = await post<any>('/api/chat/tools/plan', { sessionId: origin.sid, messageId: target.id, turnId: target.id, userText: lastUser?.content || '', recent: ctx.messages.slice(-7, -1) });
           if (plan?.toolResults?.length) {
             outboundMessages = [...ctx.messages, ...plan.toolResults];
             if (plan.jobs?.length) { useToastStore().notify(`辅助规划已创建 ${plan.jobs.length} 个生图任务，图像将在后台异步生成`, { kind: 'ok' }); const media = useChatMediaStore(); await media.refresh(origin.sid, true).catch(() => {}); }
@@ -195,8 +199,13 @@ export const useChatStore = defineStore('chat', () => {
   async function sendMessage() {
     const session = useSessionStore();
     if (streamingId.value) return;
-    const text = composer.value.trim();
-    if (!text) return;
+    const rawText = composer.value.trim();
+    if (!rawText) return;
+    // `/画 <画面描述>` stays a normal turn, but the visible user text drops the command and the image is embedded in this reply.
+    const drawMatch = rawText.match(/^\/画\s+([\s\S]+)$/);
+    const drawPrompt = drawMatch ? drawMatch[1].trim() : '';
+    const text = drawPrompt || rawText;
+    if (/^\/画(?:\s|$)/.test(rawText) && !drawPrompt) { fail('请在「/画」后填写画面描述，例如：/画 雨夜港口的灯塔'); return; }
     const sid = session.activeId;
     if (!sid) { fail('请先新建一个会话'); return; }
     if (!connectionPayload()) { fail('尚未保存对话配置。请到「配置 → 配置」保存一个模型+预设组合并设为当前。'); return; }
@@ -207,7 +216,7 @@ export const useChatStore = defineStore('chat', () => {
       userMsg = await session.addMessage(sid, { role: 'user', candidates: [text], activeSwipe: 0, included: true });
       if (!stillHere()) {
         // The user message is already persisted on its origin; never replay it into the session now on screen.
-        if (composer.value.trim() === text) composer.value = '';
+        if (composer.value.trim() === rawText) composer.value = '';
         await session.refreshSessionSummary(sid).catch(() => null);
         return;
       }
@@ -221,13 +230,21 @@ export const useChatStore = defineStore('chat', () => {
       if (!stillHere()) return;
       const assistant: Message = { id: localMessageId(), sequence: userMsg.sequence + 1, role: 'assistant', candidates: [''], activeSwipe: 0, included: true, usage: null, streaming: true, createdAt: new Date().toISOString() };
       session.messages.push(assistant);
+      if (drawPrompt) {
+        const media = useChatMediaStore();
+        try {
+          await media.submit({ kind: 'image', prompt: drawPrompt, turnId: assistant.id, placement: { slot: 'inline', target: 'current_reply', anchor: 'end', owner: 'current_speaker' } });
+        } catch (err) {
+          useToastStore().notify('生图失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error', ms: 5500 });
+        }
+      }
       await runStream(sid, assistant, ctx, 'send');
     } catch (err: any) {
       const msg = err instanceof Error ? err.message : String(err);
       if (userMsg && !stillHere()) return;
       error.value = msg;
       useToastStore().notify(msg, { kind: 'error' });
-      if (!userMsg && stillHere() && !composer.value.trim()) composer.value = text;
+      if (!userMsg && stillHere() && !composer.value.trim()) composer.value = rawText;
     }
   }
 
@@ -274,6 +291,12 @@ export const useChatStore = defineStore('chat', () => {
     } catch (err: any) { if (stillHere()) fail(err instanceof Error ? err.message : String(err)); }
   }
   function stopGeneration() { streamAbort.value?.abort(); }
+  /** Open the chat backstage directly on its settings-bearing media tab. */
+  async function openMediaSettings() {
+    backstageTab.value = 'media';
+    backstageOpen.value = true;
+    await useChatMediaStore().loadSettings().catch(() => {});
+  }
 
   async function swipeMessage(id: string, dir: number) {
     const session = useSessionStore();
@@ -406,5 +429,5 @@ export const useChatStore = defineStore('chat', () => {
     const next = updater({ ...(s.appearance || {}) });
     await session.updateSession(s.id, { appearance: next });
   }
-  return { composer, streamingId, error, authorNoteOn, authorNote, contextData, contextLoading, inspectorOpen, fullscreen, backstageOpen, mobileConvsOpen, isStreaming, lastAssistant, lastUsage, refreshContext, setBusy, sendMessage, regenerateMessage, continueMessage, stopGeneration, swipeMessage, editMessage, toggleInclude, deleteMessage, branchMessage, switchConversation, createConversation, startChatForCharacter, deleteConversation, updateSessionAppearance };
+  return { composer, streamingId, error, authorNoteOn, authorNote, contextData, contextLoading, inspectorOpen, fullscreen, backstageOpen, backstageTab, mobileConvsOpen, isStreaming, lastAssistant, lastUsage, refreshContext, setBusy, sendMessage, regenerateMessage, continueMessage, stopGeneration, openMediaSettings, swipeMessage, editMessage, toggleInclude, deleteMessage, branchMessage, switchConversation, createConversation, startChatForCharacter, deleteConversation, updateSessionAppearance };
 });

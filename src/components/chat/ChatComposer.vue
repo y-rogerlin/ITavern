@@ -1,13 +1,241 @@
 <script setup lang="ts">
-import { computed } from 'vue';
+import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useChatStore } from '../../stores/chat';
+import { useChatMediaStore } from '../../stores/chatMedia';
+import { useSessionStore } from '../../stores/session';
 import { useSettingsStore } from '../../stores/settings';
+import { useToastStore } from '../../stores/toast';
 
 const chat = useChatStore();
+const media = useChatMediaStore();
+const session = useSessionStore();
 const settings = useSettingsStore();
+const toast = useToastStore();
 const count = computed(() => chat.contextData?.total ?? 0);
 const windowSize = computed(() => chat.contextData?.window ?? 8192);
 const canSend = computed(() => !!chat.composer.trim() && !chat.isStreaming && !!settings.activeChatConfig);
+const drawCommand = computed(() => /^\/画(?:\s|$)/.test(chat.composer.trim()));
+
+const composerInput = ref<HTMLTextAreaElement | null>(null);
+const audioInput = ref<HTMLInputElement | null>(null);
+const caretPos = ref<number | null>(null);
+const recording = ref(false);
+const recordingElapsed = ref(0);
+const recorder = ref<MediaRecorder | null>(null);
+const micStream = ref<MediaStream | null>(null);
+let recordingTimer: ReturnType<typeof setInterval> | null = null;
+let discardOnStop = false;
+
+const uploadingAudio = ref(0);
+const pendingTranscripts = new Set<string>();
+const autoSendCountdown = ref(0);
+const autoSendText = ref('');
+let autoSendTimer: ReturnType<typeof setInterval> | null = null;
+const sttProcessing = computed(() => (media.jobs || []).some((j) => j.kind === 'stt' && ['pending', 'generating', 'queued'].includes(String(j.status).toLowerCase())));
+const sttBusy = computed(() => uploadingAudio.value > 0 || sttProcessing.value);
+const hasSttBinding = computed(() => !!media.bindings.stt && media.options.stt.some((c) => c.id === media.bindings.stt));
+
+function fmtElapsed(seconds: number) {
+  const safe = Math.max(0, Math.floor(seconds));
+  return String(Math.floor(safe / 60)).padStart(2, '0') + ':' + String(safe % 60).padStart(2, '0');
+}
+function rememberCaret() {
+  const el = composerInput.value;
+  if (el && typeof el.selectionStart === 'number') caretPos.value = el.selectionStart;
+}
+function clearRecordingTimer() { if (recordingTimer) { clearInterval(recordingTimer); recordingTimer = null; } }
+
+function cancelAutoSend(notify = false) {
+  if (autoSendTimer) { clearInterval(autoSendTimer); autoSendTimer = null; }
+  autoSendCountdown.value = 0; autoSendText.value = '';
+  if (notify) toast.notify('已取消语音自动发送，转写保留在输入框');
+}
+function insertAtCaret(text: string) {
+  const current = chat.composer;
+  const pos = caretPos.value == null ? current.length : Math.min(Math.max(caretPos.value, 0), current.length);
+  const before = current.slice(0, pos);
+  const after = current.slice(pos);
+  // True inline insertion is exact; appending at the end keeps the historical single-space separation.
+  const inserted = !after && before && !/\s$/.test(before) ? ' ' + text : text;
+  chat.composer = before + inserted + after;
+  const nextPos = before.length + inserted.length;
+  caretPos.value = nextPos;
+  void nextTick(() => {
+    const el = composerInput.value;
+    if (el && document.activeElement === el) el.setSelectionRange(nextPos, nextPos);
+  });
+}
+function appendTranscript(text: string) {
+  const clean = text.trim();
+  if (!clean) return;
+  cancelAutoSend(false);
+  if (media.automation.voiceAutoSend) {
+    // Auto-send keeps its original semantics: the confirmed transcript replaces the draft and is sent only if untouched.
+    chat.composer = clean;
+    caretPos.value = clean.length;
+    const snapshot = clean;
+    autoSendText.value = snapshot;
+    autoSendCountdown.value = 3;
+    toast.notify('语音转写完成，3 秒后自动发送；修改输入即可取消', { kind: 'info', ms: 3300, actionLabel: '取消自动发送', action: () => cancelAutoSend(true) });
+    autoSendTimer = setInterval(() => {
+      autoSendCountdown.value -= 1;
+      if (autoSendCountdown.value > 0) return;
+      const shouldSend = chat.composer.trim() === snapshot.trim() && !!session.activeId;
+      cancelAutoSend(false);
+      if (shouldSend) void chat.sendMessage();
+    }, 1000);
+    return;
+  }
+  insertAtCaret(clean);
+  toast.notify('转写结果已插入输入框，可编辑后再发送');
+}
+watch(() => chat.composer, (value) => {
+  if (autoSendTimer && value.trim() !== autoSendText.value.trim()) cancelAutoSend(false);
+});
+watch(() => media.automation.voiceAutoSend, (enabled) => {
+  if (!enabled && autoSendTimer) cancelAutoSend(false);
+});
+
+function manualSend() {
+  if (autoSendTimer) cancelAutoSend(false);
+  void chat.sendMessage();
+}
+
+function stopMic() {
+  clearRecordingTimer();
+  try { if (recorder.value && recorder.value.state !== 'inactive') recorder.value.stop(); } catch { /* recorder already stopped */ }
+  micStream.value?.getTracks().forEach((t) => t.stop());
+  micStream.value = null;
+  recording.value = false;
+  recordingElapsed.value = 0;
+}
+async function toggleRecording() {
+  if (recording.value) { stopMic(); return; }
+  if (!hasSttBinding.value) {
+    toast.notify('请先在对话后台「媒体与自动化」绑定可用的语音转文字模型', { kind: 'error' });
+    void chat.openMediaSettings();
+    return;
+  }
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    const originSid = session.activeId || '';
+    discardOnStop = false;
+    micStream.value = stream;
+    const rec = new MediaRecorder(stream, { ...(MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? { mimeType: 'audio/webm;codecs=opus' } : {}) });
+    const chunks: BlobPart[] = [];
+    let failed = false;
+    rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
+    rec.onstop = () => {
+      stream.getTracks().forEach((t) => t.stop());
+      if (micStream.value === stream) micStream.value = null;
+      if (recorder.value === rec) {
+        clearRecordingTimer();
+        recorder.value = null;
+        recording.value = false;
+        recordingElapsed.value = 0;
+      }
+      if (discardOnStop || failed) return;
+      const mime = (rec.mimeType || 'audio/webm').split(';')[0];
+      const blob = new Blob(chunks, { type: mime || 'audio/webm' });
+      void uploadAudio(blob, mime, 'recorded.' + (mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm'), originSid);
+    };
+    rec.onerror = () => {
+      failed = true;
+      stream.getTracks().forEach((t) => t.stop());
+      if (micStream.value === stream) micStream.value = null;
+      if (recorder.value === rec) {
+        clearRecordingTimer();
+        recorder.value = null;
+        recording.value = false;
+        recordingElapsed.value = 0;
+        toast.notify('录音失败，请检查麦克风权限', { kind: 'error' });
+      }
+    };
+    recorder.value = rec;
+    recording.value = true;
+    recordingElapsed.value = 0;
+    rec.start();
+    const startedAt = Date.now();
+    clearRecordingTimer();
+    recordingTimer = setInterval(() => { if (recording.value) recordingElapsed.value = Math.floor((Date.now() - startedAt) / 1000); }, 250);
+  } catch {
+    recording.value = false;
+    micStream.value?.getTracks().forEach((t) => t.stop());
+    micStream.value = null;
+    toast.notify('无法访问麦克风，可点击上传已有音频文件', { kind: 'error' });
+  }
+}
+function blobToDataUrl(blob: Blob) {
+  return new Promise<string>((resolve, reject) => {
+    const r = new FileReader();
+    r.onload = () => resolve(String(r.result || ''));
+    r.onerror = () => reject(new Error('读取录音失败'));
+    r.readAsDataURL(blob);
+  });
+}
+async function uploadAudio(blob: Blob, mime: string, filename: string, sid?: string) {
+  if (!blob.size) { toast.notify('录音内容为空', { kind: 'error' }); return; }
+  if (blob.size > 24 * 1024 * 1024) { toast.notify('录音文件不能超过 24 MB', { kind: 'error' }); return; }
+  if (!hasSttBinding.value) {
+    toast.notify('请先在对话后台「媒体与自动化」绑定可用的语音转文字模型', { kind: 'error' });
+    void chat.openMediaSettings();
+    return;
+  }
+  uploadingAudio.value += 1;
+  try {
+    const audioBase64 = await blobToDataUrl(blob);
+    const job = await media.submit({ kind: 'stt', audioBase64, mimeType: mime, filename, ...(sid ? { sessionId: sid } : {}) });
+    pendingTranscripts.add(job.id);
+    if (!job.sessionId || job.sessionId === session.activeId) toast.notify('语音已提交，正在后台转写');
+  } catch (err) {
+    toast.notify('上传录音失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' });
+  } finally { uploadingAudio.value = Math.max(0, uploadingAudio.value - 1); }
+}
+function pickAudio() {
+  if (!hasSttBinding.value) {
+    toast.notify('请先在对话后台「媒体与自动化」绑定可用的语音转文字模型', { kind: 'error' });
+    void chat.openMediaSettings();
+    return;
+  }
+  audioInput.value?.click();
+}
+async function onAudioPicked(e: Event) {
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
+  input.value = '';
+  if (!file) return;
+  if (!file.type.startsWith('audio/') && file.type !== 'video/webm') { toast.notify('请选择音频文件', { kind: 'error' }); return; }
+  await uploadAudio(file, file.type.split(';')[0] || 'audio/webm', file.name);
+}
+
+watch(() => session.activeId, () => {
+  pendingTranscripts.clear();
+  cancelAutoSend(false);
+  if (recording.value) stopMic();
+  void media.ensureSession().catch(() => {});
+}, { immediate: true });
+watch(() => media.jobs, (list) => {
+  const activeSid = session.activeId;
+  for (const job of list || []) {
+    if (job.kind !== 'stt') continue;
+    const status = String(job.status || '').toLowerCase();
+    if (['pending', 'generating', 'queued'].includes(status)) { pendingTranscripts.add(job.id); continue; }
+    if (!pendingTranscripts.has(job.id)) continue;
+    if (status === 'ready') {
+      pendingTranscripts.delete(job.id);
+      if (job.sessionId === activeSid && job.transcript) appendTranscript(job.transcript);
+    } else if (status === 'failed' || status === 'cancelled') {
+      pendingTranscripts.delete(job.id);
+      if (status === 'failed' && job.sessionId === activeSid) toast.notify('语音转写失败：' + (job.error || '未知错误'), { kind: 'error', ms: 5500 });
+    }
+  }
+}, { deep: true });
+onBeforeUnmount(() => {
+  discardOnStop = true;
+  stopMic();
+  cancelAutoSend(false);
+  media.stopPolling();
+});
 </script>
 
 <template>
@@ -23,22 +251,102 @@ const canSend = computed(() => !!chat.composer.trim() && !chat.isStreaming && !!
     <div class="v-composer-inner">
       <textarea
         id="composer-input"
+        ref="composerInput"
         v-model="chat.composer"
         class="v-composer-textarea"
         rows="2"
-        placeholder="写下一句，或按住 Shift+Enter 换行…"
+        placeholder="写下一句，或按住 Shift+Enter 换行…（输入 /画 画面描述 可内嵌生图）"
         spellcheck="false"
-        @keydown.enter.exact.prevent="chat.sendMessage()"
+        @select="rememberCaret"
+        @click="rememberCaret"
+        @keyup="rememberCaret"
+        @input="rememberCaret"
+        @keydown.enter.exact.prevent="manualSend"
       ></textarea>
+
+      <div v-if="recording || (!recording && sttBusy) || autoSendCountdown > 0 || drawCommand" class="v-composer-voicebar">
+        <span v-if="recording" class="v-voice-chip is-recording" data-testid="voice-recording-state" role="status">
+          <i class="v-voice-rec-dot" aria-hidden="true"></i>
+          <span>录音中</span>
+          <b class="mono">{{ fmtElapsed(recordingElapsed) }}</b>
+          <button type="button" class="v-voice-chip-action" data-action="media-record-stop" @click="toggleRecording">停止并转写</button>
+        </span>
+        <span v-else-if="sttBusy" class="v-voice-chip is-processing" data-testid="voice-transcribing-state" role="status">
+          <i class="v-voice-spinner" aria-hidden="true"></i>
+          <span>正在转写语音…</span>
+        </span>
+        <span v-if="autoSendCountdown > 0" class="v-voice-chip is-countdown" data-testid="voice-autosend-countdown" role="status">
+          <span>转写完成，<b>{{ autoSendCountdown }}</b> 秒后自动发送</span>
+          <button type="button" class="v-voice-chip-action" data-action="voice-autosend-cancel" @click="cancelAutoSend(true)">取消发送</button>
+        </span>
+        <span v-if="drawCommand" class="v-voice-chip is-hint" data-testid="composer-draw-hint">
+          <span>/画 · 生图将嵌入本轮回复</span>
+        </span>
+      </div>
+
       <div class="v-composer-tools">
         <button class="v-text-btn" type="button" :class="{ 'is-active': chat.authorNoteOn }" @click="chat.authorNoteOn = !chat.authorNoteOn">作者注</button>
         <button class="v-text-btn" type="button" @click="chat.inspectorOpen = !chat.inspectorOpen">上下文</button>
+        <span class="v-composer-media-tools" role="group" aria-label="语音与媒体">
+          <button
+            type="button"
+            class="v-composer-icon-btn"
+            :class="{ 'is-recording': recording }"
+            data-action="media-record-toggle"
+            data-testid="composer-mic-btn"
+            :aria-label="recording ? '停止录音并转写' : '录音转文字'"
+            :aria-pressed="recording"
+            :title="recording ? '停止并转写' : '录音转文字'"
+            @click="toggleRecording"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="9" y="3" width="6" height="11" rx="3" /><path d="M5.5 11a6.5 6.5 0 0 0 13 0" /><path d="M12 17.5V21" /><path d="M8.5 21h7" /></svg>
+          </button>
+          <button
+            type="button"
+            class="v-composer-icon-btn"
+            data-action="media-audio-upload"
+            data-testid="composer-audio-upload-btn"
+            aria-label="上传音频转文字"
+            title="上传音频转文字"
+            @click="pickAudio"
+          >
+            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M20.5 11.5 12 20a6 6 0 0 1-8.5-8.5l8-8a4 4 0 0 1 5.7 5.7l-8 8a2 2 0 0 1-2.8-2.8l7.4-7.4" /></svg>
+          </button>
+        </span>
         <span class="mono dim v-context-count">≈ {{ count ? count.toLocaleString() : '—' }} / {{ windowSize.toLocaleString() }} tokens</span>
         <span v-if="!settings.connected" class="foot-note v-composer-off">未连接模型 · 先到设置测试连接</span>
         <span class="v-composer-spacer"></span>
         <button v-if="chat.isStreaming" id="stop-btn" class="btn btn-secondary btn-sm" type="button" @click="chat.stopGeneration()">停止生成</button>
-        <button v-else id="send-btn" class="btn btn-primary btn-sm send-btn" type="button" :disabled="!canSend" @click="chat.sendMessage()">发送</button>
+        <button v-else id="send-btn" class="btn btn-primary btn-sm send-btn" type="button" :disabled="!canSend" @click="manualSend">发送</button>
       </div>
+      <input ref="audioInput" type="file" accept="audio/*,video/webm" hidden data-testid="chat-media-audio-file" @change="onAudioPicked" />
     </div>
   </section>
 </template>
+
+<style scoped>
+.v-composer-media-tools{display:inline-flex;align-items:center;gap:1px;margin-left:1px;padding-left:4px;border-left:1px solid var(--line)}
+.v-composer-icon-btn{display:inline-grid;place-items:center;width:28px;height:26px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text-2);cursor:pointer;transition:color .15s ease,background .15s ease,border-color .15s ease}
+.v-composer-icon-btn:hover{color:var(--accent-hover);background:var(--surface-raised);border-color:var(--line)}
+.v-composer-icon-btn:active{transform:translateY(1px)}
+.v-composer-icon-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.v-composer-icon-btn.is-recording{color:#f2b3a8;background:rgba(192,62,53,.16);border-color:rgba(225,138,128,.45);animation:vComposerMicPulse 1.35s ease-in-out infinite}
+.v-composer-voicebar{display:flex;align-items:center;flex-wrap:wrap;gap:6px;padding:1px 0 5px}
+.v-voice-chip{display:inline-flex;align-items:center;gap:6px;min-height:24px;padding:2px 8px;border:1px solid var(--line);border-radius:999px;background:var(--surface-raised);color:var(--text-2);font-size:10.5px;line-height:1.45;box-sizing:border-box}
+.v-voice-chip b{color:var(--text-strong);font-weight:600;font-variant-numeric:tabular-nums}
+.v-voice-chip.is-recording{border-color:rgba(225,138,128,.38);background:rgba(192,62,53,.12);color:#f0b8ad}
+.v-voice-chip.is-recording b{color:#ffd9cf}
+.v-voice-chip.is-processing{color:var(--text-2)}
+.v-voice-chip.is-countdown{border-color:rgba(226,143,87,.38);background:rgba(218,112,44,.1);color:var(--accent-hover)}
+.v-voice-chip.is-countdown b{color:var(--text-strong)}
+.v-voice-chip.is-hint{border-style:dashed;color:var(--text-3);background:transparent}
+.v-voice-chip-action{display:inline-flex;align-items:center;margin-left:2px;padding:1px 7px;border:1px solid currentColor;border-radius:999px;background:transparent;color:inherit;font:inherit;font-size:10px;line-height:1.5;cursor:pointer;opacity:.86}
+.v-voice-chip-action:hover{opacity:1;background:rgba(255,255,255,.07)}
+.v-voice-chip-action:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.v-voice-rec-dot{flex:none;width:7px;height:7px;border-radius:50%;background:#e57e70;animation:vComposerRecPulse 1.25s ease-out infinite}
+.v-voice-spinner{flex:none;width:12px;height:12px;border:1.5px solid rgba(230,160,105,.25);border-top-color:var(--accent-hover);border-radius:50%;animation:vComposerSpin .8s linear infinite}
+@keyframes vComposerSpin{to{transform:rotate(360deg)}}
+@keyframes vComposerRecPulse{0%{box-shadow:0 0 0 0 rgba(229,126,112,.5)}70%{box-shadow:0 0 0 5px rgba(229,126,112,0)}100%{box-shadow:0 0 0 0 rgba(229,126,112,0)}}
+@keyframes vComposerMicPulse{0%,100%{box-shadow:0 0 0 0 rgba(225,138,128,0)}50%{box-shadow:0 0 0 3px rgba(225,138,128,.14)}}
+@media(max-width:640px){.v-voice-chip{font-size:10px}.v-composer-media-tools{padding-left:2px}}
+</style>

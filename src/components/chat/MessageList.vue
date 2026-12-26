@@ -3,13 +3,26 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import type { ComponentPublicInstance } from 'vue';
 import { useSessionStore } from '../../stores/session';
 import { useChatStore } from '../../stores/chat';
+import { useChatMediaStore, type ChatMediaBlock } from '../../stores/chatMedia';
 import { useVirtualList } from '../../composables/useVirtualList';
 import MessageItem from './MessageItem.vue';
 
 const session = useSessionStore();
 const chat = useChatStore();
+const media = useChatMediaStore();
 const scroller = ref<HTMLElement | null>(null);
 const count = computed(() => session.messages.length);
+// Character-card / gallery blocks have no message target and are shown in-flow at the foot of the latest reply.
+const extraMediaBlocks = computed<ChatMediaBlock[]>(() => (media.blocks || [])
+  .filter((b) => !b.targetMessageId && !b.turnId && ['image', 'tts', 'audio'].includes(String(b.kind || '').toLowerCase()))
+  .slice()
+  .sort((a, b) => (Number(a.order) || 0) - (Number(b.order) || 0)));
+const extraMediaIndex = computed(() => {
+  const list = session.messages;
+  if (!list.length) return -1;
+  for (let i = list.length - 1; i >= 0; i -= 1) if (list[i].role === 'assistant') return i;
+  return list.length - 1;
+});
 const virtualizer = useVirtualList(count, scroller, 150, 6, (index) => session.messages[index]?.id ?? index);
 const virtualItems = computed(() => virtualizer.value.getVirtualItems());
 const totalSize = computed(() => virtualizer.value.getTotalSize());
@@ -75,6 +88,12 @@ watch([() => session.messages, () => session.messages.length], async ([next, nex
 watch(() => session.messages.at(-1)?.candidates[session.messages.at(-1)?.activeSwipe || 0]?.length || 0, () => {
   if (stickBottom && scroller.value) scroller.value.scrollTop = scroller.value.scrollHeight;
 });
+async function keepMediaInView() {
+  await nextTick();
+  requestAnimationFrame(() => { if (stickBottom) settleBottom(0); });
+}
+// Pending placeholders and finished attachments change row heights; keep a bottom-pinned thread pinned.
+watch(() => media.blocks, () => { if (stickBottom) void keepMediaInView(); }, { deep: true });
 onMounted(async () => { stickBottom = true; await nextTick(); toBottom(); });
 onBeforeUnmount(() => { loadingOlderInProgress = false; });
 </script>
@@ -92,7 +111,11 @@ onBeforeUnmount(() => { loadingOlderInProgress = false; });
           :style="{ transform: `translateY(${vi.start}px)` }"
         >
           <div class="v-message-column">
-            <MessageItem :message="session.messages[vi.index]" />
+            <MessageItem
+              :message="session.messages[vi.index]"
+              :extra-blocks="vi.index === extraMediaIndex ? extraMediaBlocks : undefined"
+              @media-layout="keepMediaInView"
+            />
           </div>
         </div>
       </div>

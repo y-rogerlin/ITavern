@@ -73,7 +73,13 @@ class ChatToolOrchestrator:
             if self.media is None:
                 warnings.append("媒体任务服务不可用"); continue
             try:
-                job = self.media.create_job({"sessionId": sid, "kind": "image", "prompt": action["arguments"]["prompt"], **({"size": action["arguments"]["size"]} if action["arguments"].get("size") else {})})
+                args = action["arguments"]
+                request = {"sessionId": sid, "kind": "image", "prompt": args["prompt"]}
+                if args.get("size"): request["size"] = args["size"]
+                if args.get("placement"): request["placement"] = args["placement"]
+                turn_id = data.get("turnId")
+                if turn_id is not None and turn_id != "": request["turnId"] = turn_id
+                job = self.media.create_job(request)
                 jobs.append(job); tool_results.append(tool_result_message(action, job))
             except ChatMediaError as exc:
                 warnings.append(exc.message)

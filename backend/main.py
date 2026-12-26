@@ -298,9 +298,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "3.0.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "3.1.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "3.0.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "3.1.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -333,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "3.0.0"
+                data["version"] = "3.1.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -488,7 +488,14 @@ class Handler(BaseHTTPRequestHandler):
             if m:
                 s = REPO.get_session(m.group(1))
                 if not s: self._error(404, "session not found")
-                else: self._json(200, s)
+                else:
+                    if CHAT_MEDIA is not None:
+                        try:
+                            s["mediaBlocks"] = CHAT_MEDIA.list_blocks(s["id"])
+                            s["mediaJobs"] = CHAT_MEDIA.list_jobs(s["id"], 50)
+                        except Exception:
+                            s.setdefault("mediaBlocks", []); s.setdefault("mediaJobs", [])
+                    self._json(200, s)
                 return
             m = re.fullmatch(r"/api/books/([^/]+)", path)
             if m:
@@ -524,6 +531,8 @@ class Handler(BaseHTTPRequestHandler):
                 payload = REPO.chat_backstage(sid, limit)
                 if CHAT_MEDIA is not None:
                     payload["mediaJobs"] = CHAT_MEDIA.list_jobs(sid, 50); payload["features"]["mediaTasks"] = True
+                    try: payload["mediaBlocks"] = CHAT_MEDIA.list_blocks(sid)
+                    except Exception: payload["mediaBlocks"] = []
                 self._json(200, payload); return
             if path == "/api/chat/media/settings":
                 cfg = REPO.get_settings().get("chatMedia") or {}
@@ -537,7 +546,14 @@ class Handler(BaseHTTPRequestHandler):
                 if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
                 q = parse_qs(parsed.query); sid = (q.get("sessionId") or [""])[0]
                 if not sid: self._error(400, "sessionId is required"); return
-                self._json(200, {"items": CHAT_MEDIA.list_jobs(sid)}); return
+                jobs = CHAT_MEDIA.list_jobs(sid); self._json(200, {"items": jobs, "blocks": CHAT_MEDIA.list_blocks(sid)}); return
+            if path == "/api/chat/blocks":
+                if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
+                q = parse_qs(parsed.query); sid = (q.get("sessionId") or [""])[0]
+                if not sid: self._error(400, "sessionId is required"); return
+                raw_limit = (q.get("limit") or ["200"])[0]
+                limit = int(raw_limit) if str(raw_limit).isdigit() else 200
+                blocks = CHAT_MEDIA.list_blocks(sid, limit); self._json(200, {"items": blocks, "blocks": blocks}); return
             m = re.fullmatch(r"/api/chat/media/([^/]+)/content", path)
             if m:
                 if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
@@ -588,6 +604,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/chat/tools/plan":
             if CHAT_ORCHESTRATOR is None: raise ValueError("chat tool orchestrator is not available")
             self._json(200, CHAT_ORCHESTRATOR.plan(self._json_body(4 * 1024 * 1024))); return
+        if path == "/api/chat/blocks/bind-turn":
+            if CHAT_MEDIA is None: raise ChatMediaError("chat media manager is not available", 503)
+            self._json(200, CHAT_MEDIA.bind_turn(self._json_body(1024 * 1024))); return
         if path == "/api/chat/media":
             if CHAT_MEDIA is None: raise ChatMediaError("chat media manager is not available", 503)
             self._json(200, {"job": CHAT_MEDIA.create_job(self._json_body(40 * 1024 * 1024))}); return
@@ -730,10 +749,18 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, REPO.create_session(self._json_body())); return
         m = re.fullmatch(r"/api/sessions/([^/]+)/messages", path)
         if m:
-            self._json(200, REPO.create_message(m.group(1), self._json_body())); return
+            saved = REPO.create_message(m.group(1), self._json_body())
+            if CHAT_MEDIA is not None:
+                try: CHAT_MEDIA.bind_turn_matches(m.group(1), saved.get("id"))
+                except Exception: pass
+            self._json(200, saved); return
         m = re.fullmatch(r"/api/sessions/([^/]+)/messages/restore", path)
         if m:
-            self._json(200, REPO.create_message(m.group(1), self._json_body())); return
+            saved = REPO.create_message(m.group(1), self._json_body())
+            if CHAT_MEDIA is not None:
+                try: CHAT_MEDIA.bind_turn_matches(m.group(1), saved.get("id"))
+                except Exception: pass
+            self._json(200, saved); return
         m = re.fullmatch(r"/api/sessions/([^/]+)/branch", path)
         if m:
             self._json(200, REPO.branch_session(m.group(1), self._json_body())); return
@@ -860,7 +887,11 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             item = REPO.update_message(m.group(1), m.group(2), data)
             if not item: self._error(404, "message not found")
-            else: self._json(200, item)
+            else:
+                if CHAT_MEDIA is not None and item.get("role") == "assistant":
+                    try: CHAT_MEDIA.bind_turn_matches(m.group(1), item.get("id") or m.group(2))
+                    except Exception: pass
+                self._json(200, item)
             return
         m = re.fullmatch(r"/api/providers/([^/]+)", path)
         if m:
