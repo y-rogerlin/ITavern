@@ -24,11 +24,13 @@ from server import auth as legacy_auth, upstream
 from backend.database.repo import Repo
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
+from backend.chat_media import ChatMediaError, ChatMediaManager
 from backend.security import redact_urls_in_text
 from backend.plugins import MAX_INSTALL_JSON_BYTES, MAX_PACKAGE_BYTES, PluginError, PluginManager, decode_base64_package
 from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, ST_VIRTUAL_MODULES, STCompatError, STCompatManager
 
 REPO = Repo(os.environ.get("LIN_TAVERN_DATA_DIR") or None)
+CHAT_MEDIA: ChatMediaManager | None = None
 STAGE = None
 PLUGIN_MANAGER: PluginManager | None = None
 ST_COMPAT_MANAGER: STCompatManager | None = None
@@ -517,7 +519,33 @@ class Handler(BaseHTTPRequestHandler):
                     self._error(400, "sessionId is required"); return
                 raw_limit = (q.get("limit") or ["100"])[0]
                 limit = int(raw_limit) if str(raw_limit).isdigit() else 100
-                self._json(200, REPO.chat_backstage(sid, limit)); return
+                payload = REPO.chat_backstage(sid, limit)
+                if CHAT_MEDIA is not None:
+                    payload["mediaJobs"] = CHAT_MEDIA.list_jobs(sid, 50); payload["features"]["mediaTasks"] = True
+                self._json(200, payload); return
+            if path == "/api/chat/media/settings":
+                cfg = REPO.get_settings().get("chatMedia") or {}
+                options = {kind: [{"id": c["id"], "name": c["name"], "kind": c.get("kind"), "valid": bool(c.get("valid"))} for c in REPO.list_configs() if c.get("kind") == kind and c.get("valid")] for kind in ("image", "tts", "stt")}
+                self._json(200, {"bindings": {kind: cfg.get(key) or None for kind, key in (("image", "imageConfigId"), ("tts", "ttsConfigId"), ("stt", "sttConfigId"))}, "options": options}); return
+            if path == "/api/chat/media":
+                if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
+                q = parse_qs(parsed.query); sid = (q.get("sessionId") or [""])[0]
+                if not sid: self._error(400, "sessionId is required"); return
+                self._json(200, {"items": CHAT_MEDIA.list_jobs(sid)}); return
+            m = re.fullmatch(r"/api/chat/media/([^/]+)/content", path)
+            if m:
+                if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
+                item = CHAT_MEDIA.content(m.group(1))
+                if not item: self._error(404, "chat media content not found"); return
+                safe = item["mime"] if item["mime"].startswith(("image/", "audio/")) else "application/octet-stream"
+                self._send(200, item["data"], safe, {"Cache-Control": "private, max-age=31536000, immutable", "ETag": '"' + m.group(1) + '"', "Content-Disposition": "inline", "Content-Security-Policy": "default-src 'none'; sandbox"}); return
+            m = re.fullmatch(r"/api/chat/media/([^/]+)", path)
+            if m:
+                if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
+                item = CHAT_MEDIA.get_job(m.group(1))
+                if not item: self._error(404, "chat media job not found")
+                else: self._json(200, item)
+                return
             if path.startswith("/api/"):
                 self._error(404, "api not found"); return
             if path.startswith("/plugin-assets/"):
@@ -529,6 +557,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(exc.status, exc.message, code=exc.code, **exc.extra)
         except STCompatError as exc:
             self._error(exc.status, exc.message, code=exc.code, **exc.extra)
+        except ChatMediaError as exc:
+            self._error(exc.status, exc.message, code=exc.code)
         except KeyError as exc:
             self._error(404, str(exc).strip("'"))
         except ValueError as exc:
@@ -549,6 +579,14 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/import":
             data = self._json_body(32 * 1024 * 1024)
             self._json(200, REPO.import_state(data)); return
+        if path == "/api/chat/media":
+            if CHAT_MEDIA is None: raise ChatMediaError("chat media manager is not available", 503)
+            self._json(200, {"job": CHAT_MEDIA.create_job(self._json_body(40 * 1024 * 1024))}); return
+        m = re.fullmatch(r"/api/chat/media/([^/]+)/(retry|cancel)", path)
+        if m:
+            if CHAT_MEDIA is None: raise ChatMediaError("chat media manager is not available", 503)
+            result = CHAT_MEDIA.retry(m.group(1)) if m.group(2) == "retry" else CHAT_MEDIA.cancel(m.group(1))
+            self._json(200, {"job": result}); return
         if path == "/api/plugins/install":
             self._handle_plugin_install(); return
         m = re.fullmatch(r"/api/plugins/([a-z][a-z0-9-]{0,39})/(enable|disable)", path)
@@ -920,6 +958,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(exc.status, exc.message, code=exc.code, **exc.extra)
         except STCompatError as exc:
             self._error(exc.status, exc.message, code=exc.code, **exc.extra)
+        except ChatMediaError as exc:
+            self._error(exc.status, exc.message, code=exc.code)
         except KeyError as exc:
             self._error(404, str(exc).strip("'"))
         except mr.ModelRuntimeError as exc:
@@ -1179,10 +1219,12 @@ class PluginHTTPServer(ThreadingHTTPServer):
 
 def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | None = None, data_dir: str | None = None, auth_enabled: bool | None = None,
                   plugins_dir: str | None = None, package_dir: str | None = None, tls_cert: str | None = None, tls_key: str | None = None):
-    global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER
+    global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER, CHAT_MEDIA
     if data_dir:
         REPO = Repo(data_dir)
     REPO.init()
+    CHAT_MEDIA = ChatMediaManager(REPO, start_worker=os.environ.get("LIN_TAVERN_CHAT_MEDIA_WORKER", "1") != "0")
+    CHAT_MEDIA.start()
     if site_dir:
         SITE_DIR = pathlib.Path(site_dir).resolve()
     if auth_enabled is not None:
@@ -1212,7 +1254,10 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | Non
         try:
             manager.shutdown()
         finally:
-            raw_server_close()
+            try:
+                if CHAT_MEDIA is not None: CHAT_MEDIA.shutdown()
+            finally:
+                raw_server_close()
 
     server.server_close = close_server_and_plugins  # type: ignore[method-assign]
     try:

@@ -74,6 +74,7 @@ DEFAULT_SETTINGS = {
     "activeConfigId": None,
     "configs": {"selectedId": None, "defaultId": None},
     "memory": {"threshold": 0.42, "topK": 4, "scope": {"chat": True, "character": False, "global": False}},
+    "chatMedia": {"imageConfigId": None, "ttsConfigId": None, "sttConfigId": None},
     "presets": {"selectedId": None, "defaultId": None},
     "worldbooks": {"selectedBookId": None},
     "characters": {"selectedId": None},

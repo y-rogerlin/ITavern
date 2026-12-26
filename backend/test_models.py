@@ -345,7 +345,7 @@ class ModelConfigBackendTests(unittest.TestCase):
         session = self.ok("POST", "/api/sessions", {"charId": char["id"], "title": "账本会话", "configId": config["id"]})
         sid = session["id"]
         before = self.ok("GET", f"/api/chat/backstage?sessionId={sid}")
-        self.assertEqual((before["stats"]["calls"], before["calls"], before["features"]), (0, [], {"mediaTasks": False, "automation": False}))
+        self.assertEqual((before["stats"]["calls"], before["calls"], before["features"]), (0, [], {"mediaTasks": True, "automation": False})); self.assertEqual(before["mediaJobs"], [])
         status, stream = self.call("POST", "/api/chat/completions", {"configId": config["id"], "sessionId": sid, "messageId": "assistant-msg-1", "mode": "send", "messages": [{"role": "user", "content": "记录这次调用"}]})
         self.assertEqual(status, 200); self.assertIn("pong", str(stream)); self.assertEqual(MockModelHandler.requests[-1]["body"].get("stream"), True)
         after = self.ok("GET", f"/api/chat/backstage?sessionId={sid}")

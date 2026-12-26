@@ -257,6 +257,37 @@ CREATE TABLE IF NOT EXISTS chat_model_calls (
 CREATE INDEX IF NOT EXISTS idx_chat_calls_session_started ON chat_model_calls(session_id, started_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chat_calls_session_status ON chat_model_calls(session_id, status);
 
+CREATE TABLE IF NOT EXISTS chat_media_jobs (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  message_id TEXT,
+  kind TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  config_id TEXT,
+  config_name TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  prompt TEXT NOT NULL DEFAULT '',
+  params_json TEXT NOT NULL DEFAULT '{}',
+  input_audio BLOB,
+  input_mime TEXT NOT NULL DEFAULT '',
+  input_filename TEXT NOT NULL DEFAULT '',
+  output_data BLOB,
+  output_mime TEXT NOT NULL DEFAULT '',
+  output_filename TEXT NOT NULL DEFAULT '',
+  transcript TEXT NOT NULL DEFAULT '',
+  result_json TEXT NOT NULL DEFAULT '{}',
+  error TEXT NOT NULL DEFAULT '',
+  attempts INTEGER NOT NULL DEFAULT 0,
+  max_attempts INTEGER NOT NULL DEFAULT 3,
+  lease_token TEXT,
+  lease_expires_at REAL,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  completed_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_chat_media_session_created ON chat_media_jobs(session_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_media_status ON chat_media_jobs(status, created_at);
+
 CREATE TABLE IF NOT EXISTS archive_items (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,
