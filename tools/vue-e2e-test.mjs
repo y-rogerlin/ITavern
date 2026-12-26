@@ -555,9 +555,11 @@ async function main() {
   const modelByKind = {}; const presetByKind = { kind_chat: null }; const cfgByKind = {};
   await step('配置工作区：设置不再保留模型界面；六类模型添加界面顶部横向切换、各自高级参数、自定义参数与请求头', async () => {
     await page.locator('.topbar .icon-btn[title="设置"]').click(); await page.waitForSelector('.v-settings-drawer');
-    assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'stage');
-    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['剧情推进', '数据备份']);
-    assert.equal(await page.locator('.v-settings-drawer').innerText().then((t) => t.includes('默认采样参数') || t.includes('模型提供商 · ') || t.includes('还没有模型提供商')), false, 'settings drawer keeps no model management UI');
+    assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'data');
+    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份']);
+    const drawerText = await page.locator('.v-settings-drawer').innerText();
+    assert.equal(drawerText.includes('默认采样参数') || drawerText.includes('模型提供商 · ') || drawerText.includes('还没有模型提供商'), false, 'settings drawer keeps no model management UI');
+    assert.ok(drawerText.includes('数据与备份'));
     assert.equal(await page.locator('.v-settings-drawer #setting-msg-size').count(), 0);
     assert.equal(await page.locator('[data-action="settings-go-models"]').count(), 1);
     await page.locator('.v-settings-drawer .overlay-foot button', { hasText: '关闭' }).click(); await page.waitForFunction(() => !window.__itavern.app.settingsOpen);
@@ -715,12 +717,44 @@ async function main() {
     await page.screenshot({ path: path.join(shots, 'vue-e2e-invoke-tts.png') });
   });
 
-  await step('配置切换/删除撤销/模型删除撤销恢复配置；设置仅数据备份；导出含配置；重置清空模型与配置', async () => {
+  await step('经典对话：输入框发送消息，经当前对话配置调用 mock 上游，流式显示并持久化', async () => {
+    await goTab('chat');
+    await page.waitForFunction((id) => window.__itavern.app.view === 'chat' && window.__itavern.session.activeId === id && !window.__itavern.chat.isStreaming, sessionId, { timeout: 8000 });
+    const seeded = await page.evaluate(() => JSON.parse(JSON.stringify(window.__itavern.session.messages)));
+    assert.equal(seeded.length, 3, 'seed session holds the greeting and two rendering fixtures');
+    const promptText = '夜安，旧港。请记住雾灯。'; const upstreamBefore = lastUpstream.length;
+    await page.fill('#composer-input', promptText);
+    await page.waitForFunction((chatId) => { const btn = document.querySelector('#send-btn'); return !!btn && !btn.disabled && window.__itavern.settings.activeChatConfig?.id === chatId; }, chatCfg.id);
+    await page.locator('#send-btn').click();
+    await page.waitForFunction(({ sid, count }) => { const s = window.__itavern.session; const c = window.__itavern.chat; return s.activeId === sid && s.messages.length === count && !c.isStreaming && c.composer === ''; }, { sid: sessionId, count: seeded.length + 2 }, { timeout: 15000 });
+    await waitUntil(async () => (await api(`/api/sessions/${sessionId}`)).messageCount === seeded.length + 2, 6000, 80, 'classic chat messages persisted');
+    const tail = await page.evaluate(() => JSON.parse(JSON.stringify(window.__itavern.session.messages.slice(-2))));
+    const sent = lastUpstream.slice(upstreamBefore).filter((r) => r.path.endsWith('/chat/completions')).at(-1); assert.ok(sent, 'classic send must call the mock upstream');
+    assert.ok(Array.isArray(sent.body.messages) && sent.body.messages.some((m) => m.role === 'user' && m.content === promptText), 'assembled context carries the typed user message');
+    // The mock echoes the final context message verbatim (here the character's trailing post-history instruction).
+    const contextLast = sent.body.messages.at(-1)?.content || ''; assert.ok(contextLast); const expectedReply = `回声：${contextLast}`; assert.notEqual(expectedReply, `回声：${promptText}`);
+    assert.deepEqual(tail.map((m) => m.role), ['user', 'assistant']);
+    assert.equal(tail[0].candidates[0], promptText); assert.equal(tail[1].candidates[0], expectedReply); assert.equal(tail[1].stopped, false); assert.ok(tail[1].id); assert.equal(tail[1].sequence, seeded.at(-1).sequence + 2);
+    const persisted = (await api(`/api/sessions/${sessionId}/messages?limit=20`)).messages.slice(-2);
+    assert.deepEqual(persisted.map((m) => ({ role: m.role, text: m.candidates[0] })), [{ role: 'user', text: promptText }, { role: 'assistant', text: expectedReply }]);
+    assert.equal(sent.body.model, 'mock-model'); assert.equal(sent.body.stream, true); assert.equal(sent.body.temperature, 0.6); assert.equal(sent.body.max_tokens, 1024); assert.equal(sent.body.top_k, 20); assert.equal(sent.headers['x-tier'], 'preset');
+    await waitUntil(async () => { const users = await page.locator('.v-messages-scroller .v-message.role-user .v-message-content').allInnerTexts(); const replies = await page.locator('.v-messages-scroller .v-message.role-assistant .v-message-content').allInnerTexts(); return users.at(-1)?.includes(promptText) && replies.at(-1)?.includes(expectedReply); }, 6000, 80, 'sent prompt and streamed reply rendered');
+    await page.screenshot({ path: path.join(shots, 'vue-e2e-chat-send.png') });
+  });
+
+  await step('配置切换/删除撤销/模型删除撤销恢复配置；设置仅数据备份；默认脱敏导出模型/预设/配置；重置清空模型与配置', async () => {
+    await goTab('config'); await page.locator('[data-config-tab="configs"]').click(); await page.waitForSelector('[data-config-create]');
     const embId = cfgByKind.embedding;
     await page.locator(`[data-config-id="${embId}"] [data-action="config-activate"]`).click();
     await page.waitForFunction((id) => window.__itavern.settings.activeConfigId === id, embId);
-    assert.ok((await page.locator('.topbar .connection').innerText()).includes('嵌入配置'));
+    // Active-config ID may point at any model kind, but the topbar explicitly labels the usable chat configuration.
+    assert.equal((await api('/api/configs')).activeConfigId, embId);
+    assert.equal(await page.evaluate((chatId) => window.__itavern.settings.activeChatConfig?.id === chatId && window.__itavern.settings.connected === true, chatCfg.id), true, 'embedding activation leaves the valid chat configuration ready');
+    assert.ok((await page.locator('.topbar .connection').innerText()).includes('端到端对话配置'), 'topbar keeps showing the active chat configuration, not the embedding configuration');
+    assert.equal((await page.locator('.topbar .connection').innerText()).includes('嵌入配置'), false);
     await page.locator(`[data-config-id="${chatCfg.id}"] [data-action="config-activate"]`).click(); await page.waitForFunction((id) => window.__itavern.settings.activeConfigId === id, chatCfg.id);
+    assert.equal((await api('/api/configs')).activeConfigId, chatCfg.id);
+    assert.ok((await page.locator('.topbar .connection').innerText()).includes('端到端对话配置'));
     await page.locator(`[data-config-id="${chatCfg.id}"] .v-config-card-title .v-text-btn`).click();
     await page.locator('[data-config-rename]').fill('端到端对话配置·改名'); await page.locator('[data-config-id="' + chatCfg.id + '"] .v-config-card-title .btn-primary').click();
     await waitUntil(async () => (await api('/api/configs')).items.find((c) => c.id === chatCfg.id)?.name === '端到端对话配置·改名', 5000, 80, 'config renamed');
@@ -738,14 +772,27 @@ async function main() {
     const restoredCfg = await page.evaluate((id) => window.__itavern.settings.configs.find((c) => c.id === id && c.valid), chatCfg.id); assert.ok(restoredCfg, 'undo restores the exact deleted configuration snapshot'); assert.equal(restoredCfg.name, '端到端对话配置·改名'); assert.equal(restoredCfg.kind, 'chat');
     const restoredProvider = await page.evaluate((id) => window.__itavern.settings.providers.find((p) => p.id === id), chatModel.id); assert.ok(restoredProvider); assert.equal(restoredProvider.model, 'mock-model'); assert.equal(restoredProvider.defaults.temperature, 0.34); assert.deepEqual(restoredProvider.extraParams, { top_k: 40, shared: 'model', model_only: 'yes' });
     await page.locator('.topbar .icon-btn[title="设置"]').click(); await page.waitForSelector('.v-settings-drawer');
-    assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'stage');
+    assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'data');
+    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份']);
     await page.locator('.v-settings-drawer .settings-tab', { hasText: '数据备份' }).click(); await sleep(120);
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('规范化表'));
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('6 配置'));
     const [download] = await Promise.all([page.waitForEvent('download', { timeout: 8000 }), page.locator('.v-settings-drawer .settings-actions .btn-primary', { hasText: '导出当前数据' }).click()]);
     assert.match(download.suggestedFilename(), /^itavern-export-\d{8}-\d{4}\.json$/);
-    const dlPath = await download.path(); const exported = JSON.parse(fs.readFileSync(dlPath, 'utf8'));
-    assert.ok(exported.characters.some((c) => c.name === '测试角色·临')); assert.ok(exported.presets.some((p) => p.name === '实测预设')); assert.equal(exported.sessions.length, 2); assert.equal(exported.providers.length, 6); assert.equal(exported.configs.length, 6); assert.ok(exported.configs.some((c) => c.name === '端到端对话配置·改名')); assert.ok(exported.providers.some((p) => p.kind === 'image' && p.defaults.output_format === 'webp')); assert.ok(exported.providers.some((p) => p.extraParams?.steps === 20)); assert.equal(typeof exported.settings, 'object'); assert.ok(exported.settings.settings); assert.ok(exported.settings.stage);
+    const dlPath = await download.path(); const exportedText = fs.readFileSync(dlPath, 'utf8'); const exported = JSON.parse(exportedText);
+    // Current backup contract is the portable configuration snapshot, not a full dump of chats or characters.
+    assert.equal(exported.schema, 'itavern.state.v1'); assert.equal(exported.version, 1); assert.equal(exported.secretsIncluded, false); assert.ok(!Number.isNaN(Date.parse(exported.exportedAt)));
+    assert.deepEqual(Object.keys(exported).sort(), ['configs', 'exportedAt', 'presets', 'providers', 'schema', 'secretsIncluded', 'version']);
+    assert.equal(exported.providers.length, 6); assert.equal(exported.configs.length, 6); assert.ok(exported.presets.some((p) => p.name === '实测预设'));
+    assert.ok(exported.configs.some((c) => c.name === '端到端对话配置·改名'));
+    const exportedChat = exported.providers.find((p) => p.kind === 'chat'); const exportedImage = exported.providers.find((p) => p.kind === 'image'); const exportedPreset = exported.presets.find((p) => p.name === '实测预设');
+    assert.equal(exportedChat.apiKey, ''); assert.equal(exportedChat.defaults.temperature, 0.34); assert.deepEqual(exportedChat.extraParams, { top_k: 40, shared: '***', model_only: '***' });
+    assert.ok(exported.providers.every((p) => p.apiKey === ''), 'default export never contains plaintext API keys');
+    assert.ok(exported.providers.every((p) => Object.values(p.extraHeaders || {}).every((v) => v === '***' || v === '')), 'default export redacts every custom header value');
+    assert.equal(exportedImage.defaults.n, 2); assert.equal(exportedImage.defaults.output_format, '***'); assert.deepEqual(exportedImage.extraParams, { steps: '***', shared: '***' }, 'free-form parameters outside the numeric/boolean allowlist are redacted');
+    assert.equal(exportedPreset.params.temperature, 0.6); assert.deepEqual(exportedPreset.extraParams, { top_k: 20, shared: '***', preset_only: '***' }); assert.equal(exportedPreset.extraHeaders['x-tier'], '***');
+    assert.equal(/\bsk-local-(chat|embedding|image|rerank|stt|tts)\b/.test(exportedText), false, 'default export must not leak local API keys');
+    assert.equal(exportedText.includes('Bearer sk-local-'), false);
     await page.locator('.v-settings-drawer .settings-actions .btn', { hasText: '重置为空状态' }).click(); await page.locator('#confirm-reset-btn').click();
     await page.waitForFunction(() => window.__itavern.catalog.characters.length === 0 && window.__itavern.catalog.presets.length === 0 && window.__itavern.catalog.books.length === 0 && window.__itavern.catalog.memorySources.length === 0 && window.__itavern.session.sessions.length === 0 && window.__itavern.settings.providers.length === 0 && window.__itavern.settings.configs.length === 0 && window.__itavern.settings.activeConfigId === null, null, { timeout: 8000 });
     await page.waitForFunction(() => window.__itavern.imports.rows.length === 0 && window.__itavern.session.messages.length === 0, null, { timeout: 6000 });

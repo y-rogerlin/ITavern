@@ -143,3 +143,9 @@ npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不�
 ## 10. v2.3.0：首个真实 ST 官方扩展兼容
 
 官方 EmojiPicker 固定提交在真实 Edge 不透明源沙箱未 mock 通过 8/8（见 docs/SILLYTAVERN-COMPAT.md §8）；新增有界非持久内存 Storage 回退和同扩展绝对 chunk 路由。此前只读静态报告的限制仍然成立，不将此次单扩展实测扩展为完整 ST 生态保证。
+
+## 11. v2.3.1 后续验证：认证沙箱与经典综合 E2E 收敛
+
+- 新增 `tools/st-compat-auth-official-test.mjs`：真实临时启用登录门，Edge 经 `/login` 登录后安装并运行固定提交的官方 EmojiPicker。8/8 通过：证明不透明沙箱的 bootstrap/官方入口/懒加载 chunk 请求服务端均无 Cookie 但仍返回200且 chunk 哈希匹配；未登录 API 401 JSON、不存在资源404 JSON；表情插入成功且零页面/控制台错误。测试只使用临时随机凭据与临时数据。
+- 经典综合 E2E `tools/vue-e2e-test.mjs` 已迁移到当前产品契约：**20/20 通过**（基线14/19）。五个旧失败均为过时断言：设置抽屉现为数据备份、可选舞台设置已迁出、嵌入配置激活不覆盖当前可用对话配置、默认导出为脱敏可移植状态；另新增真实点击发送、上游参数/上下文、流式回复与双方消息 SQLite 持久化检查。未发现这些失败对应产品回归。
+- 命令：`npm run test:st-compat-official-auth`、`npm test`。

@@ -30,6 +30,7 @@
     "test:plugins": "python tools/run_plugin_tests.py",
     "test:st-compat": "node tools/st-compat-test.mjs",
     "test:st-compat-backend": "python -m unittest backend.test_st_compat -v",
+    "test:st-compat-official-auth": "node tools/st-compat-auth-official-test.mjs",
     "test:audit": "python -m unittest backend.test_audit_security backend.test_audit_stage",
     "test:audit-worldstate": "node tools/audit-worldstate-test.mjs",
     "test:audit-chat-switch": "node tools/audit-chat-switch-test.mjs"

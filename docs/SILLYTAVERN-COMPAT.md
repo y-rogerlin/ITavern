@@ -105,3 +105,12 @@ SillyTavern 的 UI 扩展不是一套稳定的跨宿主插件 ABI，而是**直�
   2. `/scripts/extensions/third-party/<repo>/<rel>` 仅映射至安装记录中来源仓库唯一匹配且已启用、逐文件校验通过的同一个扩展；不能映射宿主任意路径，不提供代理。
 - 帧内提供的 ST 形状 DOM 仍是最小子集（`#sheld/#chat/#send_form/#send_textarea/#rightSendForm/#leftSendForm/#extensionsMenu` 与两个设置槽），不是完整 ST DOM/CSS/主题承诺；依赖深层 `script.js` 导入、未打包 NPM 模块、slash command、生成拦截器或后端私有端点的扩展仍需专门适配。
 - 可复现命令：`node tools/st-compat-official-emoji-test.mjs`（离线复用可传 `ST_EMOJI_OFFICIAL_TARBALL`）。本地 authored fixture `node tools/st-compat-real-extension-test.mjs` 与原有 `node tools/st-compat-test.mjs` 同时通过。
+
+## 9. v2.3.1：开启登录门时的官方 EmojiPicker 实测
+
+- 可复现命令：`npm run test:st-compat-official-auth`（等价于 `node tools/st-compat-auth-official-test.mjs`；离线复用同样可传 `ST_EMOJI_OFFICIAL_TARBALL`）。本次实测 8/8 步通过。
+- 测试为每次运行生成随机临时凭据，按 `AuthGate` 的 PBKDF2-HMAC-SHA256 格式只把临时 `auth.json` 写入系统临时目录，并通过现有临时 fixture 后端的临时启动包装强制 `auth_enabled=True`。凭据、数据库、认证文件、日志、解压的官方文件都在临时目录，不使用生产凭据或数据，退出时删除。
+- 真实 Edge 159 从 `/login` 提交 `username`、`password`、`next`（该登录表单没有 CSRF 隐藏字段要求），收到 `303 -> /` 与 HttpOnly、SameSite=Lax 的临时 `lin_session`；应用报告 `authRequired=true`，携带该会话的 `/api/health` 指向临时数据库。随后通过已登录浏览器的 API 安装固定提交的官方扩展并显式启用：`Emoji Picker v1.0.0`，32 个校验后的官方文件，状态 `ready`。
+- 刷新后官方扩展仅在 `sandbox="allow-scripts"` 的 iframe 内运行：`window.origin === "null"`，读取父页面文档抛出 `SecurityError`；帧内官方 `#addEmojiButton` 就绪，点击打开 352×435、190 个按钮并聚焦搜索框的 `em-emoji-picker`，点击 Grinning Face 将 `Hi ` 变为 `Hi 😀`（恰一次 input，U+1F600），宿主 DOM 不出现官方控件或输入框。页面错误 0、控制台错误 0。
+- 认证边界实测（服务端记录是否收到 `Cookie` 请求头）：登录 POST 无 Cookie；API 安装 POST 与启用 POST 均收到临时 `lin_session` 并返回 200。iframe **文档导航**由已登录宿主页面发起，Edge 会照常附带宿主 Cookie；但该文档是不透明源，读不到会话，且该静态文件本身可无会话访问。真正由不透明帧发起的三个请求——兼容桥 `__compat__/bridge.js`、官方入口 `dist/index.js`、懒加载 `714.index.js`——浏览器与服务端均确认未携带 Cookie，仍全部 200；直连无 Cookie 的 `frame.html` 与原官方 chunk 也均 200，后者字节哈希等于固定官方 `dist/714.index.js`。
+- 完全无会话时：`GET /api/st-compat/extensions` 返回 401 JSON（`需要登录后访问`），不泄露扩展列表；`GET /st-extensions/nonexistent` 返回 404 JSON（`ST compatibility extension not found`、无 `Location`），不是登录重定向或登录 HTML。
