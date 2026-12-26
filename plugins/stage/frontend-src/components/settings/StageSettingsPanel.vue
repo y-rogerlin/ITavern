@@ -118,15 +118,12 @@ async function saveNow() {
       </fieldset>
     </div>
 
-    <div class="settings-section-title spaced">推进引擎 <span class="side-note">默认单窗口剧情推进：一张故事卡、主卡设定来源、逐角色模型；其他引擎仅供调试或兼容</span></div>
+    <div class="settings-section-title spaced">推进引擎 <span class="side-note">统一多模型推进 · 无需选择</span></div>
     <div class="v-stage-runtime-grid">
-      <label class="form-row"><span>活动引擎 <small>顶栏「剧情」默认使用单窗口多模型推进；调试工作台保留完整时间线 / 记忆 / 账本 / 媒体面板</small></span>
-        <select class="select" data-setting="runtime-engine" :value="settings.stage.runtime.engine || 'card'" @change="settings.stage.runtime.engine = (($event.target as HTMLSelectElement).value as 'card' | 'world' | 'legacy'); touch()">
-          <option value="card">单窗口剧情推进（默认 · 一张故事卡 / 多模型自主推进）</option>
-          <option value="world">世界模拟工作台（高级调试 · 虚拟化时间线 / 记忆 / 账本）</option>
-          <option value="legacy">旧演出（阶段1兼容）</option>
-        </select>
-      </label>
+      <div class="v-stage-engine-fact" role="note" data-engine-fact="world">
+        <strong>统一多模型推进</strong>
+        <small>所有剧情都由同一个单窗口世界引擎（world）驱动：多个角色模型并行提议，规则引擎统一裁定，旁白模型把进展写入同一张故事卡。没有其他可切换的推进引擎。</small>
+      </div>
       <label class="form-row"><span>每刻最多并行角色提议</span><input class="input mono" type="number" min="1" max="8" step="1" data-setting="runtime-maxCharactersPerTick" v-model.number="settings.stage.runtime.maxCharactersPerTick" @change="touch" /></label>
       <label class="form-row"><span>每拍 token 预算上限</span><input class="input mono" type="number" min="1" max="100000000" step="100" data-setting="runtime-maxTokensPerBeat" v-model.number="settings.stage.runtime.maxTokensPerBeat" @change="touch" /></label>
       <label class="form-row"><span>全局最大并发模型调用</span><input class="input mono" type="number" min="1" max="32" step="1" data-setting="runtime-globalMaxConcurrentCalls" v-model.number="settings.stage.runtime.globalMaxConcurrentCalls" @change="touch" /></label>
@@ -219,6 +216,9 @@ async function saveNow() {
 .v-stage-lore-config .form-row { margin: 0; gap: 3px; }
 .v-stage-lore-config .input, .v-stage-lore-config .select { height: 27px; font-size: 10.5px; }
 .v-stage-runtime-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 8px 14px; margin-bottom: 12px; }
+.v-stage-engine-fact { grid-column: 1 / -1; display: flex; flex-direction: column; gap: 4px; padding: 9px 11px; border: 1px solid var(--line); background: var(--surface-canvas); }
+.v-stage-engine-fact strong { color: var(--text-strong); font-size: 11.5px; font-weight: 600; }
+.v-stage-engine-fact small { color: var(--text-3); font-size: 10px; line-height: 1.65; }
 .v-stage-runtime-grid .form-row { margin: 0; gap: 4px; }
 .v-stage-runtime-grid .input { height: 28px; font-size: 11px; }
 .v-stage-check { display: flex; align-items: flex-start; gap: 8px; padding: 6px 8px; border: 1px solid var(--line); background: var(--surface-canvas); cursor: pointer; }

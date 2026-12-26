@@ -62,9 +62,9 @@ flowchart LR
 | 前端 P1-4 | P1 竞态 | 切 A→B 旧详情/额外请求可覆盖 B 并开旧流 | **已修**：选择代次+sid 在所有 await 后验证，旧 extras 丢弃 |
 | 前端 P1-5 | P1 状态 | 乐观 pacing 回滚以代理身份比较原始对象恒失败 | **已修**：命令 token+字段匹配，旧失败不能盖新状态 |
 | 节奏回归 | P1 核心可用性 | 基线 card E2E 自动推进在第一刻后被 legacy `maxAutoBeats=1` 停掉，与新「自动直到停止/硬预算」冲突 | **已修并真实验收**：显式 `auto.start` 持久 `indefinite`，legacy resume/skip/手动仍遵守旧配额；card **11/11** |
-| 前端 P1-3 | P1 数据丢失 | 生成中切会话 abort 后旧目标查不到，助手草稿可能不落库 | 未修；需捕获发起 sid/目标持久化，影响用户数据，下一轮优先 |
-| 前端 P1-6 | P1 兼容 | ST 桥仅监听 activeId/messages.length，漏空助手后的流式、编辑、swipe | 未修；应显式 chat 事件或签名节流+ack；当前文档未宣称完整事件兼容 |
-| 前端 P1-7 | P1 误导 | 设置可选 card/world/legacy 但入口仅卡片，后端强制 world | 未修；下一轮隐藏无效选项或实现真实路由，避免假配置 |
+| 前端 P1-3 | P1 数据丢失 | 生成中切会话 abort 后旧目标查不到，助手草稿可能不落库 | **批次1已修**：捕获 origin sid、目标消息与原数组；流增量不再依赖当前可见数组，后台 finally 写回原会话并仅刷新 origin 缓存键；后台快照不得覆盖更新缓存。7 项 Node 回归覆盖 send/regenerate/continue、停止与 pre-stream 竞态。极端快速切回仍靠 loadLatest 收敛 |
+| 前端 P1-6 | P1 兼容 | ST 桥仅监听 activeId/messages.length，漏空助手后的流式、编辑、swipe | **批次1已修主要事件**：深 watcher + 30ms 尾 flush 的派生 tracker，补 sent/received、stream_token_received/message_edited、message_swiped、generation_started/stopped/ended、删除/分页/切会话，历史加载只快照不伪装新消息；14 项回归。仍不宣称任意真实 ST 扩展兼容 |
+| 前端 P1-7 / P2-5 | P1 误导 / P2 | 设置可选 card/world/legacy 但只实现 world；stageReady 漏总开关 | **批次1已修**：移除假下拉为只读「统一多模型推进」，stageReady 要求 enabled，禁用时向导阻止创建；13 断言。旧独立世界 UI 脚本的 runtime-engine 选择器随旧界面淘汰，待清理 |
 | S-03/04/05 | P2 安全 | 启发式脱敏未覆盖 `key/sig`、URL userinfo；迁移/VACUUM 残影；Windows ACL/轮换原子性 | 保留并注明限制；当前按可信单管理员部署。下一轮采用安全白名单导出与统一清洗 |
 | S-06 | P2 安全 | 原生 TLS Secure Cookie、next 制表符开放跳转 | **已修**并回归，保留 env/反代兼容 |
 | S-08 | P2 安全授权 | ST 更新重装时把用户停用的扩展重新启用 | **已修**：已有记录继承 enabled，不兼容更新仍禁用 |
@@ -116,3 +116,10 @@ npm.cmd run test:st-compat       # 真实 Edge 9/9；GitHub 为假客户端
 npm.cmd run test:group-chat      # 真实应用+观察台，10 项检查
 npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不作绿色门
 ```
+
+
+## 7. 批次 1：数据完整性与显式配置（未改版本号，待批次发布）
+
+范围严格限制为三个局部修复，不做 core-stage 边界重写。新增可复现回归：`tools/audit-chat-switch-test.mjs` 7/7、`tools/audit-st-bridge-test.mjs` 14/14、`tools/stage-ready-test.mjs` 13 断言；两套类型检查与构建通过。真实 Edge：卡片剧场 11/11、ST compat 9/9、群聊观察台通过。构建后的 stage2.0.1 包 SHA-256 `4fd2963386a1c6ee7d9d69fae6e7d671ebc3f98c333b72559eb575e5a5d15b6a`（批次发布用，不覆盖此前公网发布记录）。
+
+保留下一批：F1 stage 窄接口、S-01 完整认证/签名、经典综合 E2E 迁移、跨进程向量租约与导出白名单。

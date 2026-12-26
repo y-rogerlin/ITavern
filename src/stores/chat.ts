@@ -2,6 +2,7 @@ import { defineStore } from 'pinia';
 import { computed, ref } from 'vue';
 import type { ContextData, Message, Session } from '../types';
 import { ApiError, post, streamChat } from '../services/api';
+import { cacheMessagesIfNotNewer } from '../composables/useChatPersistence';
 import { useSessionStore } from './session';
 import { useSettingsStore } from './settings';
 import { useCatalogStore } from './catalog';
@@ -10,6 +11,19 @@ import { useToastStore } from './toast';
 function localMessageId() {
   const rnd = (globalThis.crypto?.randomUUID?.() || `${Date.now()}-${Math.random().toString(16).slice(2)}`).replace(/-/g, '').slice(0, 18);
   return 'm-' + rnd;
+}
+
+function appendCandidateDelta(target: Message, delta: string) {
+  const i = Math.min(Math.max(target.activeSwipe, 0), target.candidates.length - 1);
+  target.candidates[i] = (target.candidates[i] || '') + delta;
+}
+
+interface GenerationOrigin {
+  sid: string;
+  messages: Message[];
+  hasMore: boolean;
+  total: number;
+  startedAt: number;
 }
 
 export const useChatStore = defineStore('chat', () => {
@@ -63,46 +77,56 @@ export const useChatStore = defineStore('chat', () => {
   }
   function setBusy(id: string | null) { streamingId.value = id; }
 
-  async function persistFinished(target: Message, mode: 'send' | 'regenerate' | 'continue', stopped: boolean) {
+  async function persistFinished(origin: GenerationOrigin, target: Message, mode: 'send' | 'regenerate' | 'continue', stopped: boolean) {
     const session = useSessionStore();
-    const sid = session.activeId;
-    if (!sid) return;
-    const live = session.messages.find((m) => m.id === target.id);
-    if (!live) return;
-    live.streaming = false; live.stopped = stopped;
-    const active = Math.max(0, Math.min(live.activeSwipe, live.candidates.length - 1));
-    const text = String(live.candidates[active] || '');
+    const sid = origin.sid;
+    const ownsVisible = () => session.activeId === sid && session.messagesSessionId === sid;
+    target.streaming = false; target.stopped = stopped;
+    const active = Math.max(0, Math.min(target.activeSwipe, target.candidates.length - 1));
+    const text = String(target.candidates[active] || '');
+    let saved: Message;
     if (mode === 'send') {
       if (!text.trim()) {
-        session.messages = session.messages.filter((m) => m.id !== live.id);
+        if (ownsVisible()) session.messages = session.messages.filter((m) => m.id !== target.id);
         const summary = await session.refreshSessionSummary(sid).catch(() => null);
-        if (summary) { session.total = summary.messageCount; session.cacheCurrent(); }
+        if (summary && ownsVisible()) { session.total = summary.messageCount; session.cacheCurrent(); }
         return;
       }
-      const saved = await session.addMessage(sid, { id: live.id, sequence: live.sequence, role: live.role, candidates: [...live.candidates], activeSwipe: active, included: live.included, usage: live.usage || null, stopped, createdAt: live.createdAt });
-      session.replaceMessage(saved);
+      saved = await session.addMessage(sid, { id: target.id, sequence: target.sequence, role: target.role, candidates: [...target.candidates], activeSwipe: active, included: target.included, usage: target.usage || null, stopped, createdAt: target.createdAt });
     } else {
-      await session.patchMessage(sid, live.id, { candidates: [...live.candidates], activeSwipe: active, usage: live.usage || null, stopped });
+      saved = await session.patchMessage(sid, target.id, { candidates: [...target.candidates], activeSwipe: active, usage: target.usage || null, stopped });
     }
+    if (ownsVisible()) session.replaceMessage(saved);
     const summary = await session.refreshSessionSummary(sid).catch(() => null);
-    if (summary) { session.total = summary.messageCount; session.cacheCurrent(); }
-    refreshContext().catch(() => {});
+    if (ownsVisible()) {
+      if (summary) { session.total = summary.messageCount; session.cacheCurrent(); }
+      refreshContext().catch(() => {});
+      return;
+    }
+    // Origin is in the background: refresh only its own cache key, never the visible session or a newer snapshot.
+    const snapshot = origin.messages.map((m) => (m.id === saved.id ? saved : m));
+    if (!snapshot.some((m) => m.id === saved.id)) snapshot.push(saved);
+    snapshot.sort((a, b) => a.sequence - b.sequence);
+    const total = summary?.messageCount ?? Math.max(origin.total, snapshot.length);
+    await cacheMessagesIfNotNewer(sid, snapshot, origin.hasMore, total, origin.startedAt);
   }
 
-  async function runStream(target: Message, ctx: ContextData, mode: 'send' | 'regenerate' | 'continue') {
+  async function runStream(originSid: string, target: Message, ctx: ContextData, mode: 'send' | 'regenerate' | 'continue') {
     const session = useSessionStore();
     const settings = useSettingsStore();
-    if (!connectionPayload() || !ctx.configId) { target.streaming = false; setBusy(null); throw new ApiError('请先在「配置 → 配置」中保存并激活一个有效的对话配置（模型 + 预设）'); }
+    if (!connectionPayload() || !ctx.configId) { target.streaming = false; if (streamingId.value === target.id) setBusy(null); throw new ApiError('请先在「配置 → 配置」中保存并激活一个有效的对话配置（模型 + 预设）'); }
     const ctrl = new AbortController();
     streamAbort.value = ctrl;
     setBusy(target.id);
     target.streaming = true; target.stopped = false; error.value = '';
+    // Stream deltas and the final write stay bound to the originating session/target even if the user switches away.
+    const origin: GenerationOrigin = { sid: originSid, messages: session.messages, hasMore: session.hasMore, total: session.total, startedAt: Date.now() };
     let stopped = false;
     try {
       // Send only the config reference at request time: model advanced defaults + preset overrides resolve live on the backend.
       await streamChat({ configId: ctx.configId, messages: ctx.messages }, {
-        onDelta: (delta) => session.appendDelta(target.id, delta),
-        onUsage: (usage) => { const live = session.messages.find((m) => m.id === target.id); if (live) live.usage = usage; },
+        onDelta: (delta) => appendCandidateDelta(target, delta),
+        onUsage: (usage) => { target.usage = usage; },
         onReasoning: () => { /* reasoning can be surfaced later; display stays token-isolated */ },
       }, ctrl.signal);
     } catch (err: any) {
@@ -113,18 +137,17 @@ export const useChatStore = defineStore('chat', () => {
         stopped = true;
         useToastStore().notify(msg, { kind: 'error' });
         if (mode === 'regenerate') {
-          const live = session.messages.find((m) => m.id === target.id);
+          const live = target;
           if (live && !(live.candidates[live.activeSwipe] || '').trim() && live.candidates.length > 1) {
             live.candidates.pop(); live.activeSwipe = Math.max(0, live.candidates.length - 1);
           }
         }
       }
     } finally {
-      streamAbort.value = null;
-      setBusy(null);
+      if (streamAbort.value === ctrl) streamAbort.value = null;
+      if (streamingId.value === target.id) setBusy(null);
       try {
-        const live = session.messages.find((m) => m.id === target.id);
-        if (live) await persistFinished(live, mode, stopped);
+        await persistFinished(origin, target, mode, stopped);
       } catch (e: any) {
         const msg = e instanceof Error ? e.message : String(e);
         error.value = '保存回复失败：' + msg;
@@ -143,28 +166,40 @@ export const useChatStore = defineStore('chat', () => {
     if (!connectionPayload()) { fail('尚未保存对话配置。请到「配置 → 配置」保存一个模型+预设组合并设为当前。'); return; }
     error.value = '';
     let userMsg: Message | null = null;
+    const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
     try {
       userMsg = await session.addMessage(sid, { role: 'user', candidates: [text], activeSwipe: 0, included: true });
+      if (!stillHere()) {
+        // The user message is already persisted on its origin; never replay it into the session now on screen.
+        if (composer.value.trim() === text) composer.value = '';
+        await session.refreshSessionSummary(sid).catch(() => null);
+        return;
+      }
       session.replaceMessage(userMsg);
       session.messages.sort((a, b) => a.sequence - b.sequence);
       composer.value = '';
       session.upsertSession({ ...(session.activeSession as Session), preview: text.slice(0, 48), messageCount: (session.activeSession?.messageCount || 0) + 1 });
       const ctx = await refreshContext();
       if (!ctx) throw new ApiError('无法生成上下文');
+      // Switched away while the context was being built: generation never started, so do not attach it to another session.
+      if (!stillHere()) return;
       const assistant: Message = { id: localMessageId(), sequence: userMsg.sequence + 1, role: 'assistant', candidates: [''], activeSwipe: 0, included: true, usage: null, streaming: true, createdAt: new Date().toISOString() };
       session.messages.push(assistant);
-      await runStream(assistant, ctx, 'send');
+      await runStream(sid, assistant, ctx, 'send');
     } catch (err: any) {
       const msg = err instanceof Error ? err.message : String(err);
+      if (userMsg && !stillHere()) return;
       error.value = msg;
       useToastStore().notify(msg, { kind: 'error' });
-      if (!userMsg) composer.value = text;
+      if (!userMsg && stillHere() && !composer.value.trim()) composer.value = text;
     }
   }
 
   async function regenerateMessage(id: string) {
     const session = useSessionStore();
     if (streamingId.value) return;
+    const sid = session.activeId;
+    if (!sid) return;
     const target = session.messages.find((m) => m.id === id);
     if (!target || target.role !== 'assistant') return;
     if (!connectionPayload()) { fail('尚未保存有效的对话配置'); return; }
@@ -172,28 +207,35 @@ export const useChatStore = defineStore('chat', () => {
     const oldLen = target.candidates.length;
     target.candidates.push('');
     target.activeSwipe = target.candidates.length - 1;
+    const rollback = () => { target.candidates.splice(oldLen); target.activeSwipe = Math.max(0, oldLen - 1); };
+    const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
     try {
       const ctx = await refreshContext(id);
       if (!ctx) throw new Error('无法生成上下文');
-      await runStream(target, ctx, 'regenerate');
+      if (!stillHere()) { rollback(); return; }
+      await runStream(sid, target, ctx, 'regenerate');
     } catch (err: any) {
-      target.candidates.splice(oldLen); target.activeSwipe = Math.max(0, oldLen - 1);
-      fail(err instanceof Error ? err.message : String(err));
+      rollback();
+      if (stillHere()) fail(err instanceof Error ? err.message : String(err));
     }
   }
 
   async function continueMessage(id: string) {
     const session = useSessionStore();
     if (streamingId.value) return;
+    const sid = session.activeId;
+    if (!sid) return;
     const target = session.messages.find((m) => m.id === id);
     if (!target || target.role !== 'assistant') return;
     if (!connectionPayload()) { fail('尚未保存有效的对话配置'); return; }
     error.value = '';
+    const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
     try {
       const ctx = await refreshContext(null, true);
       if (!ctx) throw new Error('无法生成上下文');
-      await runStream(target, ctx, 'continue');
-    } catch (err: any) { fail(err instanceof Error ? err.message : String(err)); }
+      if (!stillHere()) return;
+      await runStream(sid, target, ctx, 'continue');
+    } catch (err: any) { if (stillHere()) fail(err instanceof Error ? err.message : String(err)); }
   }
   function stopGeneration() { streamAbort.value?.abort(); }
 

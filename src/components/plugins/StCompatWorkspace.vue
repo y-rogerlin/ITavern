@@ -1,3 +1,211 @@
+<script lang="ts">
+export const ST_BRIDGE_SYNC_INTERVAL_MS = 30;
+
+export type StBridgeRole = 'user' | 'assistant';
+
+export interface StBridgeSourceMessage {
+  id?: unknown;
+  role?: unknown;
+  candidates?: readonly unknown[];
+  activeSwipe?: unknown;
+  streaming?: unknown;
+  stopped?: unknown;
+}
+
+export interface StBridgeMessageState {
+  id: string;
+  role: StBridgeRole;
+  candidates: string[];
+  activeSwipe: number;
+  streaming: boolean;
+  stopped: boolean;
+}
+
+export interface StBridgeState {
+  chatId: string;
+  loading: boolean;
+  messages: StBridgeMessageState[];
+}
+
+export interface StBridgeEvent {
+  event: string;
+  args: unknown[];
+}
+
+export interface StBridgePlan {
+  snapshot: boolean;
+  events: StBridgeEvent[];
+}
+
+export interface StBridgeUpdateOptions {
+  resync?: boolean;
+}
+
+export interface StBridgeTracker {
+  update(next: StBridgeState, options?: StBridgeUpdateOptions): StBridgePlan;
+  reset(state: StBridgeState): void;
+}
+
+export function collectStBridgeState(
+  chatId: string | null | undefined,
+  messages: readonly StBridgeSourceMessage[] | null | undefined,
+  loading = false,
+): StBridgeState {
+  const collected: StBridgeMessageState[] = [];
+  for (const message of messages || []) {
+    if (!message || (message.role !== 'user' && message.role !== 'assistant')) continue;
+    const rawCandidates = Array.isArray(message.candidates) ? message.candidates : [];
+    const candidates = rawCandidates.map((value) => (typeof value === 'string' ? value : String(value ?? '')));
+    const numericSwipe = Number(message.activeSwipe);
+    const activeSwipe = Number.isFinite(numericSwipe)
+      ? Math.min(Math.max(Math.trunc(numericSwipe), 0), Math.max(candidates.length - 1, 0))
+      : 0;
+    collected.push({
+      id: String(message.id ?? ''),
+      role: message.role,
+      candidates,
+      activeSwipe,
+      streaming: message.streaming === true,
+      stopped: message.stopped === true,
+    });
+  }
+  return { chatId: String(chatId || ''), loading: loading === true, messages: collected };
+}
+
+function cloneStBridgeState(state: StBridgeState): StBridgeState {
+  return {
+    chatId: state.chatId,
+    loading: state.loading,
+    messages: state.messages.map((message) => ({ ...message, candidates: [...message.candidates] })),
+  };
+}
+
+function sameCandidates(previous: readonly string[], next: readonly string[]): boolean {
+  if (previous.length !== next.length) return false;
+  for (let index = 0; index < previous.length; index += 1) {
+    if (previous[index] !== next[index]) return false;
+  }
+  return true;
+}
+
+function streamDelta(previous: StBridgeMessageState, next: StBridgeMessageState): string | null {
+  if (previous.activeSwipe !== next.activeSwipe) return null;
+  if (!previous.streaming && !next.streaming) return null;
+  if (previous.candidates.length !== next.candidates.length) return null;
+  let delta = '';
+  for (let index = 0; index < next.candidates.length; index += 1) {
+    if (index === next.activeSwipe) {
+      const before = previous.candidates[index] || '';
+      const after = next.candidates[index] || '';
+      if (!after.startsWith(before)) return null;
+      delta = after.slice(before.length);
+    } else if (previous.candidates[index] !== next.candidates[index]) {
+      return null;
+    }
+  }
+  return delta || null;
+}
+
+function generationStartType(previous: StBridgeState, next: StBridgeMessageState): string {
+  const old = previous.messages.find((message) => message.id === next.id);
+  if (!old) return 'normal';
+  if (next.candidates.length > old.candidates.length) return 'regenerate';
+  if (next.candidates.length === old.candidates.length && next.activeSwipe === old.activeSwipe) return 'continue';
+  return 'normal';
+}
+
+export function createStBridgeTracker(initial?: StBridgeState): StBridgeTracker {
+  let previous: StBridgeState | null = initial ? cloneStBridgeState(initial) : null;
+
+  function reset(state: StBridgeState): void {
+    previous = cloneStBridgeState(state);
+  }
+
+  function update(nextState: StBridgeState, options: StBridgeUpdateOptions = {}): StBridgePlan {
+    const next = cloneStBridgeState(nextState);
+    if (!previous) {
+      previous = next;
+      return { snapshot: true, events: [] };
+    }
+    const prior = previous;
+    previous = next;
+    if (next.chatId !== prior.chatId) {
+      return { snapshot: true, events: [{ event: 'chat_id_changed', args: [next.chatId] }] };
+    }
+    if (options.resync || next.loading || prior.loading) return { snapshot: true, events: [] };
+
+    if (prior.messages.length > 0 && next.messages.length > prior.messages.length) {
+      const offset = next.messages.length - prior.messages.length;
+      const olderPrefix = prior.messages.every((message, index) => next.messages[offset + index].id === message.id);
+      if (olderPrefix) return { snapshot: true, events: [{ event: 'more_messages_loaded', args: [] }] };
+    }
+
+    const priorById = new Map<string, { index: number; message: StBridgeMessageState }>();
+    prior.messages.forEach((message, index) => priorById.set(message.id, { index, message }));
+    const nextById = new Map<string, { index: number; message: StBridgeMessageState }>();
+    next.messages.forEach((message, index) => nextById.set(message.id, { index, message }));
+
+    const events: StBridgeEvent[] = [];
+    const wasStreaming = prior.messages.some((message) => message.streaming);
+    const streaming = next.messages.filter((message) => message.streaming);
+    if (!wasStreaming && streaming.length) {
+      events.push({ event: 'generation_started', args: [generationStartType(prior, streaming[0]), {}, false] });
+    }
+
+    for (let index = 0; index < next.messages.length; index += 1) {
+      const message = next.messages[index];
+      if (priorById.has(message.id)) continue;
+      events.push({ event: message.role === 'user' ? 'message_sent' : 'message_received', args: [index] });
+    }
+
+    for (let index = 0; index < next.messages.length; index += 1) {
+      const message = next.messages[index];
+      const old = priorById.get(message.id)?.message;
+      if (!old) continue;
+      const candidatesChanged = !sameCandidates(old.candidates, message.candidates);
+      const activeChanged = old.activeSwipe !== message.activeSwipe;
+      const statusChanged = old.streaming !== message.streaming || old.stopped !== message.stopped || old.role !== message.role;
+      if (activeChanged) events.push({ event: 'message_swiped', args: [index] });
+      if (candidatesChanged) {
+        if (!activeChanged) {
+          const delta = streamDelta(old, message);
+          if (delta !== null) events.push({ event: 'stream_token_received', args: [index, delta] });
+        }
+        events.push({ event: 'message_edited', args: [index] });
+      }
+      if (statusChanged && !candidatesChanged && !activeChanged) events.push({ event: 'message_updated', args: [index] });
+    }
+
+    for (let index = 0; index < prior.messages.length; index += 1) {
+      if (!nextById.has(prior.messages[index].id)) events.push({ event: 'message_deleted', args: [index] });
+    }
+
+    if (wasStreaming && !streaming.length) {
+      let stopped = false;
+      let endIndex = -1;
+      let removedIndex = -1;
+      for (let index = 0; index < prior.messages.length; index += 1) {
+        const old = prior.messages[index];
+        if (!old.streaming) continue;
+        const live = nextById.get(old.id);
+        if (!live) {
+          if (removedIndex < 0) removedIndex = index;
+          continue;
+        }
+        endIndex = live.index;
+        if (live.message.stopped) stopped = true;
+      }
+      if (stopped) events.push({ event: 'generation_stopped', args: [] });
+      else events.push({ event: 'generation_ended', args: [endIndex >= 0 ? endIndex : Math.max(removedIndex, 0)] });
+    }
+
+    return { snapshot: events.length > 0, events };
+  }
+
+  return { update, reset };
+}
+</script>
+
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import type { Message } from '../../types';
@@ -32,6 +240,7 @@ const EVENT_TYPES: Record<string, string> = {
   MESSAGE_SWIPED: 'message_swiped',
   MESSAGE_UPDATED: 'message_updated',
   MESSAGE_SWIPE_DELETED: 'message_swipe_deleted',
+  MORE_MESSAGES_LOADED: 'more_messages_loaded',
   CHARACTER_MESSAGE_RENDERED: 'character_message_rendered',
   USER_MESSAGE_RENDERED: 'user_message_rendered',
   GENERATION_STARTED: 'generation_started',
@@ -83,6 +292,11 @@ const nonces = reactive(new Map<string, string>());
 const statuses = reactive<Record<string, StRuntimeStatus>>({});
 const activeId = ref('');
 const frameEl = ref<HTMLIFrameElement | null>(null);
+const bridgeTracker = createStBridgeTracker();
+let bridgeSyncTimer: ReturnType<typeof setTimeout> | null = null;
+let bridgeDirty = false;
+let bridgeLastSync = 0;
+let bridgeResync = false;
 
 const enabled = computed<StCompatRecord[]>(() => plugins.stEnabled);
 const active = computed<StCompatRecord | null>(() => enabled.value.find((ext) => ext.id === activeId.value) || null);
@@ -161,6 +375,38 @@ function buildContext(): StHostContext {
     eventSource: null,
     event_types: { ...EVENT_TYPES },
   };
+}
+
+function readBridgeState(): StBridgeState {
+  return collectStBridgeState(session.activeId, session.messages, session.loading);
+}
+bridgeTracker.reset(readBridgeState());
+
+function syncBridgeNow(): void {
+  if (bridgeSyncTimer !== null) {
+    clearTimeout(bridgeSyncTimer);
+    bridgeSyncTimer = null;
+  }
+  bridgeDirty = false;
+  bridgeLastSync = Date.now();
+  const plan = bridgeTracker.update(readBridgeState(), { resync: bridgeResync });
+  bridgeResync = false;
+  if (!plan.snapshot && !plan.events.length) return;
+  const id = activeId.value;
+  const nonce = id ? nonces.get(id) || '' : '';
+  if (!id || !nonce) return;
+  if (plan.snapshot && !postToFrame(id, nonce, { type: 'snapshot', context: buildContext() })) return;
+  for (const item of plan.events) postToFrame(id, nonce, { type: 'event', event: item.event, args: item.args });
+}
+function scheduleBridgeSync(resync = false): void {
+  if (resync) bridgeResync = true;
+  bridgeDirty = true;
+  if (bridgeSyncTimer !== null) return;
+  const wait = Math.max(0, ST_BRIDGE_SYNC_INTERVAL_MS - (Date.now() - bridgeLastSync));
+  bridgeSyncTimer = setTimeout(() => {
+    bridgeSyncTimer = null;
+    if (bridgeDirty) syncBridgeNow();
+  }, wait);
 }
 
 function randomNonce(): string {
@@ -268,44 +514,25 @@ watch(enabled, (list) => {
   else deactivateExtension();
 }, { immediate: true });
 
-// Best-effort host events: a fresh snapshot always precedes chat/message events. Not the full SillyTavern event set.
+// Derived from the reactive chat store, not a length counter: streamed text and swipes mutate in place.
 watch(
-  () => [session.activeId, session.messages.length] as const,
-  ([chatId, length], previous) => {
-    const id = activeId.value;
-    const nonce = id ? nonces.get(id) || '' : '';
-    if (!id || !nonce) return;
-    const [previousChatId, previousLength] = previous || [chatId, length];
-    if (chatId !== previousChatId) {
-      if (postToFrame(id, nonce, { type: 'snapshot', context: buildContext() })) {
-        postToFrame(id, nonce, { type: 'event', event: 'chat_id_changed', args: [chatId || ''] });
-      }
-      return;
-    }
-    if (length > previousLength) {
-      const context = buildContext();
-      if (!postToFrame(id, nonce, { type: 'snapshot', context })) return;
-      if (session.loading) return;
-      const added = session.messages.slice(previousLength, length)
-        .filter((message) => message && (message.role === 'user' || message.role === 'assistant'));
-      if (!added.length) return;
-      let index = Math.max(0, context.chat.length - added.length);
-      for (const message of added) {
-        postToFrame(id, nonce, {
-          type: 'event',
-          event: message.role === 'user' ? 'message_sent' : 'message_received',
-          args: [index],
-        });
-        index += 1;
-      }
-      return;
-    }
-    if (length < previousLength) postToFrame(id, nonce, { type: 'snapshot', context: buildContext() });
-  },
+  () => [session.activeId, session.loading, session.messages] as const,
+  () => scheduleBridgeSync(),
+  { deep: true },
+);
+watch(
+  () => session.loading,
+  (loading) => { if (loading) scheduleBridgeSync(true); },
+  { flush: 'sync' },
 );
 
 onMounted(() => window.addEventListener('message', onMessage));
 onBeforeUnmount(() => {
+  if (bridgeSyncTimer !== null) {
+    clearTimeout(bridgeSyncTimer);
+    bridgeSyncTimer = null;
+  }
+  bridgeDirty = false;
   window.removeEventListener('message', onMessage);
   clearTransientState();
   activeId.value = '';

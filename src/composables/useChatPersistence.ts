@@ -14,13 +14,27 @@ export interface SessionSnapshot { sessions: Session[]; ts: number; }
 
 function plain<T>(value: T): T { return JSON.parse(JSON.stringify(value)); }
 
+function messageSnapshot(messages: Message[], hasMore: boolean, total: number): MessageSnapshot {
+  return { messages: plain(messages.slice(-600)), hasMore, total, ts: Date.now() };
+}
+
 export async function cacheMessages(sessionId: string, messages: Message[], hasMore: boolean, total: number): Promise<void> {
   try {
     const db = await dbPromise;
     // keep the cache bounded: the last 600 loaded messages per session
-    const snapshot: MessageSnapshot = { messages: plain(messages.slice(-600)), hasMore, total, ts: Date.now() };
-    await db.put('messages', snapshot, sessionId);
+    await db.put('messages', messageSnapshot(messages, hasMore, total), sessionId);
   } catch { /* cache is best effort */ }
+}
+
+/** Writes a finished background session snapshot under its own key unless a snapshot newer than `notNewerThan` already exists. */
+export async function cacheMessagesIfNotNewer(sessionId: string, messages: Message[], hasMore: boolean, total: number, notNewerThan: number): Promise<boolean> {
+  try {
+    const db = await dbPromise;
+    const existing = await db.get('messages', sessionId) as MessageSnapshot | undefined;
+    if (existing && existing.ts > notNewerThan) return false;
+    await db.put('messages', messageSnapshot(messages, hasMore, total), sessionId);
+    return true;
+  } catch { return false; /* cache is best effort */ }
 }
 
 export async function readCachedMessages(sessionId: string): Promise<MessageSnapshot | undefined> {

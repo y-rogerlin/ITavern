@@ -117,6 +117,7 @@ const canInput = computed(() => !!active.value && !replaying.value && !busy.valu
 const canInterject = computed(() => canInput.value && (status.value === 'running' || !!show.liveDraft));
 const pacingUnavailable = computed(() => ['exhausted', 'ended', 'error'].includes(status.value));
 const canManualTick = computed(() => status.value !== 'running' && !pacingUnavailable.value);
+const stageEnabled = computed(() => settings.stage.enabled);
 const readyForStage = computed(() => settings.stageReady);
 const primaryPreview = computed(() => catalog.characters.find((c) => c.id === form.primaryCardId) || null);
 const primaryOpeningPreview = computed(() => {
@@ -136,7 +137,8 @@ const visibleWorldCards = computed(() => worldCards.value.slice(0, worldQuery.va
 const cardBlurb = (card: any) => plainPreview(card.description || card.previewText || card.personality || '', 62) || '未填写简介';
 function actorKind(kind: string) { return kind === 'card' ? '角色卡直接启用' : kind === 'worldbook' ? '世界书人物' : '手动'; }
 const selectedCount = computed(() => form.actorIds.length);
-const disabledCreate = computed(() => creating.value || !form.primaryCardId || !form.actorIds.length);
+const disabledCreate = computed(() => creating.value || !stageEnabled.value || !form.primaryCardId || !form.actorIds.length);
+const createHint = computed(() => stageEnabled.value ? '请先选择主卡并至少保留一位参与角色。' : '剧情推进已关闭，请先取消并到「推进设置」开启，再新建剧情。');
 const defaultActorConfig = computed(() => settings.chatConfigs.find((c) => c.id === settings.stage.roleRoutes.character.configId && c.valid) || null);
 
 function bindingLabel(actor: any) {
@@ -159,6 +161,7 @@ function toggleActor(id: string) {
   if (i >= 0) form.actorIds.splice(i, 1); else form.actorIds.push(id);
 }
 async function createShow() {
+  if (!stageEnabled.value) { toast.notify('剧情推进已关闭，请先在「推进设置」开启', { kind: 'error' }); return; }
   if (!form.primaryCardId) { toast.notify('请先选择一张主卡', { kind: 'error' }); return; }
   if (!form.actorIds.length) { toast.notify('至少保留一位参与角色，可先到左侧「角色」中启用', { kind: 'error' }); return; }
   creating.value = true;
@@ -304,7 +307,8 @@ onBeforeUnmount(() => {
           <h1>单窗口多模型剧情推进</h1>
           <p>多个角色模型各自判断目标与行动，规则引擎统一裁定结果，旁白模型把新进展写进同一张故事卡。你只需要在一个窗口里阅读、行动或插话；每次推进都会自动记录，可暂停、回看与续写。</p>
           <div class="v-card-landing-points"><span>单张故事卡连续阅读</span><span>多模型自主推进</span><span>随时行动 · 插话 · 暂停</span><span>主卡提供设定来源</span><span>每个角色独立模型</span></div>
-          <div v-if="!readyForStage" class="v-card-setup"><strong>还差一步：为角色决策与旁白绑定模型</strong><p>先到「配置」工作区保存模型＋预设，再在「设置」里选择角色与旁白使用的对话配置。每位角色还可以在左侧「角色」中单独指定模型。</p><div><button class="v-card-textbtn" type="button" data-action="card-open-settings-hint" @click="openSettings">打开推进设置</button><button class="v-card-textbtn" type="button" @click="goCast">管理角色</button></div></div>
+          <div v-if="!stageEnabled" class="v-card-setup" data-testid="card-stage-disabled"><strong>多模型剧情推进已关闭</strong><p>开启后才能新建剧情或继续推进。关闭期间运行中的剧情会暂停，已有剧情记录仍会保留；顶栏「剧情」工作区由插件中心控制。</p><div><button class="v-card-textbtn" type="button" data-action="card-open-settings-hint" @click="openSettings">打开推进设置</button></div></div>
+          <div v-else-if="!readyForStage" class="v-card-setup"><strong>还差一步：为角色决策与旁白绑定模型</strong><p>先到「配置」工作区保存模型＋预设，再在「设置」里选择角色与旁白使用的对话配置。每位角色还可以在左侧「角色」中单独指定模型。</p><div><button class="v-card-textbtn" type="button" data-action="card-open-settings-hint" @click="openSettings">打开推进设置</button><button class="v-card-textbtn" type="button" @click="goCast">管理角色</button></div></div>
           <div v-else class="v-card-landing-quiet"><i></i><span>从左侧选择剧情记录，或新建一篇。所有模型输出都会汇入同一个故事窗口。</span></div>
         </div>
       </div>
@@ -430,7 +434,7 @@ onBeforeUnmount(() => {
             </div>
           </div>
         </div>
-        <footer><span v-if="disabledCreate && !creating" class="v-card-dialog-hint">请先选择主卡并至少保留一位参与角色。</span><span v-else class="v-card-dialog-hint">创建时会快照主卡、角色与各自的模型绑定。</span><button class="v-card-ctl" type="button" @click="wizardOpen = false">取消</button><button class="v-card-send is-primary" type="submit" data-action="card-create-submit" :disabled="disabledCreate">{{ creating ? '正在创建…' : '开始推进' }}</button></footer>
+        <footer><span v-if="disabledCreate && !creating" class="v-card-dialog-hint">{{ createHint }}</span><span v-else class="v-card-dialog-hint">创建时会快照主卡、角色与各自的模型绑定。</span><button class="v-card-ctl" type="button" @click="wizardOpen = false">取消</button><button class="v-card-send is-primary" type="submit" data-action="card-create-submit" :disabled="disabledCreate">{{ creating ? '正在创建…' : '开始推进' }}</button></footer>
       </form>
     </div>
   </div>

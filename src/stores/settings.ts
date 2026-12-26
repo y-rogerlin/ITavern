@@ -79,6 +79,7 @@ export const useSettingsStore = defineStore('settings', () => {
   const activeConfig = computed<ModelConfig | null>(() => configs.value.find((c) => c.id === activeConfigId.value) || null);
   const activeConfigValid = computed(() => !!activeConfig.value?.valid && activeConfig.value?.kind === 'chat');
   const stageReady = computed(() => {
+    if (!stage.value.enabled) return false;
     const ok = (role: StageRole) => {
       const cfg = configs.value.find((c) => c.id === stage.value.roleRoutes[role].configId);
       return !!cfg && cfg.valid && cfg.kind === 'chat';
