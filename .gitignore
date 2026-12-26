@@ -1,0 +1,36 @@
+# Local runtime, user data and credentials — never publish
+data/
+.tmp-data/
+.tmp-bench-data/
+auth.json
+.secrets/
+.env
+.env.*
+*.pem
+*.key
+deploy/*.service.local
+*.log
+test-*.log
+backend-test.log
+
+# Generated/public deployment assets and local captures
+dist/
+frontend-dist/
+screenshots/
+docs/audits/**/logs/
+world-perf-report.json
+plugin-packages/*.zip
+legacy/
+node_modules/
+.vite/
+__pycache__/
+*.pyc
+*.pyo
+.DS_Store
+Thumbs.db
+
+# Internal operator notes are kept on disk, not in the public repository
+HANDOFF.md
+
+# Legacy pre-Vue static frontend; kept locally only
+assets/

@@ -1,0 +1,118 @@
+# ITavern v2.2.0 架构审计与质量收敛报告
+
+> 审计对象：v2.1.0；冻结时间：2026-12-26 12:17 CST。结论：**未发现已证实的 P0；发现并修复多项 P1 正确性/安全问题，另有结构性 P1 与测试债保留为下一步，不做无边界重写。** 结论只依据本目录报告、实际命令和临时库/本地 mock，不读取生产业务或主密钥。
+
+## 1. 冻结与基线
+
+- 线上停服冻结备份：`<TAVERN_HOME>-backups/20261226-121700-v210-audit-freeze/`，含 `data.tar.gz`、`secrets.tar.gz`、`release-v210-runtime.tar.gz`、旧 unit、SHA256SUMS；校验通过，服务恢复 `2.1.0 active/healthy`。主密钥备份与数据库分开，均 root 600。
+- 本地无 `.git`，因此不能给出可信 commit/diff 追溯；以 [baseline-files.json](baseline-files.json) 的 128 个文件 SHA-256 清单冻结源码、配置、SQLite schema、文档。此为应当补齐的工程基线 P1。
+- 原始测试记录见（原始运行日志含本机路径，仅保留在部署侧，不入公开仓库）。
+
+## 2. 真实架构依赖图
+
+```mermaid
+flowchart LR
+  subgraph Host["核心宿主 Python（同进程特权）"]
+    MAIN["backend.main: HTTP/auth/routes/SSE"]
+    AUTH["server.auth（legacy 模块被新核心复用）"]
+    UP["server.upstream"]
+    REPO["database.repo → connection/schema"]
+    MR["services.model_runtime"]
+    SEC["security AES-GCM"]
+    PM["plugins.PluginManager"]
+    ST["st_compat.STCompatManager"]
+  end
+  subgraph Stage["可选 stage 插件 Python（同权限，非沙箱）"]
+    SVC["stage.service / show / gateway"]
+    STORE["stage.store / world / arbiter / memory / media / cast"]
+  end
+  subgraph UI["浏览器"]
+    VUE["核心 Vue + Pinia A"]
+    SF["stage iframe + 独立 Pinia B"]
+    XF["ST 扩展 opaque-origin iframe"]
+  end
+  MAIN --> AUTH & UP & REPO & MR & PM & ST
+  MR --> UP & REPO & SEC
+  PM -. 动态 import 挂载 backend.__path__ .-> SVC
+  SVC --> REPO & MR & UP & AUTH
+  STORE --> REPO
+  ST -->|固定 GitHub HTTPS| GH[(GitHub API/codeload)]
+  ST -->|静态资源/CSP sandbox| XF
+  VUE -->|REST/SSE| MAIN
+  VUE -->|插件同源 iframe| SF
+  SF -->|REST/SSE| MAIN
+  VUE <-->|plain snapshot/settings postMessage| XF
+  VUE -. 共用源码但各自实例化 settings store + 各自 bootstrap .-> SF
+```
+
+后端 AST：39 节点/85 条静态边+2 动态边、Tarjan 无非平凡环；但 **core ⇄ stage 双向依赖**：核心入口 51 处 `STAGE` 属性、默认配置含舞台、`characters.stage_actor`；stage 直接用核心 repo/connection/model_runtime/upstream，`cast.py` 直查核心角色表。原生插件是同权限扩展点，不是隔离边界。ST 兼容层才是独立后端注册表 + 不透明源 sandbox，不能把两者混为一谈。
+
+## 3. 问题清单与处置（必须修复 vs 可接受）
+
+| ID | 级别 | 证据/影响 | 本轮状态 |
+|---|---|---|---|
+| S-02 | P1 安全 | 核心 urllib 与 stage aiohttp 跟随跨源 3xx，携带 Bearer/自定义头；本机双端口已证明 | **已修**：全部禁止自动重定向，3xx 作为错误；跨端口陷阱回归覆盖两栈 |
+| S-01 | P1 安全信任 | 默认无认证 + Host 未限 + 原生插件自声明哈希，无签名信任根；DNS rebinding 可放大 | **部分修复**：无认证只接受回环 Host；非回环无认证部署、CSRF token、发布者签名仍为上线公网前必须评审项。生产已启认证，不声称完整修复 |
+| F2 | P1 数据一致 | 向量 outbox 后台线程/手动 API 并发重复调用、旧失败覆盖成功 | **已修单进程并加固 SQL 守卫**：同 DB 文件锁串行 process/update/reindex/retry；完成/失败仅允许预期尝试与未完成状态，陈旧结果不进计数。跨 OS 进程租约仍为后续 |
+| F3 | P1 恢复 | 媒体崩溃回收混用带时区 ISO 与 UTC 空格字符串，+08 旧任务永不回收 | **已修**：`julianday` 比较；2 小时前 +08 回收、新鲜任务不误回收有回归 |
+| F4 | P2 漂移 | stage `negative_prompt` 到核心生图被丢弃 | **已修**：snake_case 兼容，camelCase/默认优先级保留 |
+| F1 | P1 架构 | “插件化”后核心仍与 stage 私有表/全局变量/实现双向耦合，capabilities 不授权 | 保留；重构需先定义窄 IPC/服务接口与独立迁移，不能靠机械拆文件。当前是可信可选模块，非第三方隔离 |
+| 前端 P1-1 | P1 状态 | 宿主/舞台双 Pinia 全量回传旧切片覆盖 stage/memory/首选连接等 | **已修主要路径**：UI/stage/memory 分切片独立防抖 PATCH；同切片仍 last-write-wins，无版本 CAS |
+| 前端 P1-2 | P1 恢复 | 世界 SSE overflow/EOF 后不重连，停旧游标 | **已修**：overflow 补洞再连、EOF 退避重连、手动断开抑制；8 项纯/模拟真实 Vue reactivity 回归 |
+| 前端 P1-4 | P1 竞态 | 切 A→B 旧详情/额外请求可覆盖 B 并开旧流 | **已修**：选择代次+sid 在所有 await 后验证，旧 extras 丢弃 |
+| 前端 P1-5 | P1 状态 | 乐观 pacing 回滚以代理身份比较原始对象恒失败 | **已修**：命令 token+字段匹配，旧失败不能盖新状态 |
+| 节奏回归 | P1 核心可用性 | 基线 card E2E 自动推进在第一刻后被 legacy `maxAutoBeats=1` 停掉，与新「自动直到停止/硬预算」冲突 | **已修并真实验收**：显式 `auto.start` 持久 `indefinite`，legacy resume/skip/手动仍遵守旧配额；card **11/11** |
+| 前端 P1-3 | P1 数据丢失 | 生成中切会话 abort 后旧目标查不到，助手草稿可能不落库 | 未修；需捕获发起 sid/目标持久化，影响用户数据，下一轮优先 |
+| 前端 P1-6 | P1 兼容 | ST 桥仅监听 activeId/messages.length，漏空助手后的流式、编辑、swipe | 未修；应显式 chat 事件或签名节流+ack；当前文档未宣称完整事件兼容 |
+| 前端 P1-7 | P1 误导 | 设置可选 card/world/legacy 但入口仅卡片，后端强制 world | 未修；下一轮隐藏无效选项或实现真实路由，避免假配置 |
+| S-03/04/05 | P2 安全 | 启发式脱敏未覆盖 `key/sig`、URL userinfo；迁移/VACUUM 残影；Windows ACL/轮换原子性 | 保留并注明限制；当前按可信单管理员部署。下一轮采用安全白名单导出与统一清洗 |
+| S-06 | P2 安全 | 原生 TLS Secure Cookie、next 制表符开放跳转 | **已修**并回归，保留 env/反代兼容 |
+| S-08 | P2 安全授权 | ST 更新重装时把用户停用的扩展重新启用 | **已修**：已有记录继承 enabled，不兼容更新仍禁用 |
+| S-07/09 | P2 | 旧导入 zTxt/CharX 解压上限；旧 README“明文/签名”与实际冲突 | 旧栈未改；说明校正：原生插件仅完整性哈希，ST ready 仅静态筛选，均非签名信任根 |
+| F6/F7/F8 | P2 | to_thread 不可强停、SSE 无服务端停用关闭哨兵/HEAD 流、路由删除语义与死代码 | 记录，不扩范围重构；保留 tick 幂等原子事务、先订阅再重放、回库补洞 |
+| 质量 P2 | P2 | 37 非测试 Python 模块/797 函数；核心热点 `build_context`327 行、`_run_tick`250 行、`do_GET`231 行；显式 any287（宿主89/舞台198）；宽泛 except+pass/continue 52 处（核心15/舞台37，部分为可选清理）；无 lint/格式脚本；Python 仅宽范围、Node 无 engines；原生 zip 版本曾落后 | 不机械拆文件。已统一插件版本2.0.1重建；其余列入按热点提取纯函数、逐步类型化、可观测错误与依赖锁定。`npm audit --registry=https://registry.npmjs.org` 0 漏洞仅时点证据，不等于供应链安全保证 |
+
+## 4. 测试覆盖与真实基线
+
+初始快照耗时约1306秒，**不是全绿**：
+- 类型检查两套通过；核心90项 **89 过/1 失败**：模型测试仍调用迁出的 `/api/stage/sessions` 得到404，属测试跨可选插件边界；已删除该 legacy 段，模型核心测试保留。
+- 插件总 runner 240s 超时（当时已72项成功，非断言失败；world模块单独165.9s），8个模块分别跑 **80/80**。ST compat **9/9**、群聊 **11/11检查**、经典性能5万消息 **13/13** 通过；世界万事件性能240s超时；旧独立世界UI脚本0/10因选择器/未装插件淘汰。
+- 经典 Vue E2E **12/19**：开场文案、撤销会话定位及设置/配置旧选择器失败；部分源自历史UI演进，未在本轮全部修复，**继续红色基线，不应假称独立验证通过**。
+- 初始 card E2E **7/11**：实证暴露自动推进只跑一刻后被旧配额停掉；修复为主动模式 `indefinite` 后真实 Edge **11/11**。
+
+修复后实际复跑：
+- 两套 typecheck、宿主/插件 build、官方打包通过（stage2.0.1 SHA-256 `33a8cf38195d4581ae5c0f781c00644b023f92748f5a3b04f94363d5f859bf93`）。
+- 核心 `test_backend+test_models+test_security+test_plugins+test_st_compat`：**90/90**。
+- 新增审计回归：`test_audit_security` **11/11**、`test_audit_stage` **4/4**、`audit-worldstate-test.mjs` **8/8**；这些涉及插件模块导入的测试单独运行，避免与原生插件失败注入测试共享 `backend.stage.*` 模块缓存。
+- `test_stage_show` 10/10；修复代理报告 memory7、media5、archive4、ModelRuntimeUnit2 定向通过，未重复宣称其余重型世界模块修复后全量。
+- 真实 Edge：card **11/11**、ST compat **9/9**、群聊10/10检查通过并重生成离线观察台。
+
+### 四层覆盖判断
+
+1. **单元**：已有核心密钥/AAD/脱敏、规则/仲裁、世界验证、向量混合、插件哈希、ST归档静态扫描；补了跨源重定向、Host/next/TLS Cookie、ST启用继承、矢量并发、时区回收、Vue proxy回滚/重连/旧请求。
+2. **集成**：HTTP+临时SQLite+mock上游覆盖六类模型、插件安装损坏回滚、ST设置桥、SSE重放。仍需真正故障注入：向量成功/失败交错目前以锁+条件更新测试但未多进程压测；媒体仅回收谓词回归未全链路崩溃恢复。
+3. **E2E**：card/ST compat/群聊/经典性能通过；经典综合与独立世界旧脚本红色须迁移或明确废止；缺 ST 真实角色卡/世界书大规模导入矩阵（当前只有 fixture 与真实仓库静态探测）。
+4. **故障恢复**：已有取消草稿、停止自动、立即停止/跳过/回放、插件失败回滚、密钥错键/篡改、向量重试、媒体超时重试；缺服务系统重启恢复演练（仅单元模拟启动恢复）、数据库迁移中崩溃/密钥切换自动恢复、网络断后自动重连真实浏览器 E2E、重复请求幂等 HTTP 压测。以上是测试盲区，不把未触发写成已发生事故。
+
+## 5. 重构优先级与保留决策
+
+**先做（上线公网默认形态前）**：① 前端 P1-3 切会话不丢生成；② S-01 剩余认证默认/CSRF/原生插件签名或明确仅可信管理员；③ F1 定义 stage 窄边界，停止读核心私表/全局 `STAGE` 泄漏；④ 若宣称 ST 生态兼容，先扩展桥接事件并逐真实扩展做运行验证，不能把静态 ready 当兼容。
+**随后（稳定性/恢复）**：跨进程向量租约；统一导出清洗安全白名单与迁移残影处理；SSE 关闭哨兵/HEAD；为 `_run_tick` 按阶段提取可测函数；类型化世界事件、统一 API 错误、依赖锁定与 lint 门。
+**可以接受/保留**：Kahn 无环的现有模块划分；SQLite WAL/立即事务/消息约束；Stage tick 命令幂等+事件/快照同事务；ST 独立 opaque sandbox/nonce/source 校验；原生插件有界校验与暂存回滚；AES-GCM 每字段 AAD；单管理员可信本地模型端点的开放 egress 能力。大文件本身不是重构理由，真实耦合点是优先目标。
+
+## 6. 回归基线（v2.2.0）
+
+```powershell
+npm.cmd run typecheck
+npm.cmd run typecheck:plugin-stage
+npm.cmd run build
+npm.cmd run build:plugin-stage
+npm.cmd run test:backend          # 核心 90 项
+npm.cmd run test:audit            # 安全+SDR审计回归，独立于插件缓存
+node tools/audit-worldstate-test.mjs
+npm.cmd run test:show            # 10 项，含 legacy resume 配额与显式自动节拍
+npm.cmd run test:card-e2e        # 真实 Edge 11/11
+npm.cmd run test:st-compat       # 真实 Edge 9/9；GitHub 为假客户端
+npm.cmd run test:group-chat      # 真实应用+观察台，10 项检查
+npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不作绿色门
+```

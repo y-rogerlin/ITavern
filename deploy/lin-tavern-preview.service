@@ -1,0 +1,20 @@
+[Unit]
+Description=ITavern full-stack local AI workspace
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+Group=ubuntu
+WorkingDirectory=/opt/lin-tavern
+Environment=PYTHONUNBUFFERED=1
+# Server-side login gate (credentials in /opt/lin-tavern/auth.json, mode 600).
+Environment=LIN_TAVERN_AUTH_REQUIRED=1
+Environment=LIN_TAVERN_AUTH_FILE=/opt/lin-tavern/auth.json
+Environment=LIN_TAVERN_LOGIN_PAGE=/opt/lin-tavern/login.html
+ExecStart=/usr/bin/python3 /opt/lin-tavern/backend/http_server.py --host 0.0.0.0 --port 8000 --site-dir /opt/lin-tavern/site --data-dir /opt/lin-tavern/data
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

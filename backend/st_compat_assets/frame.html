@@ -1,0 +1,36 @@
+<!doctype html>
+<html lang="en" data-extension-id="__EXTENSION_ID__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>__DISPLAY_NAME__</title>
+<style>
+    :root { color-scheme: dark; }
+    * { box-sizing: border-box; }
+    html, body { margin: 0; min-height: 100%; }
+    body { background: #15161a; color: #e6e7eb; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
+    #st-compat-scaffold { min-height: 100vh; display: flex; flex-direction: column; }
+    #st-compat-header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #2a2c33; background: #1c1e24; }
+    #st-compat-header .st-compat-badge { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: #9aa0ad; border: 1px solid #343743; border-radius: 999px; padding: 1px 6px; }
+    #st-compat-header .st-compat-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+    #st-compat-mount { padding: 10px 12px; }
+    #st-compat-legacy-slots { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; }
+    .st-compat-legacy-slot:empty { display: none; }
+    .st-compat-legacy-slot { border-top: 1px solid #2a2c33; padding-top: 8px; }
+</style>
+</head>
+<body>
+<div id="st-compat-scaffold">
+    <header id="st-compat-header">
+        <span class="st-compat-title">__DISPLAY_NAME__</span>
+        <span class="st-compat-badge">ST compat</span>
+    </header>
+    <main id="st-compat-mount"></main>
+    <div id="st-compat-legacy-slots">
+        <div id="extensions_settings" class="st-compat-legacy-slot"></div>
+        <div id="extensions_settings2" class="st-compat-legacy-slot"></div>
+    </div>
+</div>
+<script type="module" src="__BRIDGE_URL__"></script>
+</body>
+</html>

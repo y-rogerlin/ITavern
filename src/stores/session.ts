@@ -1,0 +1,137 @@
+import { defineStore } from 'pinia';
+import { computed, ref } from 'vue';
+import type { Message, Session } from '../types';
+import { get, post, patch, del } from '../services/api';
+import { cacheMessages, cacheSessionList, readCachedMessages } from '../composables/useChatPersistence';
+
+export const useSessionStore = defineStore('session', () => {
+  const sessions = ref<Session[]>([]);
+  const activeId = ref<string | null>(null);
+  const messages = ref<Message[]>([]);
+  const hasMore = ref(false);
+  const total = ref(0);
+  const loading = ref(false);
+  const loadingOlder = ref(false);
+  const activeSession = computed(() => sessions.value.find((s) => s.id === activeId.value) || null);
+
+  function upsertSession(s: Session) {
+    const i = sessions.value.findIndex((x) => x.id === s.id);
+    if (i >= 0) sessions.value[i] = s; else sessions.value.unshift(s);
+    cacheSessionList(sessions.value).catch(() => {});
+  }
+  function sortSessions() {
+    sessions.value = [...sessions.value].sort((a, b) => Number(b.pinned) - Number(a.pinned) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
+  }
+  async function hydrate(list: Session[]) {
+    sessions.value = list || [];
+    sortSessions();
+    cacheSessionList(sessions.value).catch(() => {});
+    if (!activeId.value || !sessions.value.some((s) => s.id === activeId.value)) {
+      activeId.value = sessions.value[0]?.id || null;
+      if (activeId.value) await loadLatest();
+      else { messages.value = []; hasMore.value = false; total.value = 0; }
+    }
+  }
+  async function refreshSessions() {
+    sessions.value = (await get<{ items: Session[] }>('/api/sessions')).items || [];
+    sortSessions();
+    cacheSessionList(sessions.value).catch(() => {});
+  }
+  async function refreshSessionSummary(sid: string) {
+    const s = await get<Session>(`/api/sessions/${encodeURIComponent(sid)}`);
+    upsertSession(s);
+    sortSessions();
+    return s;
+  }
+  async function selectSession(id: string) {
+    activeId.value = id;
+    await loadLatest();
+  }
+  async function loadLatest() {
+    const sid = activeId.value;
+    if (!sid) { messages.value = []; hasMore.value = false; total.value = 0; return; }
+    loading.value = true;
+    const cached = await readCachedMessages(sid);
+    if (cached && activeId.value === sid) {
+      messages.value = cached.messages;
+      hasMore.value = cached.hasMore;
+      total.value = cached.total;
+    }
+    try {
+      const res = await get<{ messages: Message[]; hasMore: boolean; total: number }>(`/api/sessions/${encodeURIComponent(sid)}/messages?limit=120`);
+      if (activeId.value !== sid) return;
+      messages.value = res.messages;
+      hasMore.value = res.hasMore;
+      total.value = res.total;
+      cacheMessages(sid, messages.value, hasMore.value, total.value).catch(() => {});
+    } catch (err) {
+      if (!cached) throw err;
+    } finally {
+      if (activeId.value === sid) loading.value = false;
+    }
+  }
+  async function loadOlder() {
+    const sid = activeId.value;
+    if (!sid || loadingOlder.value || !hasMore.value || !messages.value.length) return 0;
+    loadingOlder.value = true;
+    try {
+      const before = messages.value[0].sequence;
+      const res = await get<{ messages: Message[]; hasMore: boolean; total: number }>(`/api/sessions/${encodeURIComponent(sid)}/messages?before=${before}&limit=120`);
+      if (activeId.value !== sid) return 0;
+      const existing = new Set(messages.value.map((m) => m.id));
+      const older = res.messages.filter((m) => !existing.has(m.id));
+      messages.value = [...older, ...messages.value];
+      hasMore.value = res.hasMore;
+      total.value = res.total;
+      cacheMessages(sid, messages.value, hasMore.value, total.value).catch(() => {});
+      return older.length;
+    } finally { loadingOlder.value = false; }
+  }
+  function cacheCurrent() {
+    if (activeId.value) cacheMessages(activeId.value, messages.value, hasMore.value, total.value).catch(() => {});
+  }
+  function appendDelta(id: string, delta: string) {
+    const m = messages.value.find((x) => x.id === id);
+    if (!m) return;
+    const i = Math.min(Math.max(m.activeSwipe, 0), m.candidates.length - 1);
+    m.candidates[i] = (m.candidates[i] || '') + delta;
+  }
+  function replaceMessage(updated: Message) {
+    const i = messages.value.findIndex((m) => m.id === updated.id);
+    if (i >= 0) messages.value[i] = updated; else messages.value.push(updated);
+    messages.value.sort((a, b) => a.sequence - b.sequence);
+  }
+  async function addMessage(sid: string, data: Partial<Message>) { return await post<Message>(`/api/sessions/${encodeURIComponent(sid)}/messages`, data); }
+  async function patchMessage(sid: string, id: string, data: Partial<Message>) { const m = await patch<Message>(`/api/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(id)}`, data); replaceMessage(m); return m; }
+  async function deleteMessageApi(sid: string, id: string) { return (await del<{ removed: Message }>(`/api/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(id)}`)).removed; }
+  async function restoreMessageApi(sid: string, data: Message) { return await post<Message>(`/api/sessions/${encodeURIComponent(sid)}/messages/restore`, data); }
+  async function createSession(data: { charId: string; title?: string; presetId?: string | null; configId?: string | null }) {
+    const s = await post<Session>('/api/sessions', data);
+    sessions.value.unshift(s);
+    sortSessions();
+    return s;
+  }
+  async function updateSession(id: string, data: Record<string, unknown>) {
+    const s = await patch<Session>(`/api/sessions/${encodeURIComponent(id)}`, data);
+    upsertSession(s);
+    sortSessions();
+    return s;
+  }
+  async function deleteSession(id: string) {
+    const removed = (await del<{ removed: Session }>(`/api/sessions/${encodeURIComponent(id)}`)).removed;
+    sessions.value = sessions.value.filter((s) => s.id !== id);
+    if (activeId.value === id) {
+      activeId.value = sessions.value[0]?.id || null;
+      if (activeId.value) await loadLatest();
+      else { messages.value = []; hasMore.value = false; total.value = 0; }
+    }
+    cacheSessionList(sessions.value).catch(() => {});
+    return removed;
+  }
+  async function restoreSession(snapshot: Record<string, unknown>) {
+    const restored = await post<Session>('/api/sessions/restore', snapshot);
+    await refreshSessions();
+    return restored;
+  }
+  return { sessions, activeId, messages, hasMore, total, loading, loadingOlder, activeSession, hydrate, sortSessions, refreshSessions, refreshSessionSummary, selectSession, loadLatest, loadOlder, cacheCurrent, appendDelta, replaceMessage, addMessage, patchMessage, deleteMessageApi, restoreMessageApi, createSession, updateSession, deleteSession, restoreSession, upsertSession };
+});

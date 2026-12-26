@@ -1,0 +1,647 @@
+{
+  "version": "2.1.0",
+  "files": 128,
+  "python": "3.10.6",
+  "entries": [
+    {
+      "path": "ARCHITECTURE.md",
+      "sha256": "1470296f130ade4a07abb053a75e36d631bed32a832834fd81e4b1fab0644d4d",
+      "size": 97489
+    },
+    {
+      "path": "HANDOFF.md",
+      "sha256": "7b329264005cdfce410cf5740fd1fdc0777f2724802666dfb2018f02c0af3dfc",
+      "size": 94237
+    },
+    {
+      "path": "README.md",
+      "sha256": "91434b21f2bb942683953d311f69497cc6b4b20e27fdbb5773334339cbadbb29",
+      "size": 107692
+    },
+    {
+      "path": "assets/api-client.js",
+      "sha256": "c98578b346fd984a1a6e6e4f96be2997d359e4a4736c2f9fdd041b17c550c1c6",
+      "size": 3204
+    },
+    {
+      "path": "assets/app.js",
+      "sha256": "46abaeb0ffb9aeada44ca511b4fc424c0c998d1f05e226bbdb356ef0b82f363c",
+      "size": 289560
+    },
+    {
+      "path": "assets/data.js",
+      "sha256": "afe2a1cc0300519702fd9341cf1509726645272c71ed446fe4a00164d85ebc54",
+      "size": 32487
+    },
+    {
+      "path": "assets/fonts/IBM-Plex-LICENSE.txt",
+      "sha256": "d0283623ef57e722fd0eb688a8041589670c608ab780cd3612d06ba6f153d3fd",
+      "size": 4429
+    },
+    {
+      "path": "assets/icons.js",
+      "sha256": "c5d70aee064ee699ddfd86624257c676d16037f4c183576cd1f99e52064c4bef",
+      "size": 10671
+    },
+    {
+      "path": "assets/runtime.js",
+      "sha256": "4459c3b3e312e7c8eedb08a4bfbc550976a4dc7e1614a6ace2a85e0de7a15265",
+      "size": 227
+    },
+    {
+      "path": "assets/safe-html.js",
+      "sha256": "496b245fce1704d87645eb34e3d1653e4b60ac14f35e16f9cab1a9fdc5fcf852",
+      "size": 12145
+    },
+    {
+      "path": "backend/__init__.py",
+      "sha256": "bef394f38923aac9dea5c87116dc759b3ad37f49a09316426df43c7dcff21f89",
+      "size": 67
+    },
+    {
+      "path": "backend/database/__init__.py",
+      "sha256": "209b6c3d84489de6793630ab99f96b5b9c757e2002b2be704421eb4b81869837",
+      "size": 90
+    },
+    {
+      "path": "backend/database/connection.py",
+      "sha256": "9fec6561b2bc035fba682ad3abc8c32dc29a039d0dadd5c748861404a9d05680",
+      "size": 2976
+    },
+    {
+      "path": "backend/database/repo.py",
+      "sha256": "bdfdc07d16f72d660554b1868058ad16f12f366c93acd06d7b62889e3e77c577",
+      "size": 164225
+    },
+    {
+      "path": "backend/database/schema.sql",
+      "sha256": "a763cc57c18b35e24df863085201af094d82cb23e9aa6e169c436a4f2efa10bf",
+      "size": 7926
+    },
+    {
+      "path": "backend/entity_kind.py",
+      "sha256": "30645f38c3cc7b6d2164a512c2c175d27c0366764c05c12e81b858c2b284d32f",
+      "size": 1479
+    },
+    {
+      "path": "backend/main.py",
+      "sha256": "a2310acf8073adc2996a87b57707bd6b9daf92074d21bb2fe8e2a7fa8fa37de6",
+      "size": 58494
+    },
+    {
+      "path": "backend/migrate_legacy.py",
+      "sha256": "f3d715c3dbf6fb726f8b05ab10e9e14a52a6bdfbd666dba57266b6e5cabb82d6",
+      "size": 33098
+    },
+    {
+      "path": "backend/models/__init__.py",
+      "sha256": "05c5a29a683a4178f2a8d7388ca202861bf886fdb8b5bf49d63cc3b006557b2d",
+      "size": 59
+    },
+    {
+      "path": "backend/models/defaults.py",
+      "sha256": "36ad193bedf9404bd451f602d18446ade7fab7749015b08d9ac418f63680dad6",
+      "size": 3291
+    },
+    {
+      "path": "backend/plugins.py",
+      "sha256": "a0f29040fbebd2a859b1ea7fd798dc066bfec50cdab86ee65bb3a7d239810e70",
+      "size": 50025
+    },
+    {
+      "path": "backend/security.py",
+      "sha256": "e4a6e286d6ab5c9c3c01ea2ed62a888d01f7ec23cf0c600f476006a52ec0888b",
+      "size": 13089
+    },
+    {
+      "path": "backend/services/__init__.py",
+      "sha256": "f9cae8fc4dc2bb88561d5998052f21748189f28d7e69a006f1a2668f2dedd589",
+      "size": 64
+    },
+    {
+      "path": "backend/services/importer.py",
+      "sha256": "2f6f30b159704faadc9a9b436fc45935ff1a15dd4003089998810c92460902d3",
+      "size": 14675
+    },
+    {
+      "path": "backend/services/model_runtime.py",
+      "sha256": "a2dfaf64741f339027f1d5a3e12d46ab3ddd99a11c15cab6cdabbc064596d634",
+      "size": 38564
+    },
+    {
+      "path": "backend/st_compat.py",
+      "sha256": "1cdbfae65f7d2bbdee84dec3b01c0acbd4f4a0ffb89d4fbd4e60d2acc2ca4fab",
+      "size": 60724
+    },
+    {
+      "path": "backend/st_compat_assets/bridge.js",
+      "sha256": "29e3db417ef4386f773a55d1d9cfd0a79a191d464632e7260e6538fc1c0fa3dc",
+      "size": 11564
+    },
+    {
+      "path": "backend/test_backend.py",
+      "sha256": "a0c8eda585e3db517b7f554da250fba74d6548df31292b3c116514e303408ae3",
+      "size": 195071
+    },
+    {
+      "path": "backend/test_models.py",
+      "sha256": "c0cfa1db335e83701aa2b9ebacc8f15f4512152f0bccb00fdf70e3f5f5189c16",
+      "size": 34262
+    },
+    {
+      "path": "backend/test_plugins.py",
+      "sha256": "b678c2484de595427adde49078c6d5189fa1874292bda95387515ec2c551f3e1",
+      "size": 40947
+    },
+    {
+      "path": "backend/test_security.py",
+      "sha256": "87161f6309a23cd33d2b82dd4a347aed83f1f8053f3fda030f9b5ca2613a4805",
+      "size": 53776
+    },
+    {
+      "path": "backend/test_st_compat.py",
+      "sha256": "72f78b90c84a1e324319ddc23c8a9f0a690f9301f79a7cdf4e12750b56432ded",
+      "size": 67538
+    },
+    {
+      "path": "docs/SILLYTAVERN-COMPAT.md",
+      "sha256": "e0380d38b63280bc6ce3d50f4d210e8f3110190c1e0d2718a4f700c6b63a8726",
+      "size": 10660
+    },
+    {
+      "path": "package-lock.json",
+      "sha256": "bf2e4d83c35ac4f5ed55f1b8ea98735fea505ed8ebb2c11cd10429a419991f10",
+      "size": 76908
+    },
+    {
+      "path": "package.json",
+      "sha256": "16b77d4b414cac8d7cb022a24faa32e6ac1f3c9c24b3e07fee4a2a05f652fd9d",
+      "size": 2521
+    },
+    {
+      "path": "plugins/__init__.py",
+      "sha256": "8f945caa87bd068b27962e1bdfa9a30145f0f05b154549dde04b46f7a7e9252d",
+      "size": 92
+    },
+    {
+      "path": "plugins/stage/__init__.py",
+      "sha256": "f6939b7305180e7f14d831f44e6ec666567e2454c2a4580cd064910a751357b4",
+      "size": 87
+    },
+    {
+      "path": "plugins/stage/frontend/StagePluginShell.vue",
+      "sha256": "8cc4ca7cf8c59f1181df59a825ea28fd0d8465e5a01826eb433743a42fa6d1da",
+      "size": 3762
+    },
+    {
+      "path": "plugins/stage/frontend/main.ts",
+      "sha256": "08ff1ab74b46370ba71b84add1a1556a59f5bd5a2c6111d8c1919a374ed4139b",
+      "size": 1448
+    },
+    {
+      "path": "plugins/stage/tests/__init__.py",
+      "sha256": "cf90d692ba78e10e1fb3a302c8381625dcca7a1b19ce657b60f378918b9c2b58",
+      "size": 583
+    },
+    {
+      "path": "plugins/stage/tests/test_stage.py",
+      "sha256": "659447b89ad57837e6b599024f007e3cbf672150692cd95635041403603fa815",
+      "size": 79953
+    },
+    {
+      "path": "plugins/stage/tests/test_stage_archive.py",
+      "sha256": "277780af4692a15e4a55ac6a6c39d1dbdbe828465ceecbf44a33ab83e535ceed",
+      "size": 19350
+    },
+    {
+      "path": "plugins/stage/tests/test_stage_cast.py",
+      "sha256": "16b05efc62bdf20f6c334f2b19bea7db539a00caa38e188c39a6e02453e4b154",
+      "size": 34224
+    },
+    {
+      "path": "plugins/stage/tests/test_stage_cast_lazy.py",
+      "sha256": "bd4b966fa507e419454737b5c020287fc741db1ab84a3677e7a4bbca9f16d3ea",
+      "size": 38597
+    },
+    {
+      "path": "plugins/stage/tests/test_stage_media.py",
+      "sha256": "eb4aecd3c0dc751dc719c47adf947988f592c20a14562c4e1efbf50e1c10b6a6",
+      "size": 25914
+    },
+    {
+      "path": "plugins/stage/tests/test_stage_memory.py",
+      "sha256": "bc3c9a0a5a5ee832d459ffe71414962e394b9b4ad61313fe3e3934857a9a1075",
+      "size": 32166
+    },
+    {
+      "path": "plugins/stage/tests/test_stage_show.py",
+      "sha256": "7e6b6343255e3e061e817599ee4d068a8e941e3d9a5a6dbb16d652d49c240aba",
+      "size": 43397
+    },
+    {
+      "path": "plugins/stage/tests/test_stage_world.py",
+      "sha256": "ed8499889619843aaeafb2b9c8b974f401eaf34e0e39fa1c13ec29a3524ba015",
+      "size": 36566
+    },
+    {
+      "path": "requirements.txt",
+      "sha256": "dfcf9a421030805d9add00c9d75b2fff93158d715403a6d224b18766f8716958",
+      "size": 300
+    },
+    {
+      "path": "server/__init__.py",
+      "sha256": "0e33bca566f13138f0afe44c68833e0488d09279542ff09e369f70b261a5c985",
+      "size": 34
+    },
+    {
+      "path": "server/auth.py",
+      "sha256": "8188d3486d6cf7f20ad95b959fe7015ae4b5c52fb310622bf6fad3e7092e921f",
+      "size": 9239
+    },
+    {
+      "path": "server/http_server.py",
+      "sha256": "669d2c09d1aa4ef94ede4924db026d513fdaf0a3c19c926067668bd3167e1302",
+      "size": 23202
+    },
+    {
+      "path": "server/importers.py",
+      "sha256": "e6db30fc063e52a61f046d7a5964c4bdb06c994753e021f1bb4178f4353c6215",
+      "size": 43862
+    },
+    {
+      "path": "server/seed_state.json",
+      "sha256": "46ee21d8517ff516c9d4562705a5315da8a6749135500c1711bf5dac41affd42",
+      "size": 2622
+    },
+    {
+      "path": "server/store.py",
+      "sha256": "773dba6bc3733ec6123387354f2fa6f1d62ee71b6eff946481bc507f03b3d963",
+      "size": 9237
+    },
+    {
+      "path": "server/test_backend.py",
+      "sha256": "3ce906b5a71aa62cda028c3d04f99182b325d1eda6268065ee8e527fad3a0891",
+      "size": 16627
+    },
+    {
+      "path": "server/upstream.py",
+      "sha256": "a5d3d80c3efcea39815497bb61028d8a4dec4a8ac6ea47ea02e51cd3c28ef534",
+      "size": 13524
+    },
+    {
+      "path": "src/App.vue",
+      "sha256": "77ad403ff37814e6fa0e8bb2fef5448d05b3a78306758b2f0fe66a6f7339b045",
+      "size": 8501
+    },
+    {
+      "path": "src/components/CommandPalette.vue",
+      "sha256": "a3717c57f15319d5d89ae54cc300a9eb8710a7d5b612f97ad55e3e1cb2dcd0dd",
+      "size": 8560
+    },
+    {
+      "path": "src/components/appearance/AppearanceView.vue",
+      "sha256": "e550a4b2acd147068e3c87045835ff98701c0e0fcd3eeb0e9e6fcb0a9df76157",
+      "size": 22570
+    },
+    {
+      "path": "src/components/chat/ChatComposer.vue",
+      "sha256": "eba531a5b7aa06171a4f25da644e97be08f84abc930021d8fd946360b492671e",
+      "size": 2397
+    },
+    {
+      "path": "src/components/chat/ChatView.vue",
+      "sha256": "26db6a7b1208015617d79df86777c956c1ed138c65a885c6ae153b538e71426d",
+      "size": 15206
+    },
+    {
+      "path": "src/components/chat/MessageContent.vue",
+      "sha256": "0cc3fc2d46060d456ba6baa7619e15198c35bfce7798653aad00d665d5da8c29",
+      "size": 1553
+    },
+    {
+      "path": "src/components/chat/MessageItem.vue",
+      "sha256": "633c726c36122cdc872f86110a42acbaab173a274f5d2d77171fcce2ab222581",
+      "size": 4999
+    },
+    {
+      "path": "src/components/chat/MessageList.vue",
+      "sha256": "19ee75324791fc502e537287e8adc8c195ac5dc8b0bae87eee7e18d67ad4dd1c",
+      "size": 5143
+    },
+    {
+      "path": "src/components/config/ConfigView.vue",
+      "sha256": "4cc9ec164a8d92f959803b6383e4678ee0ce4332b797256f78f56b3b525146b3",
+      "size": 3778
+    },
+    {
+      "path": "src/components/config/ConfigsPanel.vue",
+      "sha256": "4fe5593abb17869c88ebd0c04e8262e2fc7b85d40fa9a317828d5c5bdffb5575",
+      "size": 29325
+    },
+    {
+      "path": "src/components/config/ModelParamsEditor.vue",
+      "sha256": "e77c4f26c187416e71d2b7ef3c3e79fb56d61a863819d3dd9783e0a770bdb50b",
+      "size": 6268
+    },
+    {
+      "path": "src/components/config/ModelsPanel.vue",
+      "sha256": "bfc77d1cccd43fa15b2d463b26e9fb5c93dbf4310830097bc9cbbd9ee24fa732",
+      "size": 23552
+    },
+    {
+      "path": "src/components/config/PresetsPanel.vue",
+      "sha256": "673e9d74438c1da525c444ac5fc6cf13c4dca747118d6b6c900ceec906ab9bb9",
+      "size": 22090
+    },
+    {
+      "path": "src/components/import/ImportView.vue",
+      "sha256": "79d16f4e775578d83576eb2b37286de7b376057a279137f299cb737c64d1628d",
+      "size": 15690
+    },
+    {
+      "path": "src/components/inspector/ContextInspector.vue",
+      "sha256": "481865547650f320fc2cdb57b8524952d947ebced8de83f47abf35faa282bf5c",
+      "size": 5181
+    },
+    {
+      "path": "src/components/library/LibraryView.vue",
+      "sha256": "f03950d6efeef76e1e9e0576b080c60c12f13c890fd411e704af5bbcbf49d67f",
+      "size": 11515
+    },
+    {
+      "path": "src/components/memory/MemoryView.vue",
+      "sha256": "360787df60e55223b0f3c018e84d585cfa1a0cc198a1ebf6c85540e8f6981115",
+      "size": 16214
+    },
+    {
+      "path": "src/components/plugins/PluginCenter.vue",
+      "sha256": "cf47ac270e9658bb8adef5865493513a5f6d94e0965d0d59241983221bc268ad",
+      "size": 54397
+    },
+    {
+      "path": "src/components/plugins/StCompatWorkspace.vue",
+      "sha256": "2ccdf317f269dc6e8c296e9b6f60fc7fca7e5c3c5df39599e182a6465e9b805d",
+      "size": 18231
+    },
+    {
+      "path": "src/components/presets/PresetsView.vue",
+      "sha256": "1fa4bc2fcda24d13ae9b7f8a11e35f077d6f887fb379b6d77e4b6e260422f316",
+      "size": 20846
+    },
+    {
+      "path": "src/components/settings/SettingsDrawer.vue",
+      "sha256": "541f09f975df7b78b3f90cc259ab75ae4259d6f9b0224eeeb0f439b757ff6d20",
+      "size": 9554
+    },
+    {
+      "path": "src/components/world/WorldView.vue",
+      "sha256": "b61c30a4587ea9ff3a24a9f359cc023c7a425aa13e3d5ae98f2287056d9ce719",
+      "size": 20686
+    },
+    {
+      "path": "src/composables/useChatPersistence.ts",
+      "sha256": "6a5a9bd6b0648e9aa77cb5922813ce8049b8d5b9b53f92168273920b2904fcd7",
+      "size": 2019
+    },
+    {
+      "path": "src/composables/useSSE.ts",
+      "sha256": "429a45afce96a9cf50d87bbc3488c89ce2a692a048b3725d6e3e16b3f58bbe37",
+      "size": 615
+    },
+    {
+      "path": "src/composables/useVirtualList.ts",
+      "sha256": "1d8eb36b240ac56fdcf4f10690efd809b965b032dc5c0f446159e59310c6ab63",
+      "size": 771
+    },
+    {
+      "path": "src/constants/models.ts",
+      "sha256": "23918f2c7630fb32c7d614d881cff3d275da2e0df634200e793cf3f32d0b4ef9",
+      "size": 7958
+    },
+    {
+      "path": "src/constants/providers.ts",
+      "sha256": "2233087e16667af2f51deda5623c68616c3696a170e069766c656c8adaa6eadc",
+      "size": 3262
+    },
+    {
+      "path": "src/constants/stage.ts",
+      "sha256": "c1f00d8edf68f3c11dffa8c3e54231cc0744c7dd62c428fd68ce6744f65f21c7",
+      "size": 2528
+    },
+    {
+      "path": "src/main.ts",
+      "sha256": "c5c7847b6e4731d99dbe0f13a199243de37751b13ac45740e7e4455d62eb77f7",
+      "size": 1042
+    },
+    {
+      "path": "src/services/api.ts",
+      "sha256": "9258ee851367e0a0c1f7a223a1aad7b2b2b31e6b1a0c10d31f9af68aeadee948",
+      "size": 4259
+    },
+    {
+      "path": "src/stores/app.ts",
+      "sha256": "10ebce8bd77e576106cc2fed8689294b69715c752f9d2568b18bc2d702200b4d",
+      "size": 2681
+    },
+    {
+      "path": "src/stores/catalog.ts",
+      "sha256": "9758e588f6f40c5c059f393b72e87c3cc675b9c79eec9b4b02442549c97570cc",
+      "size": 10060
+    },
+    {
+      "path": "src/stores/chat.ts",
+      "sha256": "db83e6c9c8b78f88667f49472b8dda7ee5b79cfd039d51dd2b38402d2b97e257",
+      "size": 16549
+    },
+    {
+      "path": "src/stores/import.ts",
+      "sha256": "da3bde4c1e24db130a3174ad9cd04244289ac8200c60fc4a56eb542603c37ab9",
+      "size": 5435
+    },
+    {
+      "path": "src/stores/plugins.ts",
+      "sha256": "ac1995fb75387df21d87a8d5720d5242a0e9e0bbc10623d1d750734c51633c31",
+      "size": 12332
+    },
+    {
+      "path": "src/stores/session.ts",
+      "sha256": "c565dd53c9f1ddfd617b428bdda43d1d5f955c706d61e14dfa082efad689b226",
+      "size": 6787
+    },
+    {
+      "path": "src/stores/settings.ts",
+      "sha256": "de06cba86381965ebc3266ef423267c78775236993cbd276745d1be3616e3550",
+      "size": 14196
+    },
+    {
+      "path": "src/stores/toast.ts",
+      "sha256": "fec1bb7b5b4255f3101185a0ef1cdc6ea8cd4d336d9fdc206d8c099282a2cf8f",
+      "size": 1048
+    },
+    {
+      "path": "src/types.ts",
+      "sha256": "97b329e912d3294c4ebda63ee9cee2a5abc312839726036b9b797a0d386367f4",
+      "size": 13097
+    },
+    {
+      "path": "src/utils/appearance.ts",
+      "sha256": "abd3ba84ebd9f3294e5583156f223c78cb1ad498723f55e85c7de97882d252ae",
+      "size": 5287
+    },
+    {
+      "path": "src/utils/markdown.ts",
+      "sha256": "5334bf174bc702cf9bea46b59416a7d8ace30d7ea3fe9632db20f03b7b7efa6e",
+      "size": 7706
+    },
+    {
+      "path": "src/utils/palette.ts",
+      "sha256": "a37a47719c4912accf611e8a0f5cabe36162df3dc7ae6b41220084f95280ba22",
+      "size": 7514
+    },
+    {
+      "path": "src/utils/renderCache.ts",
+      "sha256": "1b42dca7cc8ce05b6386dc5b7be97a104669475f321e06fd092f029b794100d5",
+      "size": 1006
+    },
+    {
+      "path": "src/utils/safeHtml.ts",
+      "sha256": "ab79b64026c31c9210771319fbbfd091a1dea3539adcc40d7c77e39b94b1ad6f",
+      "size": 11685
+    },
+    {
+      "path": "src/utils/sessionPalette.ts",
+      "sha256": "770e95b448071563689976982532d55884e52b58aacf5a6da6ef1db3ce4f2dc3",
+      "size": 6094
+    },
+    {
+      "path": "src/utils/storyTitle.ts",
+      "sha256": "18555080b243a3af12afe7c0ddc0575d0e78a5f1c70e9b833bc9257dcb72f5ef",
+      "size": 447
+    },
+    {
+      "path": "src/utils/themes.ts",
+      "sha256": "78bf915780d61aec6ef1f5978321ee6130862a0ce15d6a03dba0cf2a76637ac3",
+      "size": 2562
+    },
+    {
+      "path": "tools/bench_seed.py",
+      "sha256": "6d65fbdec23c8db73a4f6e8ef7575eedbb715f0e440428cb86b96913265df469",
+      "size": 10969
+    },
+    {
+      "path": "tools/bench_world_seed.py",
+      "sha256": "55b37aa433d3372b7d8ca300faf32651488224d5265de08a32aabb1572390f24",
+      "size": 6070
+    },
+    {
+      "path": "tools/fullstack-test.mjs",
+      "sha256": "7a7d76e414b1175af7621e7c50b377edd6fa65d9f6807839604927ff5bedb802",
+      "size": 23568
+    },
+    {
+      "path": "tools/group-chat-observation.mjs",
+      "sha256": "3e7b147f8749052133837a06576cbc0d14dd43e0444fb449813e038c101ce3f7",
+      "size": 151384
+    },
+    {
+      "path": "tools/package_stage_plugin.py",
+      "sha256": "b969ee67633df39ce36e6fc820d32a6e45d15d590f278cf4dcba9479355c2a5e",
+      "size": 6939
+    },
+    {
+      "path": "tools/run_plugin_tests.py",
+      "sha256": "a0286b8af13c865c3ec5f7f4d07e372455973ce2eeb1ba6fed2bab7edae4f47c",
+      "size": 1652
+    },
+    {
+      "path": "tools/screenshots.mjs",
+      "sha256": "f3bcea608492e39a4c7f81f675902e5461bd66fc268ee0baeef5d63830b083fb",
+      "size": 4139
+    },
+    {
+      "path": "tools/secrets_cli.py",
+      "sha256": "7059df236f1289d44aac1f7914ed6c3f9c11f56a226604f6fa020765fcd795d7",
+      "size": 18026
+    },
+    {
+      "path": "tools/serve.mjs",
+      "sha256": "b922c5c1e9bc489dfb13d28bbb8ef4ce099bb625c117f23823f6debfaa82b4c0",
+      "size": 2475
+    },
+    {
+      "path": "tools/smoke-test.mjs",
+      "sha256": "d28446be4f623e0a199d214d0aae01a7d3d504f841dcf3473b7787cfecbc07ee",
+      "size": 75125
+    },
+    {
+      "path": "tools/st-compat-fixture-server.py",
+      "sha256": "6e0285121e2a554ba82457e0aa2a25a0cd61bc09751fdf8b5e04922955cba6f6",
+      "size": 16578
+    },
+    {
+      "path": "tools/st-compat-test.mjs",
+      "sha256": "d4fd6c8b9af8234639df608b8fc16d165603c273a601bfe186cbb7c7261ad9f0",
+      "size": 50559
+    },
+    {
+      "path": "tools/vue-card-test.mjs",
+      "sha256": "8d0f12c94325116c0c59772b590a6940b66466022bb73233922ab8f110efd7c0",
+      "size": 143396
+    },
+    {
+      "path": "tools/vue-e2e-test.mjs",
+      "sha256": "bcd22e41ecd885ae523840fb8dc26180f9e5140b09d16f4a18aa892d91e62809",
+      "size": 102876
+    },
+    {
+      "path": "tools/vue-perf-test.mjs",
+      "sha256": "f4d355c475af012ce776bc1f42571fb950da43d86ea22a1329b8a0a36a64c468",
+      "size": 42804
+    },
+    {
+      "path": "tools/vue-stage-test.mjs",
+      "sha256": "d18378f90b7175af1784562af85c649dfde067a05ee8f81121714672221ad5ea",
+      "size": 62819
+    },
+    {
+      "path": "tools/vue-world-perf-test.mjs",
+      "sha256": "29d4803dc6a796ea8b71f6a36dd3716b8ac86bcd9c40609593e6be29ef62603b",
+      "size": 15125
+    },
+    {
+      "path": "tools/vue-world-test.mjs",
+      "sha256": "10b72b69762c7de80e912ae43587a141f0907a0c47a84cf73d8826d253206618",
+      "size": 42501
+    },
+    {
+      "path": "tsconfig.json",
+      "sha256": "fd1dc89610129648e296ac191ae3d09cf3b7e624a616dca1f4f60068d35e87c2",
+      "size": 571
+    },
+    {
+      "path": "tsconfig.node.json",
+      "sha256": "d4317d5233b27adc79ed9ba74db3037b2f0639bbe9ef7495208db0d8b5aa8422",
+      "size": 329
+    },
+    {
+      "path": "tsconfig.plugin-stage.json",
+      "sha256": "0e5646aee4e66368dab1ed487d375f372a73d41641b4716c5b154c29b1a2fb40",
+      "size": 276
+    },
+    {
+      "path": "vite.config.ts",
+      "sha256": "731006ebcf537afa2ee0aa80dd4cf901bd317985e0994a600c6310268ae7c2ab",
+      "size": 541
+    },
+    {
+      "path": "vite.plugin.config.ts",
+      "sha256": "36a64314099260ab7acf0dbec36a35432c986f7011a4869d7f5fddb88e3c35df",
+      "size": 667
+    },
+    {
+      "path": "world-perf-report.json",
+      "sha256": "60e4fd0110170d15c987bd2cbc38e4c4fc779985e3f347fd1170d3d836ec7eef",
+      "size": 6456
+    }
+  ]
+}

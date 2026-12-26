@@ -1,0 +1,53 @@
+{
+  "name": "lin-tavern",
+  "version": "2.2.0",
+  "private": true,
+  "description": "ITavern — local-first AI character RP workbench: Vue 3 + asyncio Stage engine + normalized SQLite + typed model configurations (chat/embedding/image/rerank/stt/tts)",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build",
+    "build:plugin-stage": "vite build --config vite.plugin.config.ts",
+    "typecheck": "vue-tsc --noEmit",
+    "typecheck:plugin-stage": "vue-tsc --noEmit -p tsconfig.plugin-stage.json",
+    "serve": "python -m backend.main --host 127.0.0.1 --port 8765 --data-dir data --site-dir dist",
+    "start": "npm run serve",
+    "seed:bench": "python tools/bench_seed.py --data-dir .tmp-bench-data --messages 50000 --force",
+    "test": "node tools/vue-e2e-test.mjs",
+    "test:perf": "node tools/vue-perf-test.mjs",
+    "test:backend": "python -m unittest backend.test_backend backend.test_models backend.test_security backend.test_plugins -v",
+    "test:models": "python -m unittest backend.test_models -v",
+    "test:cast": "python tools/run_plugin_tests.py test_stage_cast test_stage_cast_lazy",
+    "test:stage": "python tools/run_plugin_tests.py test_stage",
+    "test:world": "python tools/run_plugin_tests.py test_stage_world",
+    "test:show": "python tools/run_plugin_tests.py test_stage_show",
+    "test:memory": "python tools/run_plugin_tests.py test_stage_memory",
+    "test:archive": "python tools/run_plugin_tests.py test_stage_archive",
+    "test:media": "python tools/run_plugin_tests.py test_stage_media",
+    "test:card-e2e": "node tools/vue-card-test.mjs",
+    "test:group-chat": "node tools/group-chat-observation.mjs",
+    "test:all": "npm run typecheck && npm run build && npm run build:plugin-stage && npm run test:backend && npm run test:plugins",
+    "test:legacy:backend": "python -m unittest server.test_backend -v",
+    "test:plugins": "python tools/run_plugin_tests.py",
+    "test:st-compat": "node tools/st-compat-test.mjs",
+    "test:st-compat-backend": "python -m unittest backend.test_st_compat -v",
+    "test:audit": "python -m unittest backend.test_audit_security backend.test_audit_stage",
+    "test:audit-worldstate": "node tools/audit-worldstate-test.mjs"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.2.0",
+    "@types/node": "^26.6.12",
+    "@vitejs/plugin-vue": "^6.1.2",
+    "playwright-core": "^1.55.0",
+    "typescript": "^6.0.3",
+    "vite": "^8.4.6",
+    "vue-tsc": "^3.4.4"
+  },
+  "dependencies": {
+    "@tanstack/vue-virtual": "^3.14.4",
+    "idb": "^8.0.4",
+    "markdown-it": "^15.2.1",
+    "pinia": "^4.1.1",
+    "shiki": "^4.8.2",
+    "vue": "^3.5.48"
+  }
+}

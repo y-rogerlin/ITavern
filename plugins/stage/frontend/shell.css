@@ -1,0 +1,24 @@
+/* Standalone stage plugin shell. Loaded after the shared ITavern tokens/styles. */
+html, body, #app { width: 100%; height: 100%; }
+body { overflow: hidden; background: var(--surface-canvas); }
+#app { position: relative; z-index: 1; display: flex; flex-direction: column; overflow: hidden; }
+
+.v-plugin-shell { position: relative; width: 100%; height: 100%; min-height: 0; overflow: hidden; background: var(--surface-canvas); }
+.v-plugin-shell > .v-card-stage { width: 100%; height: 100%; }
+
+.v-plugin-boot { height: 100%; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 9px; padding: 24px; text-align: center; color: var(--text-3); font-size: 11px; background: radial-gradient(760px 360px at 50% 20%, rgba(218, 112, 44, .08), transparent 70%), var(--surface-canvas); }
+.v-plugin-boot-mark { display: grid; place-items: center; width: 44px; height: 44px; margin-bottom: 4px; border: 1px solid rgba(226, 137, 84, .38); border-radius: 12px; background: rgba(218, 112, 44, .08); color: var(--accent-hover); font: 500 20px/1 var(--font-serif); }
+.v-plugin-boot strong { color: var(--text); font: 600 15px/1.4 var(--font-serif); letter-spacing: .08em; }
+.v-plugin-boot > span:last-of-type { max-width: 440px; line-height: 1.7; overflow-wrap: anywhere; }
+.v-plugin-boot .btn { margin-top: 8px; }
+.v-plugin-boot.is-error .v-plugin-boot-mark { border-color: #6b2f2a; background: rgba(192, 62, 53, .1); color: #f0a39a; }
+
+/* The plugin settings drawer overlays the whole iframe, not the host's top bar / status bar. */
+.overlay-layer.v-plugin-settings { inset: 0; z-index: 200; }
+.v-plugin-settings-drawer { width: min(640px, calc(100vw - 24px)); height: 100%; max-height: 100%; }
+.v-plugin-settings-body { flex: 1; min-height: 0; overflow-y: auto; padding: 16px 20px 24px; }
+.v-plugin-settings-body .settings-section { padding: 0; }
+.v-plugin-settings .overlay-head { min-height: 58px; padding: 0 10px 0 18px; }
+
+/* Toasts in the plugin frame sit above its local modals/drawers. */
+.v-plugin-shell > .v-toast { z-index: 260; }

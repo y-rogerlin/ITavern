@@ -1,0 +1,12 @@
+{
+  "extends": "./tsconfig.json",
+  "include": [
+    "src/**/*.ts",
+    "src/**/*.d.ts",
+    "src/**/*.vue",
+    "plugins/stage/frontend-src/**/*.ts",
+    "plugins/stage/frontend-src/**/*.vue",
+    "plugins/stage/frontend/**/*.ts",
+    "plugins/stage/frontend/**/*.vue"
+  ]
+}

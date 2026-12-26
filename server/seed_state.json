@@ -1,0 +1,134 @@
+{
+  "view": "chat",
+  "activeConvId": null,
+  "conversations": [],
+  "chat": {
+    "draft": "",
+    "convQuery": "",
+    "editingMessageId": null,
+    "editingText": "",
+    "authorNoteOn": false,
+    "authorNote": "",
+    "fullscreen": false,
+    "mobileConvsOpen": false,
+    "inspectorOpen": true,
+    "inspectorTab": "blocks",
+    "scrollTop": null,
+    "forceBottom": true,
+    "streaming": null,
+    "presetMenuOpen": false,
+    "lastError": "",
+    "expandedBlocks": [],
+    "showFinalPrompt": false
+  },
+  "characters": {
+    "items": [],
+    "query": "",
+    "filter": "全部",
+    "drawerId": null,
+    "tab": "overview"
+  },
+  "worldbooks": {
+    "items": [],
+    "selectedBookId": null,
+    "selectedEntryId": null,
+    "tab": "rules",
+    "query": "",
+    "filter": "全部",
+    "testText": "",
+    "testRun": false
+  },
+  "presets": {
+    "items": [],
+    "selectedId": null,
+    "defaultId": null
+  },
+  "memory": {
+    "sources": [],
+    "chunks": [],
+    "query": "",
+    "threshold": 0.42,
+    "topK": 4,
+    "scope": {
+      "chat": true,
+      "character": false,
+      "global": false
+    },
+    "results": [],
+    "injected": [],
+    "drawer": null,
+    "drawerTab": "content"
+  },
+  "importState": {
+    "rows": [],
+    "query": "",
+    "filter": "全部",
+    "activeId": null,
+    "drawerTab": "overview",
+    "drawerOpen": false,
+    "duplicatePolicy": {},
+    "importing": false,
+    "history": [],
+    "extPermissions": {
+      "recentMessages": true,
+      "messageUI": true,
+      "storage": true,
+      "network": false,
+      "localFiles": false
+    },
+    "token": null
+  },
+  "settings": {
+    "background": "none",
+    "dim": 0.68,
+    "msgSize": 17,
+    "msgLeading": 1.75,
+    "jsonRender": false,
+    "tab": "typography",
+    "theme": "ink-copper",
+    "customTheme": {
+      "accent": "#DA702C",
+      "canvas": "#100F0F",
+      "panel": "#1C1B1A",
+      "text": "#CECDC3"
+    },
+    "uiBg": {
+      "kind": "none",
+      "custom": "",
+      "dim": 0.58,
+      "opacity": 0.8,
+      "blur": 0,
+      "glass": 0
+    },
+    "htmlRender": false
+  },
+  "appearance": {
+    "scope": "global",
+    "convId": null
+  },
+  "connection": {
+    "connected": false,
+    "testing": false,
+    "testResult": "",
+    "model": "",
+    "baseUrl": "",
+    "apiKey": "",
+    "activeProfileId": null,
+    "addOpen": false,
+    "addDraft": null,
+    "addError": "",
+    "profiles": [],
+    "lastError": "",
+    "timeout": 120,
+    "proxy": ""
+  },
+  "overlay": null,
+  "cmd": {
+    "open": false,
+    "query": "",
+    "index": 0
+  },
+  "statusMessage": "",
+  "promptEditor": null,
+  "statusKind": ""
+}
