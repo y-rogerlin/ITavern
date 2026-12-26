@@ -1,4 +1,4 @@
-"""Regression tests for v2.2.1 backend audit findings F2 (memory outbox race), F3 (stale media recovery), F4 (negative_prompt alias)."""
+"""Regression tests for v2.2.2 backend audit findings F2 (memory outbox race), F3 (stale media recovery), F4 (negative_prompt alias)."""
 from __future__ import annotations
 
 import base64

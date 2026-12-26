@@ -124,3 +124,12 @@ npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不�
 范围严格限制为三个局部修复，不做 core-stage 边界重写。新增可复现回归：`tools/audit-chat-switch-test.mjs` 7/7、`tools/audit-st-bridge-test.mjs` 14/14、`tools/stage-ready-test.mjs` 13 断言；两套类型检查与构建通过。真实 Edge：卡片剧场 11/11、ST compat 9/9、群聊观察台通过。构建后的 stage2.0.1 包 SHA-256 `4fd2963386a1c6ee7d9d69fae6e7d671ebc3f98c333b72559eb575e5a5d15b6a`（批次发布用，不覆盖此前公网发布记录）。
 
 保留下一批：F1 stage 窄接口、S-01 完整认证/签名、经典综合 E2E 迁移、跨进程向量租约与导出白名单。
+
+
+## 8. v2.2.2 发布记录（公网自签 HTTPS 功能验证）
+
+- 已部署 v2.2.2（提交 13c364f 的整改 + 版本号递增），原生 stage@2.0.1 重新安装为发布者签名包，SHA-256 `ea114087d56f9bdce6a1082f058a5e106cc6dbc6a063d9dc5730057c12b63a1f`。
+- 公网部署端口切换为自签 RSA-3072/SHA-256 TLS，SAN 为部署 IP，证书 30 天有效；HSTS 与安全响应头已启用，未登录 `/api/plugins` 返回 401。此入口只用于 TLS 功能验证，浏览器不受信，不等同正式 HTTPS。
+- 复核通过：核心安全 + 新导出去敏 20 项、stage archive + memory 14 项、新签名回归已由子代理报告通过；`git diff --check` 干净。
+- 已知测试债：大组合 123 项中出现 1 项顺序相关失败 `test_failed_activation_rolls_back_install`，单独运行与完整 test_plugins 14/14 通过；尚需移除跨测试模块/环境残留后重跑全量。
+- 未完成：经典综合 E2E 全绿迁移、stage 核心私有接口收口、真实 ST DOM/模块兼容和逐扩展验证。

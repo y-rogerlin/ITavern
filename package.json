@@ -1,6 +1,6 @@
 {
   "name": "lin-tavern",
-  "version": "2.2.1",
+  "version": "2.2.2",
   "private": true,
   "description": "ITavern — local-first AI character RP workbench: Vue 3 + asyncio Stage engine + normalized SQLite + typed model configurations (chat/embedding/image/rerank/stt/tts)",
   "scripts": {
