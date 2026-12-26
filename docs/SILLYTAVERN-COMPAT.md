@@ -126,3 +126,9 @@ SillyTavern 的 UI 扩展不是一套稳定的跨宿主插件 ABI，而是**直�
 - **最小 DOM/全局补充。** 帧脚手架增加 `#typing_indicator_template`、`.inline-drawer*`/`.checkbox_label` 最小样式和仅用于主题变量回退的 `--SmartThemeBodyColor/--SmartThemeShadowColor/--shadowWidth`；桥新增极小的全局 `$`/`jQuery` 兼容函数，只支持 `$(Element).show(callback?)`/`.hide(callback?)`，**不是 jQuery**，其它选择器/动画/链式 API 不提供。宿主只上报 `generation_started` 时，桥在同一帧内以相同 `(type, params, dryRun)` 参数补发 `generation_after_commands` 给监听者。
 - **实测行为。** 官方 `index.js` 直接运行：`#extensions_settings` 内渲染官方设置抽屉及 `#typingIndicatorEnabled`、`#typingIndicatorShowIfStreaming` 两个真实复选框。默认 disabled 时宿主生成事件到达也不显示；仅勾 Enabled（streaming 关闭、宿主流式开启）仍不显示；勾选 Show if streaming 后，开始流式生成时官方 `.typing_indicator` 出现在 `#chat` 内，含三个 `smoothFade` SVG 圆点与 `${name2} is typing...` 文案（实测角色名“输入提示角色”），sticky/bottom/opacity 来自官方 `style.css`。`generation_ended`、`generation_stopped`、`chat_id_changed` 均通过最小 `$().hide` 回调移除指示器；关闭 streaming 或关闭 Enabled 后生成不再显示。两个开关经 `extension_settings`/`saveSettingsDebounced` 持久化到后端，刷新宿主后恢复勾选且指示器仍可见可隐藏。设置读写、指示器显示隐藏均在沙箱帧内，宿主 DOM 不出现官方节点。
 - **验证边界与限制。** 测试没有配置真实 LLM；为离线驱动，测试把与宿主 chat store 相同形状的流式消息写入 `window.__itavern.session.messages` 并调用 `chat.setBusy()`，由真实的 `StCompatWorkspace` watcher/tracker 发出 `generation_started/ended/stopped`，并非真实模型生成。虚拟模块只覆盖这四个文件及列出的导出；jQuery 兼容仅限 `$(Element).show/hide`；i18n 不做 ST 翻译目录/语言协商；主题变量只是最小回退，不承诺完整 ST CSS。其它官方扩展、其它内部符号或模块仍需逐个审计与专门适配，不能据此宣称通用 SillyTavern 兼容。
+
+## 10. 第三候选评估：Extension-Objective 仍不进入 ready
+
+- 官方 SillyTavern/Extension-Objective 体积小，但实际入口导入多文件：`generateQuietPrompt`、`renderExtensionTemplateAsync`、`substituteParams`、`waitUntilCondition`、`is_group_generating`、`dragElement`、`loadMovingUIState`、`Popup`、`SlashCommandParser/SlashCommand` 等；还依赖广泛 jQuery 方法、聊天 metadata 写入、注入 extensionPrompt、静默生成和 slash command。
+- 这些属于生成管线/宿主状态写权限，不是当前九个只读/显示符号可安全覆盖的范围。结论：继续 blocked/需要专门适配，不为了扩大数量加入宽泛 jQuery 或生成代理。
+- 目前真实官方运行证据保持为两个：EmojiPicker（普通与认证版）和 TypingIndicator；其余只做结构分级。
