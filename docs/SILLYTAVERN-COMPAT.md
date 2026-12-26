@@ -132,3 +132,13 @@ SillyTavern 的 UI 扩展不是一套稳定的跨宿主插件 ABI，而是**直�
 - 官方 SillyTavern/Extension-Objective 体积小，但实际入口导入多文件：`generateQuietPrompt`、`renderExtensionTemplateAsync`、`substituteParams`、`waitUntilCondition`、`is_group_generating`、`dragElement`、`loadMovingUIState`、`Popup`、`SlashCommandParser/SlashCommand` 等；还依赖广泛 jQuery 方法、聊天 metadata 写入、注入 extensionPrompt、静默生成和 slash command。
 - 这些属于生成管线/宿主状态写权限，不是当前九个只读/显示符号可安全覆盖的范围。结论：继续 blocked/需要专门适配，不为了扩大数量加入宽泛 jQuery 或生成代理。
 - 目前真实官方运行证据保持为两个：EmojiPicker（普通与认证版）和 TypingIndicator；其余只做结构分级。
+
+
+## 11. 兼容现状快照（v3.2.0）
+
+- **安装链已可用**：插件抽屉「安装插件」接受 GitHub HTTPS 仓库链接及可选 ref，固定提交；拒绝私有/非 GitHub 链接、符号链接、越界、超限、缺少/篡改文件；不执行 npm/git hooks。非 ready 扩展仅可安装查看问题，不能启用。
+- **运行隔离**：启用扩展仅运行于 `sandbox="allow-scripts"` 不透明源 iframe；有 nonce/source 校验的 postMessage 桥；宿主 DOM、Cookie、同源 API 不可直访。未授予 allow-same-origin。
+- **兼容桥范围**：getContext 稳定子集、eventSource/event_types、extension settings 持久化、有限聊天快照/事件（含 stream/edit/swipe/generation 等已补事件）、四个自写虚拟模块 `/script.js` `/extensions.js` `/group-chats.js` `/i18n.js` 的白名单具名导出；最小 DOM 脚手架及极窄 `$().show/hide`，帧内临时 Storage 回退。并非完整 ST 运行时。
+- **真实验证仅两个官方扩展**：EmojiPicker（无认证与真实登录版本均通过），TypingIndicator（10/10 设置、真实生成事件驱动显示与关闭）。EmojiPicker 本地存储仅帧内，TypingIndicator 的 t 只做插值。第三方其他扩展没有逐项保证。
+- **暂不支持**：任意深层 ST 内部模块、未打包 NPM、slash commands/工具注册、生成拦截与静默生成、完整 jQuery/Popper/toastr、完整 ST DOM/CSS 主题、角色卡/世界书管理 API、后端私有端点、Extras。Objective 已静态评估因 generateQuietPrompt/SlashCommand/chat_metadata/Popup 等继续 blocked，未运行。
+- **下一步优先级**：更多纯 UI 官方扩展做最小显式适配并逐个实测；为文本/媒体工具暴露受权限与用户确认的窄 host API；不将静态 ready 宣称为实际兼容，不向主页面注入第三方脚本。

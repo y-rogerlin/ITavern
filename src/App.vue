@@ -56,6 +56,7 @@ function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (app.commandOpen) { app.commandOpen = false; return; }
     if (app.settingsOpen) { app.settingsOpen = false; return; }
+    if (app.view === 'plugins') { app.setView('chat'); return; }
     if (app.view === 'chat' && chat.backstageOpen) { chat.backstageOpen = false; return; }
     if (chat.fullscreen) { chat.fullscreen = false; return; }
     if (chat.isStreaming && document.activeElement?.closest('.v-composer')) { chat.stopGeneration(); return; }
@@ -103,7 +104,12 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
       </div>
     </header>
     <main id="main">
-      <div v-if="app.loading && !app.loaded" class="empty-block tall"><strong>正在载入工作台…</strong></div>
+      <div v-if="app.loading && !app.loaded" class="v-app-loading" role="status" aria-live="polite" data-testid="app-loading">
+        <div class="v-app-loading-mark" aria-hidden="true">IT</div>
+        <div class="v-app-loading-copy"><strong>正在载入工作台</strong><span>{{ app.loadPhase }}</span></div>
+        <div class="v-app-progress" role="progressbar" aria-label="工作台载入进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="app.loadProgress"><i :style="{ width: app.loadProgress + '%' }"></i></div>
+        <span class="v-app-progress-value mono">{{ app.loadProgress }}%</span>
+      </div>
       <div v-else-if="app.error && !app.loaded" class="v-error-screen">
         <h1>无法连接 ITavern 后端</h1>
         <p>{{ app.error }}</p>
@@ -138,4 +144,12 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
 
 <style scoped>
 .v-plugin-frame { display: block; width: 100%; height: 100%; border: 0; background: var(--surface-canvas); }
+.v-app-loading { min-height: calc(100dvh - 54px); display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 12px; padding: 30px; background: radial-gradient(560px 280px at 50% 40%, rgba(218,112,44,.1), transparent 72%), var(--surface-canvas); }
+.v-app-loading-mark { width: 42px; height: 42px; display: grid; place-items: center; border: 1px solid rgba(229,143,87,.55); border-radius: 11px; background: rgba(218,112,44,.1); color: var(--accent-hover); font: 700 13px/1 var(--font-mono); letter-spacing: .04em; }
+.v-app-loading-copy { display: flex; flex-direction: column; align-items: center; gap: 3px; }
+.v-app-loading-copy strong { color: var(--text-strong); font-size: 14px; font-weight: 600; }
+.v-app-loading-copy span { color: var(--text-3); font-size: 11px; }
+.v-app-progress { width: min(330px, 72vw); height: 5px; overflow: hidden; border-radius: 999px; background: rgba(255,236,220,.09); }
+.v-app-progress i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #b85c2c, var(--accent-hover), #ffd5ae); transition: width .26s ease; }
+.v-app-progress-value { color: #dba780; font-size: 10px; font-variant-numeric: tabular-nums; }
 </style>

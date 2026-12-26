@@ -444,6 +444,8 @@ async function run() {
     await page.waitForFunction(() => window.__itavern?.app?.loaded === true, undefined, { timeout: 18000 });
     await waitUntil(() => page.evaluate((id) => window.__itavern.plugins?.stLoaded === true && window.__itavern.plugins?.stItems?.some((item) => item.id === id && item.enabled), EXT_ID), 12000, 70, 'host store rehydrates enabled official extension after reload');
     const compatTab = page.locator('.ws-tab[data-id="compat"]');
+    await page.evaluate(() => { if (window.__itavern?.chat) window.__itavern.chat.fullscreen = false; });
+    if (await page.locator('[data-action="plugin-drawer-close"]').isVisible().catch(() => false)) await page.locator('[data-action="plugin-drawer-close"]').click();
     await compatTab.waitFor({ state: 'visible', timeout: 8000 });
     await compatTab.click();
     await page.waitForFunction(() => window.__itavern.app.view === 'compat', undefined, { timeout: 8000 });

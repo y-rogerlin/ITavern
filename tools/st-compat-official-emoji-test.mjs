@@ -277,11 +277,12 @@ async function run() {
     await page.goto(base, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.__itavern?.app?.loaded === true, undefined, { timeout: 18000 });
     trace.appVersion = await page.evaluate(() => window.__itavern.app.version);
-    await page.locator('.ws-tab[data-id="plugins"]').click();
+    await page.evaluate(() => { if (window.__itavern?.chat) window.__itavern.chat.fullscreen = false; }); await page.waitForFunction(() => { const el=document.querySelector('.ws-tab[data-id="plugins"]'); return el && getComputedStyle(el).display !== 'none'; }); await page.locator('.ws-tab[data-id="plugins"]').click();
     await page.waitForFunction(() => window.__itavern.app.view === 'plugins', undefined, { timeout: 8000 });
-    await page.locator('[data-st-url]').waitFor({ state: 'visible' });
-    await waitUntil(() => page.evaluate(() => window.__itavern.plugins?.stLoaded === true), 10000, 70, 'ST compat store loaded');
-    assert.equal(await page.locator('[data-testid="st-installed-empty"]').isVisible(), true, 'ST compat section initially empty');
+    await page.waitForFunction(() => window.__itavern?.plugins?.stLoaded === true, undefined, { timeout: 10000 });
+    await page.locator('[data-plugin-panel="installed"]').click();
+    assert.equal(await page.locator('[data-testid="st-installed-empty"]').isVisible(), true, 'ST compat installed panel initially empty');
+    await page.locator('[data-plugin-panel="install"]').click(); await page.locator('[data-st-url]').waitFor({ state: 'visible' });
     assert.equal(await page.locator('iframe[data-st-frame]').count(), 0, 'no compat iframe before install');
   });
   if (failures.length) return;
@@ -544,6 +545,8 @@ async function run() {
     await waitUntil(() => page.evaluate((id) => window.__itavern.plugins?.stLoaded === true && window.__itavern.plugins?.stItems?.some((item) => item.id === id && item.enabled), EXT_ID), 12000, 70, 'host store rehydrates official extension after reload');
     assert.equal(await page.locator('#addEmojiButton').count(), 0, 'after reload official button still absent from host DOM');
     const compatTab = page.locator('.ws-tab[data-id="compat"]');
+    await page.evaluate(() => { if (window.__itavern?.chat) window.__itavern.chat.fullscreen = false; });
+    if (await page.locator('[data-action="plugin-drawer-close"]').isVisible().catch(() => false)) await page.locator('[data-action="plugin-drawer-close"]').click();
     await compatTab.waitFor({ state: 'visible', timeout: 8000 });
     await compatTab.click();
     await page.waitForFunction(() => window.__itavern.app.view === 'compat', undefined, { timeout: 8000 });

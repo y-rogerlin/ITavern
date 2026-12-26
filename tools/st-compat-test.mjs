@@ -311,14 +311,16 @@ async function run() {
     await page.goto(base, { waitUntil: 'domcontentloaded' });
     await page.waitForFunction(() => window.__itavern?.app?.loaded === true, undefined, { timeout: 18000 });
     trace.appVersion = await page.evaluate(() => window.__itavern.app.version);
+    await page.evaluate(() => { if (window.__itavern?.chat) window.__itavern.chat.fullscreen = false; });
     const pluginsTab = page.locator('.ws-tab[data-id="plugins"]');
     await pluginsTab.waitFor({ state: 'visible' });
     assert.ok((await pluginsTab.innerText()).includes('插件'), 'topbar has the 插件 tab');
     await pluginsTab.click();
     await page.waitForFunction(() => window.__itavern.app.view === 'plugins', undefined, { timeout: 8000 });
-    await page.locator('[data-st-url]').waitFor({ state: 'visible' });
-    await waitUntil(() => page.evaluate(() => window.__itavern.plugins?.stLoaded === true), 10000, 70, 'ST compat store loaded');
-    assert.equal(await page.locator('[data-testid="st-installed-empty"]').isVisible(), true, 'ST compatibility section shows its empty state');
+    await page.waitForFunction(() => window.__itavern?.plugins?.stLoaded === true, undefined, { timeout: 10000 });
+    await page.locator('[data-plugin-panel="installed"]').click();
+    assert.equal(await page.locator('[data-testid="st-installed-empty"]').isVisible(), true, 'ST compatibility installed panel shows its empty state');
+    await page.locator('[data-plugin-panel="install"]').click(); await page.locator('[data-st-url]').waitFor({ state: 'visible' });
     assert.equal(await page.locator('.v-st-card').count(), 0, 'no ST cards initially');
     assert.equal(await page.locator('.ws-tab[data-id="compat"]').count(), 0, 'no ST 扩展 topbar tab without an enabled extension');
     assert.equal(await page.locator('iframe[data-st-frame]').count(), 0, 'no compat iframe on the plugins view');
@@ -360,7 +362,12 @@ async function run() {
     assert.ok(entriesText.includes('index.js') && entriesText.includes('style.css') && entriesText.includes('JS 入口') && entriesText.includes('CSS 入口'), 'card lists JS and CSS entries');
     assert.equal(await card.locator('[data-action="st-disable"]').count(), 1, 'enabled card offers 停用');
     assert.equal(await card.locator('[data-action="st-enable"]').count(), 0, 'enabled card has no 启用 button');
-    assert.equal(await urlInput.inputValue(), '', 'install form clears the URL after success');
+    // A successful install switches to the installed panel; returning verifies the separate install form reset itself.
+    await page.locator('[data-plugin-panel="install"]').click();
+    assert.equal(await page.locator('[data-st-url]').inputValue(), '', 'install form clears the URL after success');
+    assert.equal(await page.locator('[data-st-ref]').inputValue(), '', 'install form clears the ref after success');
+    await page.locator('[data-plugin-panel="installed"]').click();
+    await card.waitFor({ state: 'visible' });
     assert.equal(await page.locator('[data-testid="st-installed-empty"]').count(), 0, 'empty state replaced by installed list');
 
     await finishInstallAssertions(card);
@@ -401,6 +408,8 @@ async function run() {
   let expectedContext = '';
   await step('4. 进入「ST 扩展」：iframe sandbox 严格为 allow-scripts（无 allow-same-origin），扩展渲染真实上下文与隔离探针', async () => {
     const compatTab = page.locator('.ws-tab[data-id="compat"]');
+    await page.evaluate(() => { if (window.__itavern?.chat) window.__itavern.chat.fullscreen = false; });
+    if (await page.locator('[data-action="plugin-drawer-close"]').isVisible().catch(() => false)) await page.locator('[data-action="plugin-drawer-close"]').click();
     await compatTab.click();
     await page.waitForFunction(() => window.__itavern.app.view === 'compat', undefined, { timeout: 8000 });
     await page.locator('[data-st-workspace]').waitFor({ state: 'visible' });
@@ -547,6 +556,8 @@ async function run() {
     await waitUntil(() => page.evaluate((id) => window.__itavern.plugins?.stLoaded === true && window.__itavern.plugins?.stItems?.some((item) => item.id === id && item.enabled), READY_ID), 12000, 70, 'host store rehydrates enabled ST extension after reload');
     assert.equal(await page.locator('#demo-panel').count(), 0, 'after reload extension DOM is still absent from the host document');
     const compatTab = page.locator('.ws-tab[data-id="compat"]');
+    await page.evaluate(() => { if (window.__itavern?.chat) window.__itavern.chat.fullscreen = false; });
+    if (await page.locator('[data-action="plugin-drawer-close"]').isVisible().catch(() => false)) await page.locator('[data-action="plugin-drawer-close"]').click();
     await compatTab.waitFor({ state: 'visible', timeout: 8000 });
     assert.ok((await compatTab.innerText()).includes('ST 扩展'), 'ST 扩展 tab persists across reload because extension is enabled server-side');
     await compatTab.click();
@@ -599,6 +610,7 @@ async function run() {
   await step('7. 返回插件页安装 blocked 仓库：卡片已安装但停用/需要适配，启用按钮禁用，问题列出 ST 内部导入；API enable 返回 409', async () => {
     await page.locator('.ws-tab[data-id="plugins"]').click();
     await page.waitForFunction(() => window.__itavern.app.view === 'plugins', undefined, { timeout: 8000 });
+    await page.locator('[data-plugin-panel="install"]').click();
     const urlInput = page.locator('[data-st-url]');
     await urlInput.waitFor({ state: 'visible' });
     await urlInput.fill(BLOCKED_URL);

@@ -1,9 +1,19 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { usePluginsStore, type InstalledPlugin, type AvailablePlugin, type StCompatRecord, type StCompatIssue } from '../../stores/plugins';
 import { useToastStore } from '../../stores/toast';
+import { useAppStore } from '../../stores/app';
 
+const app = useAppStore();
 const plugins = usePluginsStore();
+const activePanel = ref<'installed' | 'install'>('installed');
+const panelChosen = ref(false);
+const installedCount = computed(() => plugins.items.length + plugins.stItems.length);
+function setPanel(panel: 'installed' | 'install') { activePanel.value = panel; panelChosen.value = true; }
+function closeDrawer() { app.setView('chat'); }
+watch([() => plugins.loaded, () => plugins.stLoaded], ([nativeLoaded, stLoaded]) => {
+  if (!panelChosen.value && nativeLoaded && stLoaded) activePanel.value = installedCount.value ? 'installed' : 'install';
+}, { immediate: true });
 const toast = useToastStore();
 const pending = ref('');
 const actionError = ref('');
@@ -21,7 +31,7 @@ const busy = computed(() => !!pending.value);
 const stIsBusy = computed(() => !!stBusy.value);
 const headerSummary = computed(() => plugins.loading && !plugins.loaded
   ? '正在同步插件列表…'
-  : `${plugins.items.length} 个已安装 · ${plugins.available.length} 个官方可选`);
+  : `${installedCount.value} 个已安装 · ${plugins.available.length} 个官方可选 · ${plugins.stItems.length} 个 ST 兼容`);
 
 function messageOf(err: unknown): string { return err instanceof Error ? err.message : String(err); }
 function glyphOf(id: string): string { return id === 'stage' ? '剧' : '件'; }
@@ -141,6 +151,7 @@ async function installSt(): Promise<void> {
     }
     stUrl.value = '';
     stRef.value = '';
+    setPanel('installed');
   } catch (err) { reportSt('安装失败', err); }
   finally { stBusy.value = ''; }
 }
@@ -192,6 +203,7 @@ async function installOfficial(pkg: AvailablePlugin): Promise<void> {
     await plugins.installOfficial(pkg.id);
     const label = nameOf(pkg);
     toast.notify(`${updating ? '已更新并启用' : '已安装并启用'}插件「${label}」${pkg.id === 'stage' ? '，顶栏已出现「剧情」工作区' : ''}`, { kind: 'ok' });
+    setPanel('installed');
   } catch (err) { report(updating ? '更新失败' : '安装失败', err); }
   finally { pending.value = ''; }
 }
@@ -276,6 +288,7 @@ async function importSelected(): Promise<void> {
     toast.notify(`已从安装包导入并启用插件（${file.name}），请在「已安装」中确认状态`, { kind: 'ok' });
     selectedFile.value = null;
     if (fileInput.value) fileInput.value.value = '';
+    setPanel('installed');
   } catch (err) { report('导入失败', err); }
   finally { pending.value = ''; }
 }
@@ -284,27 +297,32 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 </script>
 
 <template>
-  <div class="view v-plugins-view" data-testid="plugin-center">
-    <header class="view-header">
-      <div class="view-heading">
-        <h1 class="view-title">插件中心</h1>
-        <span class="view-count">{{ headerSummary }}</span>
-        <span class="view-sub">可选扩展 · 按需安装 · 启停即时生效</span>
-      </div>
-      <div class="view-actions">
-        <button class="btn btn-secondary btn-sm" type="button" :disabled="plugins.loading" data-action="plugin-refresh" @click="refresh">
-          {{ plugins.loading ? '同步中…' : '刷新列表' }}
-        </button>
-      </div>
-    </header>
-
-    <div class="v-pl-scroll">
-      <div class="v-pl-inner">
+  <div class="v-pl-drawer-layer" data-testid="plugin-center">
+    <button class="v-pl-drawer-scrim" type="button" aria-label="关闭插件抽屉" @click="closeDrawer"></button>
+    <section class="v-plugins-view v-plugin-bottom-drawer" role="dialog" aria-modal="true" aria-labelledby="v-pl-drawer-title">
+      <div class="v-pl-drawer-grip" aria-hidden="true"><i></i></div>
+      <header class="view-header v-pl-drawer-head">
+        <div class="view-heading">
+          <h1 id="v-pl-drawer-title" class="view-title">插件</h1>
+          <span class="view-count">{{ headerSummary }}</span>
+          <span class="view-sub">底部抽屉 · 管理已安装与发现安装分开</span>
+        </div>
+        <div class="view-actions">
+          <button class="btn btn-secondary btn-sm" type="button" :disabled="plugins.loading" data-action="plugin-refresh" @click="refresh">{{ plugins.loading || plugins.stLoading ? '同步中…' : '刷新列表' }}</button>
+          <button class="icon-btn v-pl-drawer-close" type="button" title="关闭插件" aria-label="关闭插件" data-action="plugin-drawer-close" @click="closeDrawer">×</button>
+        </div>
+      </header>
+      <nav class="v-pl-panel-tabs" role="tablist" aria-label="插件视图">
+        <button class="v-pl-panel-tab" :class="{ active: activePanel === 'installed' }" role="tab" :aria-selected="activePanel === 'installed'" data-plugin-panel="installed" data-testid="plugin-panel-installed" @click="setPanel('installed')"><span class="v-pl-tab-glyph">已</span><span><strong>已安装</strong><small>官方插件与 ST 兼容扩展 · 启停卸载</small></span><em>{{ installedCount }}</em></button>
+        <button class="v-pl-panel-tab" :class="{ active: activePanel === 'install' }" role="tab" :aria-selected="activePanel === 'install'" data-plugin-panel="install" data-testid="plugin-panel-install" @click="setPanel('install')"><span class="v-pl-tab-glyph">装</span><span><strong>安装插件</strong><small>官方包、GitHub 链接与本地安装包</small></span><em>{{ plugins.available.length + plugins.stItems.length }}</em></button>
+      </nav>
+      <div v-if="plugins.loading || plugins.stLoading" class="v-pl-syncbar" role="progressbar" aria-label="同步插件列表"><i></i></div>
+      <div class="v-pl-scroll">
+        <div class="v-pl-inner">
         <div class="v-pl-notice" role="note">
           <span class="v-pl-notice-icon" aria-hidden="true">!</span>
           <p><strong>插件是可选的，核心应用不包含任何插件界面。</strong>插件后端代码会以与本应用相同的权限运行，请仅安装你信任的官方安装包。停用或卸载插件不会删除其业务数据（例如剧情记录），重新安装并启用后可继续使用。</p>
         </div>
-
         <div v-if="actionError || plugins.error" class="v-pl-alert" role="alert">
           <span class="v-pl-alert-icon" aria-hidden="true">!</span>
           <div class="v-pl-alert-copy">
@@ -313,9 +331,8 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
           </div>
           <button v-if="!actionError" class="btn btn-secondary btn-sm" type="button" :disabled="plugins.loading" @click="refresh">重试</button>
         </div>
-
         <div v-if="pending === 'import'" class="v-pl-progress" role="status"><i></i><span>正在读取安装包并上传校验，请稍候…</span></div>
-
+          <template v-if="activePanel === 'installed'">
         <section class="v-pl-section" aria-labelledby="v-pl-installed-title">
           <div class="v-pl-sec-head">
             <div class="v-pl-sec-title">
@@ -330,7 +347,7 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             <span class="v-pl-empty-glyph" aria-hidden="true">拼</span>
             <div>
               <strong>{{ plugins.loading && !plugins.loaded ? '正在读取已安装插件…' : '尚未安装任何插件' }}</strong>
-              <p>当前是纯核心工作台，顶栏不会出现「剧情」。可从下方「官方可选插件」安装，或导入本地安装包。</p>
+              <p>当前是纯核心工作台，顶栏不会出现「剧情」。请切换到「安装插件」选择官方包，或导入本地安装包。</p>
             </div>
           </div>
 
@@ -398,22 +415,8 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             </article>
           </div>
         </section>
-
-        <section class="v-pl-section v-st-section" aria-labelledby="v-pl-st-title">
-          <div class="v-pl-sec-head">
-            <div class="v-pl-sec-title">
-              <span class="v-pl-sec-index" aria-hidden="true">02</span>
-              <h2 id="v-pl-st-title">SillyTavern 兼容扩展</h2>
-              <span class="tag" :class="{ accent: plugins.stEnabled.length }">{{ plugins.stItems.length }}</span>
-            </div>
-            <span class="v-pl-sec-hint">实验性 · 独立沙箱 · GitHub 链接安装</span>
-          </div>
-
-          <div class="v-pl-notice v-st-notice" role="note">
-            <span class="v-pl-notice-icon" aria-hidden="true">!</span>
-            <p><strong>兼容扩展是第三方 JavaScript，与上方官方插件彼此独立。</strong>它们隔离在独立沙箱中运行，无法注入本应用主界面，也无法访问宿主 DOM 或凭据。这里仅支持可静态兼容的 SillyTavern 扩展子集，并非所有 ST 扩展都能运行；仅接受 GitHub 仓库链接，安装时固定到具体提交，不会运行 npm 脚本、安装钩子或子模块。请仅安装你信任的来源。</p>
-          </div>
-
+            <section class="v-pl-section v-st-section" aria-labelledby="v-pl-st-installed-title">
+              <div class="v-pl-sec-head"><div class="v-pl-sec-title"><span class="v-pl-sec-index" aria-hidden="true">02</span><h2 id="v-pl-st-installed-title">SillyTavern 兼容扩展 · 已安装</h2><span class="tag" :class="{ accent: plugins.stEnabled.length }">{{ plugins.stItems.length }}</span></div><span class="v-pl-sec-hint">沙箱隔离 · 仅管理，不在此处安装</span></div>
           <div v-if="stActionError || plugins.stError" class="v-pl-alert v-st-alert" role="alert">
             <span class="v-pl-alert-icon" aria-hidden="true">!</span>
             <div class="v-pl-alert-copy">
@@ -422,39 +425,11 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             </div>
             <button v-if="!stActionError" class="btn btn-secondary btn-sm" type="button" :disabled="plugins.stLoading || stIsBusy" @click="refreshSt">重试</button>
           </div>
-
-          <form class="v-st-install" @submit.prevent="installSt">
-            <div class="v-st-install-copy">
-              <strong>从 GitHub 仓库安装</strong>
-              <p>解析仓库快照并执行静态前置检查。存在阻断项时仍会安装但保持停用，需先解决下方列出的兼容问题；可选填分支、标签或提交，留空使用默认分支。</p>
-            </div>
-            <div class="v-st-install-row">
-              <label class="v-st-field is-url">
-                <span>仓库链接</span>
-                <input
-                  v-model="stUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false"
-                  data-st-url placeholder="https://github.com/owner/repo" :disabled="stIsBusy" aria-label="GitHub 仓库链接"
-                />
-              </label>
-              <label class="v-st-field is-ref">
-                <span>分支 / 标签 / 提交（可选）</span>
-                <input
-                  v-model="stRef" type="text" autocomplete="off" spellcheck="false"
-                  data-st-ref placeholder="分支 / 标签 / 提交（留空默认分支）" :disabled="stIsBusy" aria-label="分支、标签或提交"
-                />
-              </label>
-              <button class="btn btn-primary btn-sm v-st-install-btn" type="submit" data-action="st-install-link" :disabled="stIsBusy">
-                {{ stBusy === 'install' ? '正在安装…' : '从链接安装' }}
-              </button>
-            </div>
-            <div v-if="stBusy === 'install'" class="v-pl-working" role="status"><i></i><span>正在获取仓库快照并执行静态兼容检查，请稍候…</span></div>
-          </form>
-
           <div v-if="!plugins.stItems.length" class="v-pl-empty v-st-empty" data-testid="st-installed-empty">
             <span class="v-pl-empty-glyph" aria-hidden="true">适</span>
             <div>
               <strong>{{ plugins.stLoading && !plugins.stLoaded ? '正在读取兼容扩展…' : '尚未安装 SillyTavern 兼容扩展' }}</strong>
-              <p>这里只列出兼容扩展，与上方官方插件互不影响。当前没有已安装的兼容扩展；可以粘贴 GitHub 仓库链接从上方安装，安装并通过前置检查后即可启用。</p>
+              <p>这里只列出已安装的兼容扩展，与原生插件互不影响。当前没有已安装的兼容扩展；请切换到「安装插件」粘贴 GitHub 仓库链接，安装并通过前置检查后即可启用。</p>
             </div>
           </div>
 
@@ -555,8 +530,53 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
               </div>
             </article>
           </div>
-        </section>
-
+            </section>
+          </template>
+          <template v-else>
+            <div class="v-pl-install-intro" data-testid="plugin-install-panel">
+              <strong>安装新插件</strong><p>下方分别为：SillyTavern 兼容扩展链接安装、官方可选原生插件、本地原生安装包。已安装的内容请切换到「已安装」管理。</p>
+            </div>
+            <section class="v-pl-section v-st-section v-st-section-install" aria-labelledby="v-pl-st-title">
+              <div class="v-pl-sec-head"><div class="v-pl-sec-title"><span class="v-pl-sec-index" aria-hidden="true">01</span><h2 id="v-pl-st-title">安装 SillyTavern 兼容扩展</h2><span class="tag">GitHub</span></div><span class="v-pl-sec-hint">实验性 · 独立沙箱 · 固定提交</span></div>
+          <div class="v-pl-notice v-st-notice" role="note">
+            <span class="v-pl-notice-icon" aria-hidden="true">!</span>
+            <p><strong>兼容扩展是第三方 JavaScript，与官方原生插件彼此独立。</strong>它们隔离在独立沙箱中运行，无法注入本应用主界面，也无法访问宿主 DOM 或凭据。这里仅支持可静态兼容的 SillyTavern 扩展子集，并非所有 ST 扩展都能运行；仅接受 GitHub 仓库链接，安装时固定到具体提交，不会运行 npm 脚本、安装钩子或子模块。请仅安装你信任的来源。</p>
+          </div>
+          <div v-if="stActionError || plugins.stError" class="v-pl-alert v-st-alert" role="alert">
+            <span class="v-pl-alert-icon" aria-hidden="true">!</span>
+            <div class="v-pl-alert-copy">
+              <strong>{{ stActionError ? '操作未完成' : '无法读取兼容扩展列表' }}</strong>
+              <p>{{ stActionError || plugins.stError }}</p>
+            </div>
+            <button v-if="!stActionError" class="btn btn-secondary btn-sm" type="button" :disabled="plugins.stLoading || stIsBusy" @click="refreshSt">重试</button>
+          </div>
+          <form class="v-st-install" @submit.prevent="installSt">
+            <div class="v-st-install-copy">
+              <strong>从 GitHub 仓库安装</strong>
+              <p>解析仓库快照并执行静态前置检查。存在阻断项时仍会安装但保持停用，安装后会切到「已安装」并列出需解决的兼容问题；可选填分支、标签或提交，留空使用默认分支。</p>
+            </div>
+            <div class="v-st-install-row">
+              <label class="v-st-field is-url">
+                <span>仓库链接</span>
+                <input
+                  v-model="stUrl" type="text" inputmode="url" autocomplete="off" spellcheck="false"
+                  data-st-url placeholder="https://github.com/owner/repo" :disabled="stIsBusy" aria-label="GitHub 仓库链接"
+                />
+              </label>
+              <label class="v-st-field is-ref">
+                <span>分支 / 标签 / 提交（可选）</span>
+                <input
+                  v-model="stRef" type="text" autocomplete="off" spellcheck="false"
+                  data-st-ref placeholder="分支 / 标签 / 提交（留空默认分支）" :disabled="stIsBusy" aria-label="分支、标签或提交"
+                />
+              </label>
+              <button class="btn btn-primary btn-sm v-st-install-btn" type="submit" data-action="st-install-link" :disabled="stIsBusy">
+                {{ stBusy === 'install' ? '正在安装…' : '从链接安装' }}
+              </button>
+            </div>
+            <div v-if="stBusy === 'install'" class="v-pl-working" role="status"><i></i><span>正在获取仓库快照并执行静态兼容检查，请稍候…</span></div>
+          </form>
+            </section>
         <section class="v-pl-section" aria-labelledby="v-pl-available-title">
           <div class="v-pl-sec-head">
             <div class="v-pl-sec-title">
@@ -625,7 +645,6 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             </article>
           </div>
         </section>
-
         <section class="v-pl-section" aria-labelledby="v-pl-upload-title">
           <div class="v-pl-sec-head">
             <div class="v-pl-sec-title">
@@ -656,8 +675,10 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             </div>
           </div>
         </section>
+          </template>
+        </div>
       </div>
-    </div>
+    </section>
   </div>
 </template>
 
@@ -822,4 +843,38 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
   .v-pl-empty { align-items: flex-start; }
   .v-pl-version-chip { display: none; }
 }
+
+
+/* v3.2 bottom-sheet workspace with distinct installed and installation panels. */
+.v-pl-drawer-layer { position: fixed; inset: 0; z-index: 170; display: flex; align-items: flex-end; justify-content: center; }
+.v-pl-drawer-scrim { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: rgba(5, 6, 8, .66); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); cursor: default; }
+.v-plugins-view.v-plugin-bottom-drawer { position: relative; display: flex; flex-direction: column; width: min(1200px, calc(100vw - 28px)); height: min(86dvh, 940px); max-height: calc(100dvh - 18px); border: 1px solid rgba(255, 231, 208, .15); border-bottom: 0; border-radius: 18px 18px 0 0; background: #151413; box-shadow: 0 -22px 80px rgba(0,0,0,.62), 0 -1px 0 rgba(255,255,255,.04) inset; overflow: hidden; animation: vPlDrawerUp .24s cubic-bezier(.2,.8,.2,1); }
+.v-pl-drawer-grip { flex: none; height: 15px; display: flex; align-items: center; justify-content: center; background: #181615; }
+.v-pl-drawer-grip i { display: block; width: 38px; height: 4px; border-radius: 999px; background: rgba(255, 226, 198, .2); }
+.v-pl-drawer-head { flex: none; padding: 10px 24px 14px; border-bottom: 1px solid var(--line); background: linear-gradient(100deg, rgba(218,112,44,.065), transparent 42%); }
+.v-pl-drawer-head .view-title { font-size: 21px; }
+.v-pl-drawer-close { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; padding: 0; font-size: 18px; }
+.v-pl-panel-tabs { flex: none; display: flex; gap: 8px; padding: 12px 24px 0; background: #151413; }
+.v-pl-panel-tab { position: relative; display: flex; align-items: center; gap: 10px; flex: 1 1 0; min-width: 0; padding: 10px 13px; border: 1px solid var(--line-2); border-radius: 10px 10px 0 0; background: rgba(255,255,255,.018); color: var(--text-2); text-align: left; cursor: pointer; transition: background .16s, border-color .16s, color .16s; }
+.v-pl-panel-tab > span:nth-child(2) { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
+.v-pl-panel-tab strong { color: inherit; font-size: 12.5px; font-weight: 600; }
+.v-pl-panel-tab small { color: var(--text-3); font-size: 9.5px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v-pl-panel-tab em { margin-left: auto; min-width: 24px; padding: 2px 7px; border-radius: 999px; background: rgba(255,255,255,.055); color: var(--text-2); font: 600 10px/1.5 var(--font-mono); text-align: center; font-style: normal; }
+.v-pl-panel-tab:hover { background: rgba(255,255,255,.04); color: var(--text); }
+.v-pl-panel-tab.active { border-color: rgba(228,143,91,.46); background: linear-gradient(180deg, rgba(218,112,44,.15), rgba(218,112,44,.035)); color: #f4ddc6; }
+.v-pl-panel-tab.active::after { content: ""; position: absolute; left: 14px; right: 14px; bottom: -1px; height: 2px; background: var(--accent); }
+.v-pl-panel-tab.active em { background: rgba(218,112,44,.2); color: #ffd8b6; }
+.v-pl-tab-glyph { flex: none; width: 27px; height: 27px; display: inline-flex; align-items: center; justify-content: center; border: 1px solid rgba(255,231,208,.13); border-radius: 7px; background: rgba(0,0,0,.18); color: #c5ac95; font-size: 11px; }
+.v-pl-panel-tab.active .v-pl-tab-glyph { border-color: rgba(236,150,95,.45); color: var(--accent-hover); }
+.v-pl-syncbar { flex: none; height: 2px; overflow: hidden; background: rgba(255,255,255,.04); }
+.v-pl-syncbar i { display: block; width: 34%; height: 100%; background: linear-gradient(90deg, transparent, var(--accent), #ffd4ac, transparent); animation: vPlSyncbar 1.05s linear infinite; }
+.v-pl-drawer-layer .v-pl-scroll { padding-top: 15px; padding-bottom: 34px; background: radial-gradient(900px 300px at 18% -8%, rgba(218,112,44,.07), transparent 68%), linear-gradient(180deg, #151413, #12110f); }
+.v-pl-install-intro { display: flex; flex-direction: column; gap: 4px; padding: 13px 15px; border: 1px solid var(--line-2); border-radius: 10px; background: rgba(255,255,255,.025); }
+.v-pl-install-intro strong { color: var(--text-strong); font-size: 13px; }
+.v-pl-install-intro p { margin: 0; color: var(--text-3); font-size: 10.5px; line-height: 1.65; }
+.v-pl-drawer-layer .v-pl-section .v-pl-sec-index { display: none; }
+.v-pl-drawer-layer .v-pl-sec-title h2 { font-size: 14px; }
+@keyframes vPlDrawerUp { from { transform: translateY(34px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+@keyframes vPlSyncbar { from { transform: translateX(-110%); } to { transform: translateX(310%); } }
+@media (max-width: 680px) { .v-pl-drawer-head, .v-pl-panel-tabs { padding-left: 14px; padding-right: 14px; } .v-pl-panel-tab { padding: 9px 10px; gap: 7px; } .v-pl-panel-tab small { display: none; } .v-plugins-view.v-plugin-bottom-drawer { width: 100%; border-left: 0; border-right: 0; border-radius: 15px 15px 0 0; } }
 </style>
