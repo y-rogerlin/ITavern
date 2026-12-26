@@ -75,6 +75,7 @@ DEFAULT_SETTINGS = {
     "configs": {"selectedId": None, "defaultId": None},
     "memory": {"threshold": 0.42, "topK": 4, "scope": {"chat": True, "character": False, "global": False}},
     "chatMedia": {"imageConfigId": None, "ttsConfigId": None, "sttConfigId": None},
+    "chatTools": {"enabled": False, "plannerConfigId": None, "maxPlannerCallsPerTurn": 1, "maxToolsPerTurn": 2, "maxImageCallsPerTurn": 1},
     "presets": {"selectedId": None, "defaultId": None},
     "worldbooks": {"selectedBookId": None},
     "characters": {"selectedId": None},
