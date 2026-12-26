@@ -13,6 +13,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import datetime, timedelta
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -78,6 +79,7 @@ class ChatMediaManager:
 
     def _public(self, row) -> dict:
         result = _loads(row["result_json"], {})
+        params_public = _loads(row["params_json"], {})
         status = row["status"]
         kind = row["kind"]
         out = {"id": row["id"], "sessionId": row["session_id"], "messageId": row["message_id"], "kind": kind, "status": status,
@@ -85,7 +87,7 @@ class ChatMediaManager:
                "attempts": int(row["attempts"] or 0), "maxAttempts": int(row["max_attempts"] or 3), "error": row["error"],
                "createdAt": row["created_at"], "updatedAt": row["updated_at"], "completedAt": row["completed_at"],
                "mime": row["output_mime"] or row["input_mime"], "filename": row["output_filename"] or row["input_filename"],
-               "hasOutput": bool(row["output_data"]), "transcript": row["transcript"] if status == "ready" else "", "result": result}
+               "hasOutput": bool(row["output_data"]), "automation": params_public.get("automation") or "", "transcript": row["transcript"] if status == "ready" else "", "result": result}
         if status == "ready":
             out["contentUrl"] = f"/api/chat/media/{row['id']}/content"
         return out
@@ -134,6 +136,14 @@ class ChatMediaManager:
         kind = str(data.get("kind") or "").strip().lower()
         if kind not in BINDING_KEYS:
             raise ChatMediaError("kind must be image, tts or stt")
+        automation = str(data.get("automation") or "")
+        if automation:
+            expected = {"illustrate": "image", "narrate": "tts"}.get(automation)
+            if not expected or expected != kind:
+                raise ChatMediaError("自动媒体策略与任务类型不匹配", 400, "automation_kind_mismatch")
+            cfg_auto = (self.repo.get_settings() or {}).get("chatAutomation") or {}
+            if not cfg_auto.get("autoIllustrate" if automation == "illustrate" else "autoNarrate"):
+                raise ChatMediaError("该自动媒体策略当前已关闭", 403, "automation_disabled")
         explicit_cfg = data.get("configId")
         if explicit_cfg:
             cfg = self.repo.get_config(str(explicit_cfg))
@@ -182,6 +192,31 @@ class ChatMediaManager:
             msg_id = str(msg_id)
         else:
             msg_id = None
+        if automation:
+            if not msg_id:
+                raise ChatMediaError("自动媒体任务必须关联已保存的来源消息", 400, "automation_source_missing")
+            params["automation"] = automation
+            auto_cfg = (self.repo.get_settings() or {}).get("chatAutomation") or {}
+            with closing(connect(self.db_path)) as conn:
+                existing = conn.execute("SELECT * FROM chat_media_jobs WHERE session_id=? AND message_id=? AND kind=? AND json_extract(params_json,'$.automation')=? ORDER BY created_at LIMIT 1", (sid, msg_id, kind, automation)).fetchone()
+                if existing:
+                    return self._public(existing)
+                used = conn.execute("SELECT COUNT(*) AS c, MAX(created_at) AS last FROM chat_media_jobs WHERE session_id=? AND json_extract(params_json,'$.automation')=?", (sid, automation)).fetchone()
+                max_key = "maxAutoImagesPerSession" if automation == "illustrate" else "maxAutoSpeechPerSession"
+                try: budget = max(0, min(int(auto_cfg.get(max_key, 6 if automation == "illustrate" else 20)), 100))
+                except (TypeError, ValueError): budget = 6 if automation == "illustrate" else 20
+                if int(used["c"] or 0) >= budget:
+                    raise ChatMediaError("本会话自动媒体次数预算已用尽", 429, "automation_budget_exhausted")
+                if automation == "illustrate":
+                    try: interval = max(0, min(int(auto_cfg.get("autoImageMinIntervalSeconds", 30)), 3600))
+                    except (TypeError, ValueError): interval = 30
+                    if used["last"] and interval:
+                        try:
+                            last = datetime.fromisoformat(str(used["last"]))
+                            if datetime.now(last.tzinfo) - last < timedelta(seconds=interval):
+                                raise ChatMediaError("自动配图冷却中，本次不重复生成", 429, "automation_cooldown")
+                        except ChatMediaError: raise
+                        except Exception: pass
         job_id = new_id("cmedia"); now = now_iso()
         max_attempts = 1 if kind == "stt" else 3
         with closing(connect(self.db_path)) as conn:

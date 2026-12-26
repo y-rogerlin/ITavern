@@ -84,5 +84,24 @@ class ChatMediaManagerTests(unittest.TestCase):
         self.assertTrue(self.manager._finish(second, second["lease_token"], status="ready", output_data=b"winner", output_mime="image/png", output_filename="winner.png", completed_at="now", error="")); final = self.manager.get_job(first["id"]); self.assertEqual((final["status"], final["attempts"], final["error"]), ("ready", 2, "")); self.assertEqual(self.manager.content(first["id"])["data"], b"winner")
 
 
+    def test_automation_is_disabled_by_default_server_budgeted_deduped_and_cooldown_enforced(self):
+        msg1 = self.repo.create_message(self.sid(), {"role": "assistant", "candidates": ["第一条正文"], "activeSwipe": 0, "included": True}); msg2 = self.repo.create_message(self.sid(), {"role": "assistant", "candidates": ["第二条正文"], "activeSwipe": 0, "included": True})
+        with self.assertRaises(ChatMediaError) as denied: self.manager.create_job({"sessionId": self.sid(), "kind": "image", "messageId": msg1["id"], "prompt": "插画正文", "automation": "illustrate"})
+        self.assertEqual(denied.exception.code, "automation_disabled"); self.assertEqual(self.manager.list_jobs(self.sid()), [])
+        with self.assertRaises(ChatMediaError): self.manager.create_job({"sessionId": self.sid(), "kind": "image", "prompt": "无来源", "automation": "illustrate"})
+        self.repo.save_settings({"chatAutomation": {"autoIllustrate": True, "autoNarrate": True, "autoImageMinIntervalSeconds": 240, "maxAutoImagesPerSession": 2, "maxAutoSpeechPerSession": 1}})
+        first = self.manager.create_job({"sessionId": self.sid(), "kind": "image", "messageId": msg1["id"], "prompt": "插画正文", "automation": "illustrate"}); self.assertEqual((first["automation"], first["status"]), ("illustrate", "pending")); same = self.manager.create_job({"sessionId": self.sid(), "kind": "image", "messageId": msg1["id"], "prompt": "插画正文", "automation": "illustrate"}); self.assertEqual(same["id"], first["id"]); self.assertEqual(len(self.manager.list_jobs(self.sid())), 1, "same source message is deduplicated")
+        with self.assertRaises(ChatMediaError) as cool: self.manager.create_job({"sessionId": self.sid(), "kind": "image", "messageId": msg2["id"], "prompt": "另一条", "automation": "illustrate"})
+        self.assertEqual(cool.exception.code, "automation_cooldown"); self.repo.save_settings({"chatAutomation": {"autoImageMinIntervalSeconds": 0, "maxAutoImagesPerSession": 1}})
+        with self.assertRaises(ChatMediaError) as budget: self.manager.create_job({"sessionId": self.sid(), "kind": "image", "messageId": msg2["id"], "prompt": "另一条", "automation": "illustrate"})
+        self.assertEqual(budget.exception.code, "automation_budget_exhausted")
+        speech = self.manager.create_job({"sessionId": self.sid(), "kind": "tts", "messageId": msg1["id"], "text": "第一条正文", "automation": "narrate"}); self.assertEqual((speech["automation"], speech["status"]), ("narrate", "pending")); self.assertEqual(self.manager.create_job({"sessionId": self.sid(), "kind": "tts", "messageId": msg1["id"], "text": "第一条正文", "automation": "narrate"})["id"], speech["id"])
+        with self.assertRaises(ChatMediaError) as tts_budget: self.manager.create_job({"sessionId": self.sid(), "kind": "tts", "messageId": msg2["id"], "text": "第二条正文", "automation": "narrate"})
+        self.assertEqual(tts_budget.exception.code, "automation_budget_exhausted")
+        with self.assertRaises(ChatMediaError): self.manager.create_job({"sessionId": self.sid(), "kind": "tts", "messageId": msg2["id"], "text": "x", "automation": "illustrate"})
+        # Manual explicit jobs remain independent from automation budgets.
+        manual = self.manager.create_job({"sessionId": self.sid(), "kind": "image", "prompt": "手动生图"}); self.assertEqual(manual["automation"], "")
+
+
 if __name__ == "__main__":
     unittest.main()

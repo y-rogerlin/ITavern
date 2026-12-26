@@ -298,9 +298,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.9.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "3.0.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.9.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "3.0.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -333,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.9.0"
+                data["version"] = "3.0.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -528,9 +528,11 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/chat/media/settings":
                 cfg = REPO.get_settings().get("chatMedia") or {}
                 options = {kind: [{"id": c["id"], "name": c["name"], "kind": c.get("kind"), "valid": bool(c.get("valid"))} for c in REPO.list_configs() if c.get("kind") == kind and c.get("valid")] for kind in ("image", "tts", "stt")}
-                tools_cfg = REPO.get_settings().get("chatTools") or {}
+                tools_cfg = REPO.get_settings().get("chatTools") or {}; auto_cfg = REPO.get_settings().get("chatAutomation") or {}
                 planners = [{"id": c["id"], "name": c["name"], "valid": bool(c.get("valid"))} for c in REPO.list_configs() if c.get("kind") == "chat" and c.get("valid")]
-                self._json(200, {"bindings": {kind: cfg.get(key) or None for kind, key in (("image", "imageConfigId"), ("tts", "ttsConfigId"), ("stt", "sttConfigId"))}, "options": options, "tools": {"enabled": bool(tools_cfg.get("enabled")), "plannerConfigId": tools_cfg.get("plannerConfigId") or None, "limits": {"maxPlannerCallsPerTurn": int(tools_cfg.get("maxPlannerCallsPerTurn", 1)), "maxToolsPerTurn": int(tools_cfg.get("maxToolsPerTurn", 2)), "maxImageCallsPerTurn": int(tools_cfg.get("maxImageCallsPerTurn", 1))}}, "planners": planners}); return
+                self._json(200, {"bindings": {kind: cfg.get(key) or None for kind, key in (("image", "imageConfigId"), ("tts", "ttsConfigId"), ("stt", "sttConfigId"))}, "options": options,
+                                 "tools": {"enabled": bool(tools_cfg.get("enabled")), "plannerConfigId": tools_cfg.get("plannerConfigId") or None, "limits": {"maxPlannerCallsPerTurn": int(tools_cfg.get("maxPlannerCallsPerTurn", 1)), "maxToolsPerTurn": int(tools_cfg.get("maxToolsPerTurn", 2)), "maxImageCallsPerTurn": int(tools_cfg.get("maxImageCallsPerTurn", 1))}}, "planners": planners,
+                                 "automation": {"autoIllustrate": bool(auto_cfg.get("autoIllustrate")), "autoNarrate": bool(auto_cfg.get("autoNarrate")), "voiceAutoSend": bool(auto_cfg.get("voiceAutoSend")), "maxAutoImagesPerSession": int(auto_cfg.get("maxAutoImagesPerSession", 6)), "maxAutoSpeechPerSession": int(auto_cfg.get("maxAutoSpeechPerSession", 20)), "autoImageMinIntervalSeconds": int(auto_cfg.get("autoImageMinIntervalSeconds", 30))}}); return
             if path == "/api/chat/media":
                 if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
                 q = parse_qs(parsed.query); sid = (q.get("sessionId") or [""])[0]

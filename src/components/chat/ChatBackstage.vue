@@ -37,6 +37,7 @@ const stats = computed<any>(() => data.value?.stats || {});
 const calls = computed<any[]>(() => data.value?.calls || []);
 const mediaJobs = computed<any[]>(() => data.value?.mediaJobs || []);
 const plannerName = computed(() => mediaStore.planners.find((p) => p.id === mediaStore.tools.plannerConfigId)?.name || '未选择有效规划配置');
+const autoEnabled = computed(() => mediaStore.automation.autoIllustrate || mediaStore.automation.autoNarrate || mediaStore.automation.voiceAutoSend);
 const MEDIA_KINDS: Record<string, string> = { image: '生图', tts: '朗读', stt: '语音转写' };
 const MEDIA_STATUS: Record<string, string> = { pending: '等待中', generating: '生成中', ready: '已完成', failed: '失败', cancelled: '已取消' };
 async function retryMedia(job: any) { try { await mediaStore.retryJob(job.id); await refresh(); } catch (err) { toast.notify('重试失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
@@ -163,7 +164,7 @@ defineExpose({ refresh });
             <div class="v-chat-bs-statrow"><span>媒体任务 <strong>{{ mediaJobs.length }}</strong></span><span>已完成 <strong>{{ mediaJobs.filter(j => j.status === 'ready').length }}</strong></span><span>进行中 <strong>{{ mediaJobs.filter(j => ['pending','generating'].includes(j.status)).length }}</strong></span><span>失败 <strong>{{ mediaJobs.filter(j => j.status === 'failed').length }}</strong></span></div>
             <div v-if="!mediaJobs.length" class="v-chat-bs-empty" data-testid="backstage-media-empty">这个会话还没有媒体任务。到输入栏上方点击「生图」「语音输入」或助手消息的「朗读」，任务会在后台异步执行并显示在这里。</div>
             <template v-else><article v-for="job in mediaJobs" :key="job.id" class="v-chat-bs-call" :data-media-kind="job.kind" :data-media-status="job.status" :data-media-job-id="job.id">
-              <header><span class="v-chat-bs-call-mode">{{ MEDIA_KINDS[job.kind] || job.kind }}</span><span class="v-chat-bs-call-status" :class="job.status === 'ready' ? 'is-ok' : job.status === 'failed' ? 'is-error' : job.status === 'cancelled' ? 'is-cancelled' : 'is-running'">{{ MEDIA_STATUS[job.status] || job.status }}</span><time>{{ fmtClock(job.createdAt) }}</time></header>
+              <header><span class="v-chat-bs-call-mode">{{ MEDIA_KINDS[job.kind] || job.kind }}<template v-if="job.automation"> · 自动</template></span><span class="v-chat-bs-call-status" :class="job.status === 'ready' ? 'is-ok' : job.status === 'failed' ? 'is-error' : job.status === 'cancelled' ? 'is-cancelled' : 'is-running'">{{ MEDIA_STATUS[job.status] || job.status }}</span><time>{{ fmtClock(job.createdAt) }}</time></header>
               <strong class="v-chat-bs-call-model">{{ job.model || '未知模型' }}<small v-if="job.configName"> · {{ job.configName }}</small></strong>
               <div class="v-chat-bs-call-metrics"><span>尝试 <b>{{ job.attempts }}/{{ job.maxAttempts }}</b></span><span v-if="job.messageId">来源消息 <b>{{ job.messageId }}</b></span><span v-if="job.mime">格式 <b>{{ job.mime }}</b></span></div>
               <p v-if="job.kind === 'image' && job.prompt" class="v-chat-bs-call-provider">描述：{{ job.prompt }}</p><p v-else-if="job.kind === 'stt' && job.transcript" class="v-chat-bs-call-provider">转写：{{ job.transcript }}</p><p v-else-if="job.kind === 'tts'" class="v-chat-bs-call-provider">{{ job.status === 'ready' ? '朗读音频已生成' : '文字转语音任务' }}</p>
@@ -174,11 +175,10 @@ defineExpose({ refresh });
           </template>
 
           <template v-else>
-            <section v-if="mediaStore.tools.enabled" class="v-chat-bs-card" data-testid="backstage-automation-assisted">
-              <h3>辅助规划 · 已开启</h3>
-              <dl class="v-chat-bs-kv"><dt>规划模型</dt><dd>{{ plannerName }}</dd><dt>规划模式</dt><dd>用户发送消息前一次非流式结构化规划</dd><dt>允许动作</dt><dd>仅 image.generate，由宿主校验参数与预算后异步入队</dd><dt>预算</dt><dd>每回合最多 1 次规划、2 个工具动作、1 次生图</dd><dt>失败策略</dt><dd>拒绝恶意/非法动作；规划或生图配置失败时继续纯文本回复</dd></dl>
-              <p class="v-chat-bs-note">规划调用在「模型调用」中以“辅助规划”模式记账。自动朗读、自动配图与语音自动发送仍关闭；可在输入栏「媒体模型」中随时关闭。</p>
-              <div class="v-chat-bs-chips"><span>辅助规划：开启</span><span>自动 TTS/STT：关闭</span><span>后台读取：只读</span></div>
+            <section v-if="mediaStore.tools.enabled || autoEnabled" class="v-chat-bs-card" data-testid="backstage-automation-assisted">
+              <h3>{{ autoEnabled ? '媒体自动化' : '辅助规划' }} · 已开启</h3>
+              <dl class="v-chat-bs-kv"><template v-if="mediaStore.tools.enabled"><dt>规划模型</dt><dd>{{ plannerName }}</dd><dt>允许动作</dt><dd>仅 image.generate，由宿主校验参数与预算后异步入队</dd></template><dt>自动配图</dt><dd>{{ mediaStore.automation.autoIllustrate ? '开启 · 每个新回复最多一张，冷却与次数预算生效' : '关闭' }}</dd><dt>自动朗读</dt><dd>{{ mediaStore.automation.autoNarrate ? '开启 · 生成语音附件但不自动播放' : '关闭' }}</dd><dt>语音自动发送</dt><dd>{{ mediaStore.automation.voiceAutoSend ? '开启 · 转写后倒计时3秒，可取消或编辑取消' : '关闭' }}</dd><dt>次数上限</dt><dd>每会话自动配图 {{ mediaStore.automation.maxAutoImagesPerSession }} 张、自动朗读 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次；按来源消息去重</dd><dt>失败策略</dt><dd>自动任务失败或超预算不回滚已保存正文；可在输入栏「媒体模型」中随时关闭</dd></dl>
+              <div class="v-chat-bs-chips"><span v-if="mediaStore.tools.enabled">辅助规划：开启</span><span>自动配图：{{ mediaStore.automation.autoIllustrate ? '开启' : '关闭' }}</span><span>自动朗读：{{ mediaStore.automation.autoNarrate ? '开启' : '关闭' }}</span><span>语音自动发送：{{ mediaStore.automation.voiceAutoSend ? '开启' : '关闭' }}</span><span>后台读取：只读</span></div>
             </section>
             <section v-else class="v-chat-bs-placeholder" data-testid="backstage-automation-placeholder">
               <span class="v-chat-bs-placeholder-glyph">规</span><h3>自动化策略尚未启用</h3><p>当前只有显式发送一条消息才调用主对话模型。可在输入栏上方「媒体模型」中选择规划文本模型并启用辅助生图规划；自动配图、自动朗读、语音自动发送将在 D 期实现，默认关闭。</p>

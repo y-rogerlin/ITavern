@@ -17,6 +17,7 @@ export const useChatMediaStore = defineStore('chatMedia', () => {
   const options = ref<Record<Kind, { id: string; name: string; kind: Kind; valid: boolean }[]>>({ image: [], tts: [], stt: [] });
   const tools = ref({ enabled: false, plannerConfigId: null as string | null });
   const planners = ref<{ id: string; name: string; valid: boolean }[]>([]);
+  const automation = ref({ autoIllustrate: false, autoNarrate: false, voiceAutoSend: false, maxAutoImagesPerSession: 6, maxAutoSpeechPerSession: 20, autoImageMinIntervalSeconds: 30 });
   const loading = ref(false);
   const error = ref('');
   let timer: ReturnType<typeof setTimeout> | null = null;
@@ -42,10 +43,10 @@ export const useChatMediaStore = defineStore('chatMedia', () => {
   }
   async function loadSettings() {
     try {
-      const res = await get<{ bindings: Bindings; options: Record<Kind, any[]>; tools?: any; planners?: any[] }>('/api/chat/media/settings');
+      const res = await get<{ bindings: Bindings; options: Record<Kind, any[]>; tools?: any; planners?: any[]; automation?: any }>('/api/chat/media/settings');
       bindings.value = { image: res.bindings.image || null, tts: res.bindings.tts || null, stt: res.bindings.stt || null };
       options.value = { image: res.options.image || [], tts: res.options.tts || [], stt: res.options.stt || [] };
-      tools.value = { enabled: !!res.tools?.enabled, plannerConfigId: res.tools?.plannerConfigId || null }; planners.value = res.planners || [];
+      tools.value = { enabled: !!res.tools?.enabled, plannerConfigId: res.tools?.plannerConfigId || null }; planners.value = res.planners || []; automation.value = { ...automation.value, ...(res.automation || {}) };
     } catch (err) { error.value = err instanceof Error ? err.message : String(err); }
   }
   async function saveBindings(next: Bindings) {
@@ -55,6 +56,9 @@ export const useChatMediaStore = defineStore('chatMedia', () => {
   async function saveTools(next: { enabled: boolean; plannerConfigId: string | null }) {
     await patch('/api/settings', { chatTools: { enabled: !!next.enabled, plannerConfigId: next.plannerConfigId || null } });
     tools.value = { enabled: !!next.enabled, plannerConfigId: next.plannerConfigId || null };
+  }
+  async function saveAutomation(next: Partial<typeof automation.value>) {
+    await patch('/api/settings', { chatAutomation: { ...next } }); automation.value = { ...automation.value, ...next };
   }
   async function submit(payload: Record<string, any>) {
     const sid = payload.sessionId || useSessionStore().activeId || '';
@@ -70,5 +74,5 @@ export const useChatMediaStore = defineStore('chatMedia', () => {
     if (!sid) { jobs.value = []; loadedFor = ''; stopPolling(); return; }
     if (loadedFor !== sid) await Promise.all([refresh(sid), loadSettings()]);
   }
-  return { jobs, bindings, options, tools, planners, loading, error, refresh, loadSettings, saveBindings, saveTools, submit, retryJob, cancelJob, ensureSession, stopPolling };
+  return { jobs, bindings, options, tools, planners, automation, loading, error, refresh, loadSettings, saveBindings, saveTools, saveAutomation, submit, retryJob, cancelJob, ensureSession, stopPolling };
 });

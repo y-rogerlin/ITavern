@@ -76,6 +76,7 @@ DEFAULT_SETTINGS = {
     "memory": {"threshold": 0.42, "topK": 4, "scope": {"chat": True, "character": False, "global": False}},
     "chatMedia": {"imageConfigId": None, "ttsConfigId": None, "sttConfigId": None},
     "chatTools": {"enabled": False, "plannerConfigId": None, "maxPlannerCallsPerTurn": 1, "maxToolsPerTurn": 2, "maxImageCallsPerTurn": 1},
+    "chatAutomation": {"autoIllustrate": False, "autoNarrate": False, "voiceAutoSend": False, "maxAutoImagesPerSession": 6, "maxAutoSpeechPerSession": 20, "autoImageMinIntervalSeconds": 30},
     "presets": {"selectedId": None, "defaultId": None},
     "worldbooks": {"selectedBookId": None},
     "characters": {"selectedId": None},

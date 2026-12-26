@@ -113,6 +113,25 @@ export const useChatStore = defineStore('chat', () => {
     await cacheMessagesIfNotNewer(sid, snapshot, origin.hasMore, total, origin.startedAt);
   }
 
+  async function maybeAutoMedia(sid: string, target: Message) {
+    const media = useChatMediaStore();
+    const auto = media.automation;
+    if (!auto.autoIllustrate && !auto.autoNarrate) return;
+    const text = String(target.candidates[target.activeSwipe] || '').trim();
+    if (!text) return;
+    const notices: string[] = [];
+    if (auto.autoIllustrate) {
+      try { await media.submit({ kind: 'image', messageId: target.id, prompt: `为这段故事配一张插画，柔和叙事氛围。画面内容：${text.slice(0, 900)}`, automation: 'illustrate' }); }
+      catch (err) { const msg = err instanceof Error ? err.message : String(err); if (!/冷却|预算/.test(msg)) notices.push('自动配图：' + msg); }
+    }
+    if (auto.autoNarrate) {
+      try { await media.submit({ kind: 'tts', messageId: target.id, text: text.slice(0, 11800), automation: 'narrate' }); }
+      catch (err) { const msg = err instanceof Error ? err.message : String(err); if (!/冷却|预算|去重/.test(msg)) notices.push('自动朗读：' + msg); }
+    }
+    await media.refresh(sid, true).catch(() => {});
+    if (notices.length) useToastStore().notify(notices.join('；'), { kind: 'info', ms: 5500 });
+  }
+
   async function runStream(originSid: string, target: Message, ctx: ContextData, mode: 'send' | 'regenerate' | 'continue') {
     const session = useSessionStore();
     const settings = useSettingsStore();
@@ -164,6 +183,7 @@ export const useChatStore = defineStore('chat', () => {
       if (streamingId.value === target.id) setBusy(null);
       try {
         await persistFinished(origin, target, mode, stopped);
+        if (!stopped && String(target.candidates[target.activeSwipe] || '').trim()) await maybeAutoMedia(origin.sid, target);
       } catch (e: any) {
         const msg = e instanceof Error ? e.message : String(e);
         error.value = '保存回复失败：' + msg;
