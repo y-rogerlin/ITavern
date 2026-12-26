@@ -6,6 +6,7 @@ import { useSettingsStore } from '../../stores/settings';
 import { useCatalogStore } from '../../stores/catalog';
 import { useToastStore } from '../../stores/toast';
 import { MODEL_KINDS, MODEL_KIND_META } from '../../constants/models';
+import { redirectIfUnauthorized } from '../../services/api';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -77,6 +78,7 @@ async function runInvoke() {
     const kind = c.kind;
     if (kind === 'chat') {
       const res = await fetch('/api/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configId: c.id, messages: [{ role: 'user', content: inv.input.trim() }] }) });
+      if (redirectIfUnauthorized(res)) return;
       if (!res.ok) { let msg = `HTTP ${res.status}`; try { const e = await res.json(); msg = e.error || msg; } catch { /* */ } throw new Error(msg); }
       const raw = await res.text(); let text = ''; let errMsg = '';
       for (const block of raw.split(/\n\n/)) for (const line of block.split('\n')) { if (!line.startsWith('data:')) continue; const s = line.slice(5).trim(); if (!s || s === '[DONE]') continue; try { const ev = JSON.parse(s); if (ev.error) errMsg = ev.error; if (ev.delta) text += ev.delta; } catch { /* */ } }
@@ -89,6 +91,7 @@ async function runInvoke() {
       else if (kind === 'stt') { if (!audioPayload) throw new Error('请先选择音频文件'); payload.audioBase64 = audioPayload.b64; payload.filename = audioPayload.name; payload.mimeType = audioPayload.mime; if (inv.language.trim()) payload.language = inv.language.trim(); }
       else if (kind === 'tts') payload.input = inv.input.trim();
       const res = await fetch(`/api/models/${kind}/invoke`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      if (redirectIfUnauthorized(res)) return;
       const obj = await res.json();
       if (!res.ok) throw new Error(obj.error || `HTTP ${res.status}`);
       if (!obj.ok) throw new Error(obj.error || '调用失败');

@@ -1,6 +1,6 @@
 {
   "name": "lin-tavern",
-  "version": "3.1.0",
+  "version": "3.1.1",
   "private": true,
   "description": "ITavern — local-first AI character RP workbench: Vue 3 + asyncio Stage engine + normalized SQLite + typed model configurations (chat/embedding/image/rerank/stt/tts)",
   "scripts": {
@@ -37,7 +37,8 @@
     "test:audit-chat-switch": "node tools/audit-chat-switch-test.mjs",
     "test:chat-workspace": "node tools/chat-workspace-e2e.mjs",
     "test:audit-vector-multiprocess": "python tools/audit-vector-multiprocess-test.py",
-    "test:audit-media-multiprocess": "python tools/audit-media-multiprocess-test.py"
+    "test:audit-media-multiprocess": "python tools/audit-media-multiprocess-test.py",
+    "test:auth-redirect": "node tools/auth-redirect-e2e.mjs"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.2.0",

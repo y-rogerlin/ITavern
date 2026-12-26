@@ -493,3 +493,11 @@ dist/                          npm run build 产物（由后端静态服务）
 - 规划器当前回合使用未保存的临时 assistant turnId 创建 pending 块，回复 POST/PATCH 后自动绑定真实 message ID；删除消息时块转会话画廊，不丢媒体；删除会话/任务由外键级联清理。
 - 自动配图/朗读任务按来源消息去重并在持久化后直接生成对应内嵌块；自动化默认仍全部关闭。
 - 验收：完整后端 156/156；真实 Edge `npm run test:chat-workspace` 13/13（A–D+v3.1）；经典综合 E2E 20/20。
+
+
+## v3.1.1 — 登录门防缓存绕过
+
+- 匿名访问 `/`、`/index.html`、任意深层路径均由服务端 302 到 `/login?next=...`；重定向、登录成功、已登录跳转、退出响应均 `Cache-Control: no-store`。
+- 修复已加载/已缓存经典工作台在会话失效后展示离线只读 UI 的问题：API 统一在 HTTP 401 时 `location.replace('/login?next=...')`，原始 fetch 的导入/试聊/模型调用同样处理；bfcache `pageshow.persisted` 重新校验 `/api/bootstrap`。
+- 真正网络离线仍保留只读缓存模式；只有服务端明确 401 才判定登录失效。
+- `npm run test:auth-redirect`：真实 Edge 6/6，包括匿名根路径/index/伪造 Cookie/退出/运行中清除 Cookie/历史返回。

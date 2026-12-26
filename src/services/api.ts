@@ -8,7 +8,20 @@ export class ApiError extends Error {
   }
 }
 
+let authRedirecting = false;
+/** Authentication expiry must never fall back to IndexedDB/offline content. */
+export function redirectIfUnauthorized(res: Response): boolean {
+  if (res.status !== 401 || typeof window === 'undefined') return false;
+  if (window.location.pathname === '/login') return false;
+  if (!authRedirecting) {
+    authRedirecting = true;
+    const next = window.location.pathname + window.location.search + window.location.hash;
+    window.location.replace('/login?next=' + encodeURIComponent(next || '/'));
+  }
+  return true;
+}
 async function parseJson(res: Response): Promise<any> {
+  if (redirectIfUnauthorized(res)) throw new ApiError('登录已失效，正在前往登录页', 401);
   const text = await res.text();
   let data: any = {};
   try { data = text ? JSON.parse(text) : {}; } catch { throw new ApiError('服务器返回了无法解析的内容（HTTP ' + res.status + '）', res.status); }
@@ -65,6 +78,7 @@ export async function streamChat(payload: unknown, handlers: SSEHandlers, signal
     throw new ApiError('无法连接模型代理：' + (err instanceof Error ? err.message : String(err)), 0);
   }
   if (!res.ok) {
+    if (redirectIfUnauthorized(res)) throw new ApiError('登录已失效，正在前往登录页', 401);
     let data: any = {};
     try { data = await res.json(); } catch { /* ignore */ }
     const message = data && (data.error || data.detail) ? [data.error, data.detail].filter(Boolean).join(' · ') : `HTTP ${res.status}`;

@@ -19,7 +19,7 @@ import ssl
 import threading
 import time
 from http.cookies import SimpleCookie
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 COOKIE_NAME = "lin_session"
 MAX_FAILS = 5
@@ -192,7 +192,9 @@ class AuthGate:
                 handler._send(401, "需要登录后访问。", "text/plain; charset=utf-8")
             return False
         handler.send_response(302)
-        handler.send_header("Location", "/login")
+        handler.send_header("Location", "/login?next=" + quote(path, safe=""))
+        handler.send_header("Cache-Control", "no-store, max-age=0")
+        handler.send_header("Pragma", "no-cache")
         handler.send_header("Content-Length", "0")
         handler.end_headers()
         return False
@@ -213,7 +215,7 @@ class AuthGate:
             handler._error_json(404, "当前未启用登录门")
             return
         if self.is_authenticated(handler):
-            handler.send_response(303); handler.send_header("Location", "/"); handler.send_header("Content-Length", "0"); handler.end_headers(); return
+            handler.send_response(303); handler.send_header("Location", "/"); handler.send_header("Cache-Control", "no-store, max-age=0"); handler.send_header("Content-Length", "0"); handler.end_headers(); return
         query = parse_qs(urlsplit(handler.path).query)
         self.send_login(handler, query.get("next", ["/"])[0])
 
@@ -256,6 +258,7 @@ class AuthGate:
             handler.send_response(303)
             handler.send_header("Set-Cookie", self._cookie(token, self.session_ttl, secure))
             handler.send_header("Location", next_path)
+            handler.send_header("Cache-Control", "no-store, max-age=0")
             handler.send_header("Content-Length", "0")
             handler.end_headers()
             return
@@ -280,5 +283,6 @@ class AuthGate:
         handler.send_response(303)
         handler.send_header("Set-Cookie", self._cookie("", 0))
         handler.send_header("Location", "/login")
+        handler.send_header("Cache-Control", "no-store, max-age=0")
         handler.send_header("Content-Length", "0")
         handler.end_headers()
