@@ -402,6 +402,8 @@ async function run() {
 
   let firstState = null;
   await step('4. 进入「ST 扩展」：官方模块经四个静态虚拟模块加载；设置抽屉/复选框/模板脚手架就绪；响应 CORS/no-store 且无 Cookie', async () => {
+    const closePluginsDrawer = page.locator('[data-action="plugin-drawer-close"]');
+    if (await closePluginsDrawer.isVisible().catch(() => false)) { await closePluginsDrawer.click(); await sleep(220); }
     await page.locator('.ws-tab[data-id="compat"]').click();
     await page.waitForFunction(() => window.__itavern.app.view === 'compat', undefined, { timeout: 8000 });
     await page.locator('[data-st-workspace]').waitFor({ state: 'visible' });

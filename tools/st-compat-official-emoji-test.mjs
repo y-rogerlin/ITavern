@@ -326,6 +326,8 @@ async function run() {
   let firstState = null;
   let chunkResponse = null;
   await step('4. 进入「ST 扩展」：官方模块在真实沙箱加载，按钮出现在 #rightSendForm，em-emoji-picker 就绪；绝对 chunk URL 由真实后端 200 返回', async () => {
+    const closePluginsDrawer = page.locator('[data-action="plugin-drawer-close"]');
+    if (await closePluginsDrawer.isVisible().catch(() => false)) { await closePluginsDrawer.click(); await sleep(220); }
     await page.locator('.ws-tab[data-id="compat"]').click();
     await page.waitForFunction(() => window.__itavern.app.view === 'compat', undefined, { timeout: 8000 });
     await page.locator('[data-st-workspace]').waitFor({ state: 'visible' });

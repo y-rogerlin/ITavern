@@ -29,6 +29,7 @@ from backend.chat_orchestrator import ChatToolOrchestrator
 from backend.security import redact_urls_in_text
 from backend.plugins import MAX_INSTALL_JSON_BYTES, MAX_PACKAGE_BYTES, PluginError, PluginManager, decode_base64_package
 from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, ST_VIRTUAL_MODULES, STCompatError, STCompatManager
+from backend.summaryception_adapter import API_BASE as SUMMARY_ADAPTER_API_BASE, SummaryceptionAdapter
 
 REPO = Repo(os.environ.get("LIN_TAVERN_DATA_DIR") or None)
 CHAT_MEDIA: ChatMediaManager | None = None
@@ -36,6 +37,7 @@ CHAT_ORCHESTRATOR: ChatToolOrchestrator | None = None
 STAGE = None
 PLUGIN_MANAGER: PluginManager | None = None
 ST_COMPAT_MANAGER: STCompatManager | None = None
+SUMMARY_ADAPTER: SummaryceptionAdapter | None = None
 ST_COMPAT_API_PREFIX = "/api/st-compat/"
 ST_COMPAT_ASSET_PREFIX = "/st-extensions/"
 SITE_DIR = pathlib.Path(os.environ.get("LIN_TAVERN_SITE") or (ROOT / "dist")).resolve()
@@ -214,7 +216,33 @@ class Handler(BaseHTTPRequestHandler):
             "Cache-Control": "no-store",
         })
 
+    def _summary_adapter(self) -> SummaryceptionAdapter:
+        adapter = SUMMARY_ADAPTER
+        if adapter is None:
+            raise STCompatError("Summaryception host adapter is not available", 503, "summary_adapter_unavailable")
+        return adapter
+
+    def _build_session_context(self, sid: str, author_note: str = "", exclude_message_id: str | None = None, continue_generation: bool = False) -> dict:
+        context = REPO.build_context(sid, author_note, exclude_message_id, continue_generation)
+        adapter = SUMMARY_ADAPTER
+        return adapter.augment_context(context, sid) if adapter is not None else context
+
+    def _maybe_schedule_summary(self, sid: str, message) -> None:
+        adapter = SUMMARY_ADAPTER
+        if adapter is None or not isinstance(message, dict) or message.get("role") != "assistant":
+            return
+        try:
+            adapter.schedule_after_committed_message(sid, message)
+        except Exception:
+            # Summary memory is strictly auxiliary; it must never break message persistence or chat.
+            traceback.print_exc()
+
     def _st_compat_get(self, path: str) -> bool:
+        if path == SUMMARY_ADAPTER_API_BASE:
+            query = parse_qs(urlsplit(self.path).query)
+            sid = (query.get("sessionId") or [None])[0]
+            self._json(200, self._summary_adapter().state(sid or None))
+            return True
         if path == "/api/st-compat/extensions":
             self._json(200, self._st_compat().state())
             return True
@@ -240,6 +268,26 @@ class Handler(BaseHTTPRequestHandler):
     def _route_st_compat_post(self, path: str) -> bool:
         if not path.startswith(ST_COMPAT_API_PREFIX):
             return False
+        if path == SUMMARY_ADAPTER_API_BASE + "/settings":
+            data = self._json_body(32 * 1024)
+            sid = data.get("sessionId") if isinstance(data, dict) and isinstance(data.get("sessionId"), str) else None
+            self._json(200, self._summary_adapter().update_settings(data, sid))
+            return True
+        if path == SUMMARY_ADAPTER_API_BASE + "/generate":
+            data = self._json_body(16 * 1024)
+            if not isinstance(data, dict):
+                raise STCompatError("request body must be an object", 400, "invalid_summary_session")
+            self._json(200, self._summary_adapter().generate(str(data.get("sessionId") or ""), message_id=str(data.get("messageId") or "") or None, trigger="manual"))
+            return True
+        if path == SUMMARY_ADAPTER_API_BASE + "/clear":
+            data = self._json_body(16 * 1024)
+            if not isinstance(data, dict):
+                raise STCompatError("request body must be an object", 400, "invalid_summary_session")
+            sid = data.get("sessionId")
+            if sid is not None and not isinstance(sid, str):
+                raise STCompatError("valid sessionId required", 400, "invalid_summary_session")
+            self._json(200, self._summary_adapter().clear(sid or None))
+            return True
         if path == "/api/st-compat/install-link":
             data = self._json_body(64 * 1024)
             if not isinstance(data.get("url"), str) or not data.get("url"):
@@ -298,9 +346,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.0.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.1.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.0.2", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.1.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -333,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.0.2"
+                data["version"] = "1.1.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -483,7 +531,7 @@ class Handler(BaseHTTPRequestHandler):
                 note = q.get("authorNote", [""])[0]
                 exclude = q.get("excludeMessageId", [None])[0] or None
                 cont = _flag(q.get("continueGeneration", [""])[0])
-                self._json(200, REPO.build_context(m.group(1), note, exclude, cont)); return
+                self._json(200, self._build_session_context(m.group(1), note, exclude, cont)); return
             m = re.fullmatch(r"/api/sessions/([^/]+)", path)
             if m:
                 s = REPO.get_session(m.group(1))
@@ -755,6 +803,7 @@ class Handler(BaseHTTPRequestHandler):
             if CHAT_MEDIA is not None:
                 try: CHAT_MEDIA.bind_turn_matches(m.group(1), saved.get("id"))
                 except Exception: pass
+            self._maybe_schedule_summary(m.group(1), saved)
             self._json(200, saved); return
         m = re.fullmatch(r"/api/sessions/([^/]+)/messages/restore", path)
         if m:
@@ -769,7 +818,7 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/sessions/([^/]+)/context", path)
         if m:
             d = self._json_body()
-            self._json(200, REPO.build_context(m.group(1), str(d.get("authorNote") or ""), d.get("excludeMessageId") or None, _flag(d.get("continueGeneration", d.get("continue"))))); return
+            self._json(200, self._build_session_context(m.group(1), str(d.get("authorNote") or ""), d.get("excludeMessageId") or None, _flag(d.get("continueGeneration", d.get("continue"))))); return
         if path == "/api/providers":
             self._json(200, REPO.create_provider(self._json_body())); return
         if path == "/api/configs":
@@ -893,6 +942,7 @@ class Handler(BaseHTTPRequestHandler):
                 if CHAT_MEDIA is not None and item.get("role") == "assistant":
                     try: CHAT_MEDIA.bind_turn_matches(m.group(1), item.get("id") or m.group(2))
                     except Exception: pass
+                self._maybe_schedule_summary(m.group(1), item)
                 self._json(200, item)
             return
         m = re.fullmatch(r"/api/providers/([^/]+)", path)
@@ -1261,10 +1311,11 @@ class PluginHTTPServer(ThreadingHTTPServer):
 
 def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | None = None, data_dir: str | None = None, auth_enabled: bool | None = None,
                   plugins_dir: str | None = None, package_dir: str | None = None, tls_cert: str | None = None, tls_key: str | None = None):
-    global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER, CHAT_MEDIA, CHAT_ORCHESTRATOR
+    global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER, SUMMARY_ADAPTER, CHAT_MEDIA, CHAT_ORCHESTRATOR
     if data_dir:
         REPO = Repo(data_dir)
     REPO.init()
+    SUMMARY_ADAPTER = SummaryceptionAdapter(REPO, data_dir=getattr(REPO, "data_dir", data_dir))
     CHAT_MEDIA = ChatMediaManager(REPO, start_worker=os.environ.get("LIN_TAVERN_CHAT_MEDIA_WORKER", "1") != "0")
     CHAT_MEDIA.start()
     CHAT_ORCHESTRATOR = ChatToolOrchestrator(REPO, CHAT_MEDIA)

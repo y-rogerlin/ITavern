@@ -212,6 +212,7 @@ import type { Message } from '../../types';
 import { usePluginsStore, type StCompatRecord } from '../../stores/plugins';
 import { useCatalogStore } from '../../stores/catalog';
 import { useSessionStore } from '../../stores/session';
+import SummaryceptionHostPanel from './SummaryceptionHostPanel.vue';
 
 const plugins = usePluginsStore();
 const catalog = useCatalogStore();
@@ -300,6 +301,7 @@ let bridgeResync = false;
 
 const enabled = computed<StCompatRecord[]>(() => plugins.stEnabled);
 const active = computed<StCompatRecord | null>(() => enabled.value.find((ext) => ext.id === activeId.value) || null);
+const summaryAdapterActive = computed(() => (active.value?.compatibility?.adapter as any)?.mode === 'experimental-ui-only');
 const activeNonce = computed(() => (activeId.value ? nonces.get(activeId.value) || '' : ''));
 const frameKey = computed(() => (active.value ? `${active.value.id}:${activeNonce.value}` : ''));
 const activeError = computed(() => {
@@ -569,6 +571,8 @@ onBeforeUnmount(() => {
       <span class="v-st-runtime-error-tag">运行错误</span>
       <span class="v-st-runtime-error-text">{{ activeError }}</span>
     </div>
+
+    <SummaryceptionHostPanel v-if="summaryAdapterActive" :session-id="session.activeId || ''" />
 
     <div v-if="active" class="v-st-frame-wrap">
       <iframe

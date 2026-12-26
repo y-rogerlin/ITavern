@@ -133,3 +133,12 @@ node tools/mobile-layout-e2e.mjs       # 360px 安卓视口 + 760px 平板响应
 ## 许可证
 
 本仓库当前未附开源许可证文件；正式对外分发或再发布前请由权利人确认授权范围。
+
+
+## v1.1.0 — Summaryception 主机摘要实验
+
+- 热门扩展定向适配第一项：固定 `Lodactio/Extension-Summaryception@db24fd70847cde07e1feb11317a14eacd7d697d3`（v6.7.0）。
+- **ITavern 原生摘要面板**：在 ST 兼容工作区打开 Summaryception 后，可绑定独立、有效的文字模型，设置摘要/输入/token/超时上限，显式启用、立即摘要当前会话、查看和清除摘要。默认关闭。
+- 新的助手回复提交后，后台单轮摘要以 `mode=summaryception` 记入既有账本；摘要独立存储于 data 内适配器文件、按 ITavern 会话隔离；后续上下文只插入一份以不可信历史数据框定的记忆，可随时停用/清除。摘要失败保留旧记忆且不阻断聊天。
+- 官方 iframe 仍为 `experimental-ui-only`：真实设置页能打开但全部功能控件禁用，不执行官方递归摘要、向量/正则记忆、Ollama/Profile 管线或 slash commands。不要把此版本称为官方 Summaryception 全功能兼容。
+- 验证：原生面板+真实聊天+摘要上游 E2E **8/8**；新增后端测试 **8/8**；ST 兼容后端 **38/38**。

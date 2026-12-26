@@ -22,7 +22,7 @@ from unittest import mock
 from backend import main as backend_main
 from backend.st_compat import (
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_FILE_BYTES, MAX_FILES, MAX_SETTINGS_BYTES,
-    STCompatError, STCompatManager, GitHubArchiveClient, extension_id, parse_github_source,
+    SUMMARYCEPTION_ADAPTER, STCompatError, STCompatManager, GitHubArchiveClient, extension_id, parse_github_source,
     scan_extension,
 )
 
@@ -618,6 +618,125 @@ class ManagerInstallTests(unittest.TestCase):
         for bad in ("", "/utils.js", "/scripts/extensions.js", "/script.js/extra", "/extensions.js/../script.js", "/i18n.js?x=1", None, 5):
             with self.subTest(bad=bad):
                 assert_error(self, "compat_asset_not_found", 404, self.manager.read_virtual_module, bad)
+
+    def test_summaryception_adapter_is_exact_pinned_commit_ui_only(self):
+        summary_owner, summary_repo = "Lodactio", "Extension-Summaryception"
+        summary_commit = SUMMARYCEPTION_ADAPTER["commit"]
+        summary_id = extension_id(summary_owner, summary_repo)
+        self.assertEqual(summary_id, "st-lodactio-extension-summaryception")
+        manifest = {
+            "display_name": "Summaryception", "version": "6.7.0", "author": "Lodactio", "js": "index.js", "css": "style.css",
+            "generate_interceptor": "summaryceptionGenerateInterceptor",
+        }
+        archive = make_archive(repo=summary_repo, commit=summary_commit, manifest=manifest, files={
+            "index.js": "export const adapterFixture = true;\n", "style.css": SIMPLE_CSS,
+        })
+        summary_url = self.publish(archive, owner=summary_owner, repo=summary_repo, commit=summary_commit)
+        record = self.manager.install_github(summary_url)
+        self.assertEqual(record["id"], summary_id)
+        self.assertEqual(record["compatibility"]["level"], "ready")
+        self.assertTrue(record["enabled"])
+        self.assertEqual(record["compatibility"]["issues"], [])
+        adapter = record["compatibility"]["adapter"]
+        self.assertEqual(adapter["profile"], "summaryception-ui-only")
+        self.assertEqual(adapter["mode"], "experimental-ui-only")
+        self.assertEqual(adapter["upstreamCommit"], summary_commit)
+        self.assertEqual(adapter["upstreamVersion"], "6.7.0")
+        self.assertEqual(adapter["capabilities"], {
+            "settingsPanel": True, "summarization": False, "promptInjection": False,
+            "modelConnections": False, "regexRewrite": False, "memoryPersistence": False,
+        })
+        self.assertIn("UI-only", adapter["note"])
+        self.assertIn("not supported or enabled", adapter["note"])
+        codes = warning_codes(record["compatibility"])
+        self.assertIn("adapter-experimental-ui-only", codes)
+        self.assertIn("generate-interceptor-not-bridged", codes)
+        adapter_warning = next(item for item in record["compatibility"]["warnings"] if item["code"] == "adapter-experimental-ui-only")
+        self.assertIn("Experimental UI-only adapter (summaryception-ui-only)", adapter_warning["message"])
+        self.assertIn("do not enter API keys", adapter_warning["message"])
+
+        frame, _ = self.manager.read_asset(summary_id, "__compat__/frame.html")
+        html_text = frame.decode("utf-8")
+        stub_path = f"/st-extensions/{summary_id}/__compat__/adapter/summaryception-regex-stub.js?v={summary_commit}"
+        self.assertEqual(html_text.count('<script type="importmap">'), 1)
+        self.assertIn('"imports"', html_text)
+        self.assertIn('"/regex/engine.js":"' + stub_path + '"', html_text)
+        self.assertIn('"/scripts/extensions/regex/engine.js":"' + stub_path + '"', html_text)
+        self.assertNotIn("__ADAPTER_HEAD__", html_text)
+
+        bridge, _ = self.manager.read_asset(summary_id, "__compat__/bridge.js")
+        script = bridge.decode("utf-8")
+        self.assertIn('const ADAPTER_PROFILE = "summaryception-ui-only";', script)
+        self.assertIn(f"/st-extensions/{summary_id}/__compat__/adapter/summaryception-ui-only.js?v={summary_commit}", script)
+        self.assertNotIn("__ADAPTER_PROFILE__", script)
+        self.assertNotIn("__ADAPTER_URL__", script)
+        self.assertIn("adapterModule.install({ extensionId: EXTENSION_ID, profile: ADAPTER_PROFILE })", script)
+
+        adapter_js, mime = self.manager.read_asset(summary_id, "__compat__/adapter/summaryception-ui-only.js")
+        self.assertTrue(mime.startswith("text/javascript"))
+        adapter_source = adapter_js.decode("utf-8")
+        self.assertIn("ITavern-authored explicit UI-only adapter", adapter_source)
+        self.assertIn("general jQuery/ST emulation", adapter_source)
+        self.assertIn("export async function install", adapter_source)
+        self.assertIn("credentials: 'omit'", adapter_source)
+        self.assertIn("const templateUrl = `/st-extensions/${encodeURIComponent(extensionId)}/settings.html`;", adapter_source)
+        self.assertIn("settings.enabled = false", adapter_source)
+        self.assertIn("control.disabled = true", adapter_source)
+        for forbidden in ("XMLHttpRequest", "/proxy/", "api/connection-manager/profiles", "document.cookie", "postMessage(", "localStorage", "sendStreamingRequest"):
+            self.assertNotIn(forbidden, adapter_source)
+        self.assertIn("ctx.setExtensionPrompt", adapter_source)
+        self.assertNotIn("ctx.generateRaw", adapter_source)
+        self.assertNotIn("generateRaw =", adapter_source)
+
+        stub_js, mime = self.manager.read_asset(summary_id, "__compat__/adapter/summaryception-regex-stub.js")
+        self.assertTrue(mime.startswith("text/javascript"))
+        stub_source = stub_js.decode("utf-8")
+        self.assertIn("__itavernSummaryceptionRegexStub", stub_source)
+        self.assertIn("deliberately exports no getRegexedString", stub_source)
+        self.assertNotIn("export function getRegexedString", stub_source)
+        self.assertNotIn("export const getRegexedString", stub_source)
+
+    def test_summaryception_other_commits_or_versions_stay_blocked(self):
+        summary_owner, summary_repo = "Lodactio", "Extension-Summaryception"
+        summary_commit = SUMMARYCEPTION_ADAPTER["commit"]
+        cases = [
+            ("other commit", COMMIT_B, "6.7.0"),
+            ("other manifest version", summary_commit, "6.7.1"),
+        ]
+        for label, commit, version in cases:
+            with self.subTest(label=label):
+                manifest = {"display_name": "Summaryception", "version": version, "js": "index.js", "css": None, "generate_interceptor": "summaryceptionGenerateInterceptor"}
+                archive = make_archive(repo=summary_repo, commit=commit, manifest=manifest, files={"index.js": "export const ok = true;\n"})
+                summary_url = self.publish(archive, owner=summary_owner, repo=summary_repo, commit=commit)
+                record = self.manager.install_github(summary_url)
+                compat = record["compatibility"]
+                self.assertEqual(compat["level"], "blocked", compat)
+                self.assertFalse(record["enabled"])
+                self.assertIsNone(compat.get("adapter"))
+                self.assertIn("adapter-unsupported-version", issue_codes(compat))
+                issue = next(item for item in compat["issues"] if item["code"] == "adapter-unsupported-version")
+                self.assertIn(summary_commit, issue["message"])
+                self.assertIn("v6.7.0", issue["message"])
+                self.assertNotIn("adapter-experimental-ui-only", warning_codes(compat))
+                assert_error(self, "compat_blocked", 409, self.manager.enable, record["id"])
+
+    def test_adapter_assets_are_not_served_for_generic_extensions(self):
+        self.publish()
+        record = self.manager.install_github(URL)
+        self.assertIsNone(record["compatibility"].get("adapter"))
+        self.assertIsNone(record["compatibility"]["adapter"])
+        for rel in ("__compat__/adapter/summaryception-ui-only.js", "__compat__/adapter/summaryception-regex-stub.js", "__compat__/adapter/other.js", "__compat__/adapter/../bridge.js"):
+            with self.subTest(rel=rel):
+                assert_error(self, "compat_asset_not_found", 404, self.manager.read_asset, ID, rel)
+        frame, _ = self.manager.read_asset(ID, "__compat__/frame.html")
+        html_text = frame.decode("utf-8")
+        self.assertNotIn("importmap", html_text)
+        self.assertNotIn("__ADAPTER_HEAD__", html_text)
+        bridge, _ = self.manager.read_asset(ID, "__compat__/bridge.js")
+        script = bridge.decode("utf-8")
+        self.assertIn("const ADAPTER_PROFILE = null;", script)
+        self.assertIn("const ADAPTER_URL = null;", script)
+        self.assertNotIn("summaryception", script.lower())
 
     def test_explicit_ref_and_fragment_are_passed_to_client(self):
         first = make_archive(manifest={"version": "1.0.0"})

@@ -2,6 +2,8 @@
 const EXTENSION_ID = __EXTENSION_ID__;
 const ENTRY_URL = __ENTRY_URL__;
 const STYLE_URL = __STYLE_URL__;
+const ADAPTER_PROFILE = __ADAPTER_PROFILE__;
+const ADAPTER_URL = __ADAPTER_URL__;
 const SOURCE = 'itavern-st-compat';
 const CONTEXT_UPDATED_EVENT = 'itavern-st-context-updated';
 // These root paths are where the browser resolves the supported extensions' deep relative ST imports.
@@ -466,6 +468,7 @@ function exposeGlobals() {
         virtualModules: VIRTUAL_MODULE_SHIMS,
         contextEvent: CONTEXT_UPDATED_EVENT,
         jquery: JQUERY_SHIM,
+        adapterProfile: ADAPTER_PROFILE,
     });
 }
 
@@ -505,7 +508,14 @@ function handleInit(data) {
         manifestStyle.dataset.stCompatManifestStyle = EXTENSION_ID;
         document.head.appendChild(manifestStyle);
     }
-    import(entryUrl).then(async (module) => {
+    (async () => {
+        if (typeof ADAPTER_URL === 'string' && ADAPTER_URL) {
+            const adapterModule = await import(new URL(ADAPTER_URL, location.href).href);
+            if (!adapterModule || typeof adapterModule.install !== 'function') throw new Error('compatibility adapter module has no install() export');
+            await adapterModule.install({ extensionId: EXTENSION_ID, profile: ADAPTER_PROFILE });
+        }
+        return import(entryUrl);
+    })().then(async (module) => {
         post({ type: 'activated', exports: Object.keys(module).sort() });
         await emitAsync(eventTypes.APP_READY);
     }).catch((error) => {

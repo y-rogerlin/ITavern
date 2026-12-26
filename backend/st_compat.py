@@ -40,6 +40,26 @@ ST_VIRTUAL_MODULES: dict[str, frozenset[str]] = {
     "/i18n.js": frozenset({"t"}),
 }
 _VIRTUAL_MODULE_TEMPLATES = {path: "virtual/" + path.lstrip("/") for path in ST_VIRTUAL_MODULES}
+# Explicit first-party adapter profile for one audited upstream extension and pinned commit family only.
+SUMMARYCEPTION_ADAPTER = {
+    "owner": "lodactio",
+    "repo": "extension-summaryception",
+    "commit": "db24fd70847cde07e1feb11317a14eacd7d697d3",
+    "version": "6.7.0",
+    "profile": "summaryception-ui-only",
+    "mode": "experimental-ui-only",
+    "label": "实验性 UI 适配（仅设置面板；不生成摘要）",
+    "capabilities": {
+        "settingsPanel": True,
+        "summarization": False,
+        "promptInjection": False,
+        "modelConnections": False,
+        "regexRewrite": False,
+        "memoryPersistence": False,
+    },
+}
+SUMMARYCEPTION_ADAPTER_TEMPLATE = "adapters/summaryception-ui-only.js"
+SUMMARYCEPTION_REGEX_STUB_TEMPLATE = "adapters/summaryception-regex-stub.js"
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 1200
 MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -82,6 +102,7 @@ _RUNTIME_NOTE = (
     "A small allowlist of SillyTavern internal module imports is satisfied by ITavern-authored static virtual-module "
     "shims exporting only pinned symbols; this is not general module emulation and other internal imports remain blocked. "
     "The global $ compatibility shim supports only $(Element).show/hide callbacks, not jQuery. "
+    "A separate experimental-ui-only adapter profile exists solely for the audited Summaryception 6.7.0 commit: it may load that official settings panel with scoped first-party APIs and disabled functional controls, but it does not generate summaries, inject prompts, connect models, rewrite regex or persist memory and is not general compatibility. "
     "Installation never runs git hooks, submodules, npm, package scripts, or extension code."
 )
 
@@ -599,6 +620,32 @@ def _js_module_specifiers(source: str, *, with_tokens: bool = False, with_detail
     return specifiers
 
 
+def _is_summaryception_source(owner: Any, repo: Any) -> bool:
+    return str(owner or "").casefold() == SUMMARYCEPTION_ADAPTER["owner"] and str(repo or "").casefold() == SUMMARYCEPTION_ADAPTER["repo"]
+
+
+def _summaryception_adapter(commit: Any, version: Any) -> dict | None:
+    """Return the explicit adapter metadata only for the audited commit and manifest version."""
+    if commit == SUMMARYCEPTION_ADAPTER["commit"] and version == SUMMARYCEPTION_ADAPTER["version"]:
+        return {
+            "profile": SUMMARYCEPTION_ADAPTER["profile"],
+            "mode": SUMMARYCEPTION_ADAPTER["mode"],
+            "label": SUMMARYCEPTION_ADAPTER["label"],
+            "upstreamCommit": SUMMARYCEPTION_ADAPTER["commit"],
+            "upstreamVersion": SUMMARYCEPTION_ADAPTER["version"],
+            "capabilities": dict(SUMMARYCEPTION_ADAPTER["capabilities"]),
+            "note": "Experimental UI-only adapter for this exact upstream commit. The settings panel loads, but summary generation, prompt injection, model connections, regex rewriting and memory persistence are not supported or enabled.",
+        }
+    return None
+
+
+def _summaryception_adapter_for_record(record: dict) -> dict | None:
+    source = record.get("source") or {}
+    if not _is_summaryception_source(source.get("owner"), source.get("repo")):
+        return None
+    return _summaryception_adapter(source.get("commit"), record.get("version"))
+
+
 def _virtual_module_target(current: str, decoded: str) -> str | None:
     """Return the allowlisted ST virtual module a relative import resolves to at runtime, if any."""
     if not decoded or decoded.startswith("/"):
@@ -1015,6 +1062,7 @@ class STCompatManager:
             "issues": issues,
             "warnings": copy.deepcopy(base.get("warnings", [])),
             "scannedFiles": list(base.get("scannedFiles", [])),
+            "adapter": copy.deepcopy(base.get("adapter")),
         }
 
     def _public(self, record: dict, records: dict[str, dict] | None = None) -> dict:
@@ -1121,6 +1169,21 @@ class STCompatManager:
             if manifest["generate_interceptor"]:
                 compat["warnings"].append({"code": "generate-interceptor-not-bridged", "message": "manifest generate_interceptor hooks are not bridged in this compatibility mode."})
             compat["warnings"].extend(_package_warnings(files, staging))
+            if _is_summaryception_source(owner, repo):
+                adapter = _summaryception_adapter(commit, manifest["version"])
+                if adapter is not None:
+                    compat["adapter"] = adapter
+                    compat["warnings"].append({
+                        "code": "adapter-experimental-ui-only",
+                        "message": "Experimental UI-only adapter (summaryception-ui-only): only the official settings panel is loaded. Summary generation, prompt injection, model connections, regex rewriting and memory persistence are disabled; do not enter API keys. Other upstream versions remain blocked.",
+                    })
+                else:
+                    issues = list(compat["issues"])
+                    issues.insert(0, {
+                        "code": "adapter-unsupported-version",
+                        "message": f"Summaryception is only adapted for the audited upstream commit {SUMMARYCEPTION_ADAPTER['commit']} (v{SUMMARYCEPTION_ADAPTER['version']}); this commit or manifest version is not verified and stays blocked.",
+                    })
+                    compat = {**compat, "level": "blocked", "issues": issues, "adapter": None}
             candidate = {
                 "id": item_id, "name": manifest["display_name"], "version": manifest["version"], "author": manifest["author"],
                 "description": manifest["description"], "homepage": manifest["homePage"], "enabled": False,
@@ -1283,23 +1346,39 @@ class STCompatManager:
             if not isinstance(rel, str) or not rel or "\x00" in rel or "\\" in rel or rel.startswith("/"):
                 raise STCompatError("asset not found", 404, "compat_asset_not_found")
             commit = record.get("source", {}).get("commit", "")
+            adapter = _summaryception_adapter_for_record(record)
             if rel == "__compat__/frame.html":
                 html_template = _read_template("frame.html")
                 bridge_url = f"/st-extensions/{item_id}/__compat__/bridge.js?v={commit}"
+                adapter_head = ""
+                if adapter is not None:
+                    # The official bundle probes two absolute regex-engine URLs. Keep those probes inside this scoped
+                    # adapter by mapping them to a static first-party stub (which deliberately exports no engine API).
+                    stub_url = f"/st-extensions/{item_id}/__compat__/adapter/summaryception-regex-stub.js?v={commit}"
+                    import_map = {"imports": {"/regex/engine.js": stub_url, "/scripts/extensions/regex/engine.js": stub_url}}
+                    serialized = json.dumps(import_map, ensure_ascii=True, separators=(",", ":")).replace("</", "<\\/")
+                    adapter_head = '<script type="importmap">' + serialized + "</script>"
                 body = (html_template.replace("__DISPLAY_NAME__", html.escape(str(record.get("name", item_id)), quote=True))
                         .replace("__EXTENSION_ID__", html.escape(item_id, quote=True))
-                        .replace("__BRIDGE_URL__", html.escape(bridge_url, quote=True)))
+                        .replace("__BRIDGE_URL__", html.escape(bridge_url, quote=True))
+                        .replace("__ADAPTER_HEAD__", adapter_head))
                 return body.encode("utf-8"), "text/html; charset=utf-8"
             if rel == "__compat__/bridge.js":
                 entry = record["manifest"]["js"]
                 entry_url = f"/st-extensions/{item_id}/{urllib.parse.quote(entry, safe='/')}?v={commit}"
                 css_entry = record["manifest"].get("css")
                 style_url = f"/st-extensions/{item_id}/{urllib.parse.quote(css_entry, safe='/')}?v={commit}" if css_entry else None
+                adapter_url = f"/st-extensions/{item_id}/__compat__/adapter/summaryception-ui-only.js?v={commit}" if adapter is not None else None
                 script = _read_template("bridge.js")
                 script = script.replace("__EXTENSION_ID__", json.dumps(item_id, ensure_ascii=True))
                 script = script.replace("__ENTRY_URL__", json.dumps(entry_url, ensure_ascii=True))
                 script = script.replace("__STYLE_URL__", json.dumps(style_url, ensure_ascii=True))
+                script = script.replace("__ADAPTER_PROFILE__", json.dumps(adapter["profile"] if adapter is not None else None, ensure_ascii=True))
+                script = script.replace("__ADAPTER_URL__", json.dumps(adapter_url, ensure_ascii=True))
                 return script.encode("utf-8"), "text/javascript; charset=utf-8"
+            if adapter is not None and rel in ("__compat__/adapter/summaryception-ui-only.js", "__compat__/adapter/summaryception-regex-stub.js"):
+                template = SUMMARYCEPTION_ADAPTER_TEMPLATE if rel.endswith("ui-only.js") else SUMMARYCEPTION_REGEX_STUB_TEMPLATE
+                return _read_template(template).encode("utf-8"), "text/javascript; charset=utf-8"
             if rel == "__compat__" or rel.startswith("__compat__/"):
                 raise STCompatError("asset not found", 404, "compat_asset_not_found")
             try:

@@ -346,6 +346,8 @@ async function run() {
 
   let firstState = null;
   await step('4. 进入「ST 扩展」：iframe sandbox=allow-scripts；最小 ST DOM 脚手架存在且类型/可见性正确；隔离仍然成立', async () => {
+    const closePluginsDrawer = page.locator('[data-action="plugin-drawer-close"]');
+    if (await closePluginsDrawer.isVisible().catch(() => false)) { await closePluginsDrawer.click(); await sleep(220); }
     await page.locator('.ws-tab[data-id="compat"]').click();
     await page.waitForFunction(() => window.__itavern.app.view === 'compat', undefined, { timeout: 8000 });
     await page.locator('[data-st-workspace]').waitFor({ state: 'visible' });
