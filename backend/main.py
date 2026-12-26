@@ -292,9 +292,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.5.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.2", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.5.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -327,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.4.2"
+                data["version"] = "2.5.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -398,6 +398,11 @@ class Handler(BaseHTTPRequestHandler):
                 raw_limit = q.get("limit", ["240"])[0]
                 limit = int(raw_limit) if str(raw_limit).isdigit() else 240
                 self._json(200, STAGE.get_memory_graph(m.group(1), threshold=threshold, limit=limit)); return
+            m = re.fullmatch(r"/api/stage/sessions/([^/]+)/background", path)
+            if m:
+                bg = STAGE.background_content(m.group(1)) if STAGE else None
+                if not bg: self._error(404, "story background not found"); return
+                self._send(200, bg["data"], bg["mime"], {"Cache-Control": "private, max-age=31536000, immutable", "ETag": '"' + bg["version"] + '"', "Content-Disposition": "inline", "Content-Security-Policy": "default-src 'none'; sandbox"}); return
             m = re.fullmatch(r"/api/stage/sessions/([^/]+)/media/([^/]+)/content", path)
             if m:
                 asset = STAGE.media_content(m.group(1), m.group(2)) if STAGE else None
@@ -566,6 +571,9 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, STAGE.cast.add_manual(self._json_body())); return
         if path == "/api/stage/sessions":
             self._json(200, STAGE.create_session(self._json_body())); return
+        m = re.fullmatch(r"/api/stage/sessions/([^/]+)/background", path)
+        if m:
+            self._json(200, STAGE.set_background(m.group(1), self._json_body(12 * 1024 * 1024))); return
         m = re.fullmatch(r"/api/stage/sessions/([^/]+)/commands", path)
         if m:
             data = self._json_body()
@@ -830,6 +838,9 @@ class Handler(BaseHTTPRequestHandler):
             if not STAGE.cast.delete_manual(m.group(1)): self._error(404, "manual actor not found")
             else: self._json(200, {"removed": True})
             return
+        m = re.fullmatch(r"/api/stage/sessions/([^/]+)/background", path)
+        if m:
+            self._json(200, STAGE.delete_background(m.group(1))); return
         m = re.fullmatch(r"/api/stage/sessions/([^/]+)", path)
         if m:
             if not STAGE or not STAGE.exists(m.group(1)): self._error(404, "stage session not found")

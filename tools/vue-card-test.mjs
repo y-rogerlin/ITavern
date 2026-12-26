@@ -998,6 +998,38 @@ async function main() {
     assert.equal(await page.evaluate(() => typeof window.__bad), 'undefined', 'reloaded show must not execute rich source scripts');
     assert.deepEqual(pageErrors, []); assert.equal(consoleErrors.filter((e) => !e.includes('favicon')).length, 0, consoleErrors.join('\n'));
   });
+
+  await step('自定义背景：每篇剧情独立上传、暗色遮罩显示、刷新与全屏保持，并可恢复默认', async () => {
+    let header = page.locator('.v-card-head.v-card-topbar');
+    const openBg = header.locator('[data-action="card-open-background"]'); await openBg.click();
+    let dialog = page.locator('[data-testid="story-background-dialog"]'); await dialog.waitFor({ state: 'visible' });
+    assert.ok((await dialog.innerText()).includes('当前使用默认背景'), 'new story starts with the default background');
+    assert.equal(await page.locator('.v-card-deck.has-custom-bg').count(), 0, 'no custom background class before upload');
+    const png = fs.readFileSync(path.join(ROOT, 'public', 'brand-yln.png'));
+    await dialog.locator('[data-testid="story-background-file"]').setInputFiles({ name: '雨夜品牌背景.png', mimeType: 'image/png', buffer: png });
+    await waitUntil(async () => (await dialog.locator('[data-testid="story-background-name"]').count()) === 1, 7000, 60, 'background metadata saved');
+    assert.equal((await dialog.locator('[data-testid="story-background-name"]').innerText()).trim(), '雨夜品牌背景.png');
+    await waitUntil(async () => page.locator('[data-testid="story-background-preview"] img').evaluate((img) => img.complete && img.naturalWidth > 0).catch(() => false), 7000, 70, 'background preview decoded');
+    assert.equal(await page.locator('.v-card-deck.has-custom-bg').count(), 1, 'reading deck switches to custom background');
+    const bgUrl = await page.locator('[data-testid="story-background-preview"] img').getAttribute('src'); assert.ok(bgUrl?.startsWith('/api/stage/sessions/') && bgUrl.includes('/background?v='), 'versioned per-story background URL');
+    const raw = await fetch(new URL(bgUrl, base)); assert.equal(raw.status, 200); assert.equal(raw.headers.get('content-type'), 'image/png'); assert.equal(raw.headers.get('cache-control'), 'private, max-age=31536000, immutable'); assert.ok(Buffer.from(await raw.arrayBuffer()).equals(png), 'stored bytes match the uploaded image');
+    await dialog.locator('[data-action="card-background-close"]').click(); await dialog.waitFor({ state: 'hidden' });
+    await waitUntil(async () => (await page.locator('.v-card-deck').evaluate((el) => getComputedStyle(el).backgroundImage)).includes(bgUrl), 5000, 60, 'custom background visible with readability veil');
+    assert.ok((await page.locator('.v-card-deck').evaluate((el) => getComputedStyle(el).backgroundImage)).includes('linear-gradient'), 'dark readability overlay is applied above the custom image');
+    await page.screenshot({ path: path.join(shots, 'v2.5-story-background.png') });
+    await header.locator('[data-action="card-toggle-fullscreen"]').click();
+    await page.waitForFunction(() => document.documentElement.classList.contains('v-plot-immersive') && !!document.querySelector('.v-card-deck.has-custom-bg'));
+    assert.equal(await page.locator('.v-card-deck.has-custom-bg').count(), 1, 'custom background stays visible in immersive mode');
+    await header.locator('[data-action="card-toggle-fullscreen"]').click(); await page.waitForFunction(() => !document.documentElement.classList.contains('v-plot-immersive'));
+    await hostPage.reload({ waitUntil: 'domcontentloaded' }); await hostPage.waitForFunction(() => window.__itavern?.app?.loaded === true, null, { timeout: 16000 }); await goTab('stage'); await page.waitForSelector('.v-card-deck');
+    await waitUntil(async () => (await page.locator('.v-card-deck.has-custom-bg').count()) === 1, 10000, 90, 'custom background persists after reload');
+    header = page.locator('.v-card-head.v-card-topbar'); dialog = page.locator('[data-testid="story-background-dialog"]');
+    await header.locator('[data-action="card-open-background"]').click(); await dialog.waitFor({ state: 'visible' });
+    await dialog.locator('[data-action="card-background-clear"]').click();
+    await waitUntil(async () => (await page.locator('.v-card-deck.has-custom-bg').count()) === 0, 6000, 60, 'restore default background');
+    const gone = await fetch(new URL(bgUrl, base)); assert.equal(gone.status, 404, 'cleared background bytes are no longer served');
+    await dialog.locator('[data-action="card-background-close"]').click();
+  });
   assert.ok(mainBook.entries.some((e) => e.id === 'entry-person' && e.isCharacter));
 }
 

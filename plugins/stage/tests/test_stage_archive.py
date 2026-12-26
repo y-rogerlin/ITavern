@@ -166,5 +166,32 @@ class ArchiveForkCostTests(unittest.TestCase):
         imp = self.service.import_archive(bundle); imems = self.service.list_memories(imp["sessionId"])["items"]; copy = next(m for m in imems if m["originMemoryId"] == mid); self.assertEqual((copy["embeddingStatus"], copy["embeddingDimensions"], copy["embeddingModel"], copy["hasEmbedding"]), ("done", 4, "cfg-x:model-y", True)); self.assertEqual(self.service.list_memories(imp["sessionId"])["stats"]["jobs"].get("done"), None, "reused vector needs no pending job")
 
 
+    def test_05_custom_background_is_per_story_validated_and_survives_archive_fork(self):
+        import base64
+        bg = b"\x89PNG\r\n\x1a\n" + b"itavern-background-fixture" * 3
+        data_url = "data:image/png;base64," + base64.b64encode(bg).decode("ascii")
+        self.assertIsNone(self.service.get_session(self.sid)["background"])
+        for bad in ("data:image/svg+xml;base64," + base64.b64encode(b"<svg/>").decode("ascii"),
+                    "data:image/jpeg;base64," + base64.b64encode(bg).decode("ascii"),
+                    "data:image/png;base64," + base64.b64encode(b"not-an-image").decode("ascii"), "not-a-data-url"):
+            with self.assertRaises(ValueError): self.service.set_background(self.sid, {"dataUrl": bad})
+        with self.assertRaises(ValueError): self.service.set_background(self.sid, {"dataUrl": "data:image/png;base64," + base64.b64encode(bg + b"x" * (8 * 1024 * 1024)).decode("ascii")})
+        saved = self.service.set_background(self.sid, {"dataUrl": data_url, "filename": r"C:\fakepath\story night.png"})["background"]
+        self.assertEqual((saved["mime"], saved["filename"], saved["size"]), ("image/png", "story night.png", len(bg))); self.assertTrue(saved["url"].endswith("?v=" + saved["version"]))
+        content = self.service.background_content(self.sid); self.assertEqual((content["data"], content["mime"], content["filename"]), (bg, "image/png", "story night.png"))
+        fork = self.service.fork_session(self.sid, {"title": "带背景分支"}); fb = self.service.get_session(fork["sessionId"])["background"]
+        self.assertEqual(self.service.background_content(fork["sessionId"])["data"], bg); self.assertNotEqual(fb["version"], saved["version"])
+        # Changing the fork does not affect the source story.
+        bg2 = b"\xff\xd8\xff\xe0" + b"jpeg-fixture"
+        self.service.set_background(fork["sessionId"], {"dataUrl": "data:image/jpeg;base64," + base64.b64encode(bg2).decode("ascii"), "filename": "other.jpg"})
+        self.assertEqual(self.service.background_content(self.sid)["data"], bg); self.assertEqual(self.service.background_content(fork["sessionId"])["data"], bg2)
+        bundle = self.service.export_archive(self.sid); self.assertEqual(base64.b64decode(bundle["background"]["dataBase64"]), bg)
+        imported = self.service.import_archive(bundle); self.assertEqual(self.service.background_content(imported["sessionId"])["data"], bg)
+        tampered = copy.deepcopy(bundle); tampered["background"]["dataBase64"] = base64.b64encode(b"<svg/>").decode("ascii"); tampered["checksum"] = _digest({k: v for k, v in tampered.items() if k != "checksum"})
+        with self.assertRaises(ArchiveError): self.service.import_archive(tampered)
+        self.assertTrue(self.service.delete_background(self.sid)["removed"]); self.assertIsNone(self.service.get_session(self.sid)["background"]); self.assertIsNone(self.service.background_content(self.sid))
+        self.service.delete_session(fork["sessionId"]); self.assertIsNone(self.service.get_session(fork["sessionId"])); self.assertIsNone(self.service.store.get_background(fork["sessionId"]))
+
+
 if __name__ == "__main__":
     unittest.main()

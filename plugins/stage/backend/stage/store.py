@@ -22,6 +22,7 @@ class StageTickError(Exception):
 SCHEMA_FILE = Path(__file__).resolve().parent / "schema.sql"
 
 STAGE_TABLES = [
+    "stage_backgrounds",
     "stage_cast_profiles",
     "stage_media_assets",
     "stage_memory_jobs", "stage_rag_traces",
@@ -210,6 +211,36 @@ class StageStore:
         with closing(connect(self.db_path)) as conn:
             with transaction(conn):
                 cur = conn.execute("DELETE FROM stage_sessions WHERE id=?", (sid,))
+            return cur.rowcount > 0
+
+    # ---------------- per-story background ----------------
+    def get_background_meta(self, sid: str) -> dict[str, Any] | None:
+        with closing(connect(self.db_path)) as conn:
+            row = conn.execute("SELECT session_id,mime,filename,size,version,updated_at FROM stage_backgrounds WHERE session_id=?", (sid,)).fetchone()
+        if not row:
+            return None
+        return {"mime": row["mime"], "filename": row["filename"], "size": int(row["size"]), "version": row["version"], "updatedAt": row["updated_at"],
+                "url": f"/api/stage/sessions/{sid}/background?v={row['version']}"}
+
+    def get_background(self, sid: str) -> dict[str, Any] | None:
+        with closing(connect(self.db_path)) as conn:
+            row = conn.execute("SELECT * FROM stage_backgrounds WHERE session_id=?", (sid,)).fetchone()
+        return dict(row) if row else None
+
+    def set_background(self, sid: str, mime: str, filename: str, data: bytes) -> None:
+        now = now_iso()
+        with closing(connect(self.db_path)) as conn:
+            with transaction(conn):
+                conn.execute(
+                    "INSERT INTO stage_backgrounds(session_id,mime,filename,data,size,version,updated_at) VALUES(?,?,?,?,?,?,?) "
+                    "ON CONFLICT(session_id) DO UPDATE SET mime=excluded.mime,filename=excluded.filename,data=excluded.data,size=excluded.size,version=excluded.version,updated_at=excluded.updated_at",
+                    (sid, mime, filename, sqlite3.Binary(data), len(data), new_id("bg"), now),
+                )
+
+    def delete_background(self, sid: str) -> bool:
+        with closing(connect(self.db_path)) as conn:
+            with transaction(conn):
+                cur = conn.execute("DELETE FROM stage_backgrounds WHERE session_id=?", (sid,))
             return cur.rowcount > 0
 
     # ---------------- events ----------------

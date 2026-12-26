@@ -351,8 +351,19 @@ export const useWorldStageStore = defineStore('worldStage', () => {
   async function submitMedia(data: any) { if (!activeId.value) return null; const res = await post<any>(`/api/stage/sessions/${encodeURIComponent(activeId.value)}/media`, data); await refreshMedia(); return res; }
   async function retryMedia(id: string) { if (!activeId.value) return; await post<any>(`/api/stage/sessions/${encodeURIComponent(activeId.value)}/media/${encodeURIComponent(id)}/retry`, {}); await refreshMedia(); }
   async function cancelMedia(id: string) { if (!activeId.value) return; await post<any>(`/api/stage/sessions/${encodeURIComponent(activeId.value)}/media/${encodeURIComponent(id)}/cancel`, {}); await refreshMedia(); }
+  async function setBackground(dataUrl: string, filename: string) {
+    const sid = activeId.value; if (!sid) return null;
+    const res = await post<any>(`/api/stage/sessions/${encodeURIComponent(sid)}/background`, { dataUrl, filename });
+    if (sid === activeId.value && detail.value?.id === sid) detail.value.background = res.background;
+    return res.background;
+  }
+  async function deleteBackground() {
+    const sid = activeId.value; if (!sid) return;
+    await del(`/api/stage/sessions/${encodeURIComponent(sid)}/background`);
+    if (sid === activeId.value && detail.value?.id === sid) detail.value.background = null;
+  }
 
   function resetLocal() { resetMemoryGraph(); disconnect(); stopReplay(false); sessions.value = []; activeId.value = ''; detail.value = null; events.value = []; draft.value = null; calls.value = []; world.value = null; memory.value = { items: [], stats: {}, traces: [] }; media.value = { items: [], stats: {} }; costs.value = null; lastSeq = 0; runtime.value.pacing = defaultPacing(); runtime.value.status = 'waiting_player'; runtime.value.error = ''; }
 
-  return { sessions, activeId, detail, events, draft, calls, world, memory, memoryGraph, memoryGraphLoading, memoryGraphError, media, costs, runtime, connection, errorText, replay, activeSummary, visibleEvents, liveDraft, timeline, worldCharacters, relationships, plots, schedules, liveVisible, loadSessions, selectSession, enterView, leaveView, createSession, deleteSession, command, refreshPacing, updatePacing, autoStart, autoStop, manualTick, act, pause, resume, advance, skip, startReplay, seekReplay, stepReplay, stopReplay, forkSession, exportArchive, importArchive, refreshAllExtras, refreshWorld, refreshMemory, refreshMemoryGraph, toggleMemoryEmbeddingPaused, refreshMedia, refreshCalls, refreshCosts, addMemory, retrieveMemory, reindexMemory, processMemory, retryMemory, updateMemory, submitMedia, retryMedia, cancelMedia, resetLocal };
+  return { sessions, activeId, detail, events, draft, calls, world, memory, memoryGraph, memoryGraphLoading, memoryGraphError, media, costs, runtime, connection, errorText, replay, activeSummary, visibleEvents, liveDraft, timeline, worldCharacters, relationships, plots, schedules, liveVisible, loadSessions, selectSession, enterView, leaveView, createSession, deleteSession, command, refreshPacing, updatePacing, autoStart, autoStop, manualTick, act, pause, resume, advance, skip, startReplay, seekReplay, stepReplay, stopReplay, forkSession, exportArchive, importArchive, refreshAllExtras, refreshWorld, refreshMemory, refreshMemoryGraph, toggleMemoryEmbeddingPaused, refreshMedia, refreshCalls, refreshCosts, addMemory, retrieveMemory, reindexMemory, processMemory, retryMemory, updateMemory, submitMedia, retryMedia, cancelMedia, setBackground, deleteBackground, resetLocal };
 });

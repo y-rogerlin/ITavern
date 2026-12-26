@@ -17,6 +17,16 @@ CREATE TABLE IF NOT EXISTS stage_sessions (
 );
 CREATE INDEX IF NOT EXISTS idx_stage_sessions_updated ON stage_sessions(updated_at DESC);
 
+CREATE TABLE IF NOT EXISTS stage_backgrounds (
+  session_id TEXT PRIMARY KEY REFERENCES stage_sessions(id) ON DELETE CASCADE,
+  mime TEXT NOT NULL,
+  filename TEXT NOT NULL DEFAULT '',
+  data BLOB NOT NULL,
+  size INTEGER NOT NULL,
+  version TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS stage_scenes (
   id TEXT PRIMARY KEY,
   session_id TEXT NOT NULL REFERENCES stage_sessions(id) ON DELETE CASCADE,

@@ -13,6 +13,7 @@ from typing import Any
 from ..database.connection import connect, new_id, now_iso, transaction
 from ..database.repo import jdumps
 from ..security import compact_key, is_sensitive_key, redact_export_headers, redact_export_params, redact_urls_in_text, sanitize_url_credentials
+from .background import validate_background
 
 ARCHIVE_SCHEMA = "itavern.stage.archive.v1"
 MAX_ARCHIVE_ASSET_BYTES = 32 * 1024 * 1024
@@ -176,6 +177,10 @@ def fork_world_session(store, source_sid: str, *, at_seq: int | None = None, tit
                 conn.execute("INSERT INTO stage_events(session_id,seq,event_id,type,actor_id,scene_id,world_tick,visibility,payload_json,causation_id,correlation_id,state_version,origin_event_id,origin_session_id,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (new_sid, r["seq"], new_id("ev"), r["type"], r["actor_id"], r["scene_id"], r["world_tick"], r["visibility"], r["payload_json"], r["causation_id"], r["correlation_id"], r["state_version"], r["origin_event_id"] or r["event_id"], r["origin_session_id"] or source_sid, r["created_at"]))
                 events_copied += 1
             store._project_world(conn, new_sid, world)
+            bg = conn.execute("SELECT * FROM stage_backgrounds WHERE session_id=?", (source_sid,)).fetchone()
+            if bg:
+                conn.execute("INSERT INTO stage_backgrounds(session_id,mime,filename,data,size,version,updated_at) VALUES(?,?,?,?,?,?,?)",
+                             (new_sid, bg["mime"], bg["filename"], bg["data"], bg["size"], new_id("bg"), now))
     memory_info = StageMemoryService(store, None).fork_memories(source_sid, new_sid, boundary)
     row = store.get_session(new_sid) or {}
     return {"sessionId": new_sid, "title": new_title, "sourceSessionId": source_sid, "atSeq": boundary, "stateVersion": version, "eventsCopied": events_copied, "world": world, "memories": memory_info, "session": row}
@@ -213,6 +218,10 @@ def export_archive(store, sid: str) -> dict[str, Any]:
             if c.get("status") not in ("ok", None):
                 c["response_excerpt"] = ""
         ticks = [dict(r) for r in conn.execute("SELECT tick_id,world_tick,base_version,status,commit_seq,created_at,committed_at FROM stage_ticks WHERE session_id=? ORDER BY created_at, rowid", (sid,)).fetchall()]
+        background_row = conn.execute("SELECT mime,filename,data,size FROM stage_backgrounds WHERE session_id=?", (sid,)).fetchone()
+        background = None
+        if background_row:
+            background = {"mime": background_row["mime"], "filename": background_row["filename"], "size": int(background_row["size"]), "dataBase64": base64.b64encode(background_row["data"]).decode("ascii")}
         media = []
         try:
             for r in conn.execute("SELECT * FROM stage_media_assets WHERE session_id=? ORDER BY created_at, rowid", (sid,)).fetchall():
@@ -229,7 +238,7 @@ def export_archive(store, sid: str) -> dict[str, Any]:
     wrapper = {k: copy.deepcopy(v) for k, v in state.items() if k in ("protocol", "status", "usage", "autoBeats", "beatCount", "show", "showCooldowns")}
     wrapper["status"] = state.get("status"); wrapper["error"] = ""
     config = _sanitize(_loads(sess["config_json"], {}))
-    payload = {"schema": ARCHIVE_SCHEMA, "exportedAt": now_iso(), "source": {"sessionId": sid, "title": sess["title"], "sceneId": sess["scene_id"], "createdAt": sess["created_at"]}, "title": sess["title"], "config": config, "world": world, "events": events, "memories": memories, "calls": calls, "ticks": ticks, "media": media, "state": wrapper}
+    payload = {"schema": ARCHIVE_SCHEMA, "exportedAt": now_iso(), "source": {"sessionId": sid, "title": sess["title"], "sceneId": sess["scene_id"], "createdAt": sess["created_at"]}, "title": sess["title"], "config": config, "world": world, "events": events, "memories": memories, "calls": calls, "ticks": ticks, "media": media, "background": background, "state": wrapper}
     payload = _strip_error_text(payload)
     if _contains_secret(payload):
         raise ArchiveError("归档仍含凭据字段，已拒绝导出")
@@ -312,6 +321,15 @@ def import_archive(store, bundle: dict[str, Any], *, title: str | None = None, s
                 source_asset = a.get("sourceAssetId") or a.get("id")
                 extra_params = _loads(a.get("params_json"), {}) if isinstance(a.get("params_json"), str) else (a.get("params") or {})
                 conn.execute("INSERT INTO stage_media_assets(id,session_id,kind,purpose,status,config_id,config_version,model,cache_key,prompt,params_json,input_text,input_audio,input_mime,input_asset_id,event_seq,actor_id,mime,format,data,bytes,remote_url,revised_prompt,transcription,segments_json,error,attempts,max_attempts,created_at,updated_at,completed_at,source_asset_id) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (mid, new_sid, str(a["kind"]), str(a.get("purpose") or "illustration"), status, a.get("config_id"), a.get("config_version"), a.get("model"), f"import:{source_asset}:{source_id}", str(a.get("prompt") or "")[:8000], jdumps(extra_params), str(a.get("input_text") or "")[:12000], input_audio, a.get("input_mime"), None, a.get("event_seq"), a.get("actor_id"), a.get("mime"), a.get("format"), blob, len(blob) if blob else int(a.get("bytes") or 0), a.get("remote_url"), a.get("revised_prompt"), a.get("transcription"), a.get("segments_json") or "[]", str(a.get("error") or "")[:1200], int(a.get("attempts") or 0), int(a.get("max_attempts") or 2), str(a.get("created_at") or now), str(a.get("updated_at") or now), a.get("completed_at"), source_asset)); assets_copied += 1
+            bg_payload = payload.get("background")
+            if isinstance(bg_payload, dict) and isinstance(bg_payload.get("dataBase64"), str):
+                try:
+                    bg_raw = base64.b64decode(bg_payload["dataBase64"], validate=True)
+                    bg_mime, bg_filename, bg_raw = validate_background(str(bg_payload.get("mime") or ""), bg_raw, str(bg_payload.get("filename") or ""))
+                except (ValueError, TypeError):
+                    raise ArchiveError("归档中的自定义背景图片无效")
+                conn.execute("INSERT INTO stage_backgrounds(session_id,mime,filename,data,size,version,updated_at) VALUES(?,?,?,?,?,?,?)",
+                             (new_sid, bg_mime, bg_filename, bg_raw, len(bg_raw), new_id("bg"), now))
             for c in payload.get("calls") or []:
                 if not isinstance(c, dict): continue
                 conn.execute("INSERT INTO stage_model_calls(id,session_id,beat_id,role,actor_id,provider_id,config_id,config_version,preset_id,preset_version,prompt_version,schema_version,call_kind,model,status,attempt,prompt_tokens,completion_tokens,total_tokens,cached_tokens,latency_ms,error,response_excerpt,created_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (new_id("call"), new_sid, c.get("beat_id"), c.get("role") or "", c.get("actor_id") or "", c.get("provider_id"), c.get("config_id"), c.get("config_version") or "", c.get("preset_id"), c.get("preset_version") or "", c.get("prompt_version") or "", c.get("schema_version") or "", c.get("call_kind") or "chat", c.get("model") or "", "cancelled" if c.get("status") == "running" else (c.get("status") or "ok"), int(c.get("attempt") or 1), int(c.get("prompt_tokens") or 0), int(c.get("completion_tokens") or 0), int(c.get("total_tokens") or 0), int(c.get("cached_tokens") or 0), int(c.get("latency_ms") or 0), str(c.get("error") or "")[:1000], str(c.get("response_excerpt") or "")[:1000], str(c.get("created_at") or now)))

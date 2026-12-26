@@ -12,6 +12,7 @@ from typing import Any
 
 from ..database.connection import new_id, now_iso, transaction
 from ..database.repo import jdumps
+from .background import parse_data_url
 from .contracts import (
     CHARACTER_FIELD_KEYS, COMMAND_TYPES, DEFAULT_CHARACTER_FIELDS, EMOTIONS, INTENTS, PROTOCOL_VERSION, ROLE_MARKER, ROLE_NAMES, YIELD_INTENTS,
     clean_narration, deep_merge, event_text, normalize_stage_config, now_iso as iso_now, parse_decision, public_config,
@@ -753,7 +754,29 @@ class StageService:
         return self.store.list_sessions()
 
     def get_session(self, sid: str) -> dict[str, Any] | None:
-        return self.store.get_session(sid)
+        session = self.store.get_session(sid)
+        if session is not None:
+            session["background"] = self.store.get_background_meta(sid)
+        return session
+
+    def set_background(self, sid: str, data: Any) -> dict[str, Any]:
+        if not self.exists(sid):
+            raise KeyError("stage session not found")
+        if not isinstance(data, dict):
+            raise ValueError("request body must be an object")
+        mime, filename, raw = parse_data_url(data.get("dataUrl") if isinstance(data.get("dataUrl"), str) else "", str(data.get("filename") or ""))
+        self.store.set_background(sid, mime, filename, raw)
+        return {"background": self.store.get_background_meta(sid)}
+
+    def delete_background(self, sid: str) -> dict[str, Any]:
+        if not self.exists(sid):
+            raise KeyError("stage session not found")
+        return {"removed": self.store.delete_background(sid), "background": None}
+
+    def background_content(self, sid: str) -> dict[str, Any] | None:
+        if not self.exists(sid):
+            raise KeyError("stage session not found")
+        return self.store.get_background(sid)
 
     def exists(self, sid: str) -> bool:
         return self.store.get_session(sid) is not None
@@ -1032,7 +1055,7 @@ class StageService:
         events = self.store.commit(sid, [scene_open], state, status="waiting_player", error="", extra_sql=extra_sql)
         self.hub.set_presence(sid, {"status": "waiting_player", "error": "", "headSeq": int(state["headSeq"]), "tick": 0, "draft": None, "autoBeats": 0, "beatCount": 0, "usage": copy.deepcopy(state["usage"])})
         self.hub.publish(sid, events[0])
-        return self.store.get_session(sid) or {}
+        return self.get_session(sid) or {}
 
     def delete_session(self, sid: str) -> bool:
         row = self.store.get_session(sid)

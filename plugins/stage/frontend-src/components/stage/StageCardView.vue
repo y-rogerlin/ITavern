@@ -29,6 +29,10 @@ const replayPlaying = ref(false);
 const panel = ref<'show' | 'cast'>('show');
 const backstageOpen = ref(false);
 const immersive = ref(false);
+const backgroundOpen = ref(false);
+const backgroundBusy = ref(false);
+const backgroundError = ref('');
+const backgroundInput = ref<HTMLInputElement | null>(null);
 const nativeFullscreenRequested = ref(false);
 const worldQuery = ref('');
 const nowSec = ref(Date.now() / 1000);
@@ -65,6 +69,13 @@ const pacingText = computed(() => {
 });
 const statusClass = computed(() => status.value === 'running' ? 'is-running' : status.value === 'waiting_player' ? 'is-waiting' : status.value === 'paused' ? 'is-paused' : status.value === 'error' ? 'is-error' : status.value === 'exhausted' ? 'is-exhausted' : 'is-ended');
 const config = computed<any>(() => active.value?.config || {});
+const storyBackground = computed<any>(() => active.value?.background || null);
+const storyBackgroundStyle = computed<Record<string, string>>(() => {
+  const style: Record<string, string> = {};
+  const url = storyBackground.value?.url;
+  if (typeof url === 'string' && url) style['--story-bg'] = `url("${url}")`;
+  return style;
+});
 const scene = computed(() => {
   const base = config.value.scene || {};
   const open = show.visibleEvents.find((e: any) => e.type === 'scene.open');
@@ -146,6 +157,45 @@ function bindingLabel(actor: any) {
   return `默认 · ${defaultActorConfig.value?.name || '未绑定模型'}`;
 }
 function openSettings() { app.settingsTab = 'stage'; app.settingsOpen = true; }
+function openBackground() { backgroundError.value = ''; backgroundOpen.value = true; }
+function closeBackground() { if (!backgroundBusy.value) backgroundOpen.value = false; }
+function pickBackground() { backgroundError.value = ''; backgroundInput.value?.click(); }
+async function onBackgroundPicked(e: Event) {
+  const inputEl = e.target as HTMLInputElement;
+  const file = inputEl.files?.[0] || null;
+  inputEl.value = '';
+  if (!file) return;
+  backgroundError.value = '';
+  if (!['image/png', 'image/jpeg', 'image/webp', 'image/gif'].includes(file.type)) { backgroundError.value = '仅支持 PNG、JPEG、WebP 或 GIF 图片'; return; }
+  if (file.size > 8 * 1024 * 1024) { backgroundError.value = '背景图片不能超过 8 MB，请压缩后再上传'; return; }
+  backgroundBusy.value = true;
+  try {
+    const dataUrl = await new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result || ''));
+      reader.onerror = () => reject(new Error('读取本地图片失败'));
+      reader.readAsDataURL(file);
+    });
+    await show.setBackground(dataUrl, file.name);
+    toast.notify('剧情背景已更新，仅作用于当前剧情');
+  } catch (err) {
+    backgroundError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    backgroundBusy.value = false;
+  }
+}
+async function clearBackground() {
+  if (backgroundBusy.value) return;
+  backgroundBusy.value = true; backgroundError.value = '';
+  try {
+    await show.deleteBackground();
+    toast.notify('已恢复默认剧情背景');
+  } catch (err) {
+    backgroundError.value = err instanceof Error ? err.message : String(err);
+  } finally {
+    backgroundBusy.value = false;
+  }
+}
 function goCast() { wizardOpen.value = false; backstageOpen.value = false; panel.value = 'cast'; cast.load().catch(() => {}); }
 function openWizard() {
   backstageOpen.value = false;
@@ -176,7 +226,7 @@ async function createShow() {
   } catch (err) { toast.notify('创建失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); }
   finally { creating.value = false; }
 }
-async function choose(id: string) { panel.value = 'show'; confirmDelete.value = false; try { await show.selectSession(id); } catch (err) { toast.notify('载入剧情失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
+async function choose(id: string) { panel.value = 'show'; confirmDelete.value = false; backgroundOpen.value = false; backgroundError.value = ''; try { await show.selectSession(id); } catch (err) { toast.notify('载入剧情失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
 async function send(interject = false) {
   const text = input.value.trim();
   if (!text || !canInput.value) return;
@@ -245,15 +295,16 @@ async function exitImmersive() {
 }
 async function toggleImmersive() { if (immersive.value || document.fullscreenElement) await exitImmersive(); else await enterImmersive(); }
 function onFullscreenChange() {
-  if (document.fullscreenElement) { nativeFullscreenRequested.value = true; backstageOpen.value = false; return; }
+  if (document.fullscreenElement) { nativeFullscreenRequested.value = true; backstageOpen.value = false; backgroundOpen.value = false; return; }
   if (nativeFullscreenRequested.value) { nativeFullscreenRequested.value = false; immersive.value = false; syncImmersiveClass(); }
 }
 function onGlobalKeydown(e: KeyboardEvent) {
   if (e.key !== 'Escape') return;
+  if (backgroundOpen.value) { closeBackground(); return; }
   if (backstageOpen.value) { backstageOpen.value = false; return; }
   if (immersive.value && !document.fullscreenElement) exitImmersive();
 }
-watch(() => show.activeId, () => { backstageOpen.value = false; });
+watch(() => show.activeId, () => { backstageOpen.value = false; backgroundOpen.value = false; backgroundError.value = ''; });
 
 onMounted(async () => {
   nowSec.value = Date.now() / 1000;
@@ -320,12 +371,13 @@ onBeforeUnmount(() => {
             <span class="v-card-topbar-count">{{ activeCount }} 名参与角色</span>
           </div>
           <div class="v-card-topbar-actions">
+            <button v-if="!immersive" class="v-card-topbar-btn" :class="{ 'is-active': storyBackground }" type="button" data-action="card-open-background" :aria-expanded="backgroundOpen" @click="openBackground">背景</button>
             <button v-if="!immersive" class="v-card-topbar-btn" :class="{ 'is-active': backstageOpen }" type="button" data-action="card-open-backstage" :aria-expanded="backstageOpen" @click="toggleBackstage">后台</button>
             <button class="v-card-topbar-btn" :class="{ 'is-active': immersive }" type="button" data-action="card-toggle-fullscreen" :aria-pressed="immersive" @click="toggleImmersive">{{ immersive ? '退出全屏' : '全屏' }}</button>
           </div>
         </header>
 
-        <main class="v-card-deck">
+        <main class="v-card-deck" :class="{ 'has-custom-bg': storyBackground }" :style="storyBackgroundStyle" data-testid="story-deck">
           <div v-if="replaying" class="v-card-replay-note"><i></i>回放仅重放已经记录的 {{ show.replay.maxSeq }} 条内容，不调用模型，不改变任何角色或世界状态。</div>
           <article class="v-story-card" :class="{ 'is-streaming': isStreaming, 'is-opening': isOpening, 'is-breathing': status === 'running' && !isStreaming }" data-testid="story-card" aria-live="polite">
             <div class="v-story-ornament" aria-hidden="true"><span></span><b>◆</b><span></span></div>
@@ -377,6 +429,34 @@ onBeforeUnmount(() => {
       </template>
     </section>
     <StageBackstage v-if="active" :open="backstageOpen && !immersive" @close="backstageOpen = false" />
+
+    <div v-if="backgroundOpen && active" class="v-card-modal" role="dialog" aria-modal="true" aria-label="自定义剧情背景" data-testid="story-background-dialog" @click.self="closeBackground">
+      <div class="v-card-dialog v-bg-dialog">
+        <header class="v-card-dialog-head">
+          <div class="v-card-dialog-head-copy">
+            <div class="v-card-eyebrow">STORY BACKGROUND · 自定义背景</div>
+            <h2>自定义背景</h2>
+            <p class="v-card-dialog-sub">仅作用于当前剧情，不会修改角色卡或全局外观。图片保存在本机数据库中，会随剧情归档与 Fork 保留。</p>
+          </div>
+          <button class="v-card-dialog-close" type="button" data-action="card-background-close" aria-label="关闭背景设置" :disabled="backgroundBusy" @click="closeBackground"><span aria-hidden="true">×</span></button>
+        </header>
+        <div class="v-bg-dialog-body">
+          <div class="v-bg-preview" :class="{ 'has-image': storyBackground }" :style="storyBackgroundStyle" data-testid="story-background-preview">
+            <img v-if="storyBackground" :src="storyBackground.url" :alt="storyBackground.filename || '当前剧情背景'" />
+            <div v-else class="v-bg-empty"><span aria-hidden="true">▧</span><strong>当前使用默认背景</strong><small>上传一张图片作为这篇剧情的阅读背景</small></div>
+          </div>
+          <div v-if="storyBackground" class="v-bg-current"><span>当前图片</span><strong data-testid="story-background-name">{{ storyBackground.filename }}</strong><small>{{ Math.max(1, Math.round((storyBackground.size || 0) / 1024)) }} KB · 已保存到当前剧情</small></div>
+          <p class="v-bg-hint">支持 PNG、JPEG、WebP、GIF，单张不超过 8 MB。界面会自动叠加暗色遮罩，保证故事正文清晰可读。</p>
+          <p v-if="backgroundError" class="v-bg-error" role="alert">{{ backgroundError }}</p>
+          <input ref="backgroundInput" class="v-bg-file" type="file" accept="image/png,image/jpeg,image/webp,image/gif" data-testid="story-background-file" @change="onBackgroundPicked" />
+        </div>
+        <footer class="v-bg-footer">
+          <button v-if="storyBackground" class="v-card-ctl is-danger" type="button" data-action="card-background-clear" :disabled="backgroundBusy" @click="clearBackground">{{ backgroundBusy ? '正在处理…' : '恢复默认' }}</button>
+          <span class="v-card-dialog-hint">背景图片仅通过登录后的剧情接口读取</span>
+          <button class="v-card-send is-primary" type="button" data-action="card-background-pick" :disabled="backgroundBusy" @click="pickBackground">{{ backgroundBusy ? '正在保存…' : storyBackground ? '更换图片' : '选择图片' }}</button>
+        </footer>
+      </div>
+    </div>
 
     <div v-if="wizardOpen" class="v-card-modal" role="dialog" aria-modal="true" aria-label="新建剧情" @click.self="wizardOpen = false">
       <form class="v-card-dialog" @submit.prevent="createShow">
@@ -514,6 +594,22 @@ onBeforeUnmount(() => {
 .v-card-topbar-main{display:flex;align-items:center;gap:9px;min-width:0;flex:1}.v-card-topbar-title{margin:0;min-width:0;max-width:44vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f2e7d7;font:600 12.5px/1.35 var(--font-ui);letter-spacing:.045em}.v-card-topbar .v-card-status{font-size:9px;padding:3px 7px;gap:5px}.v-card-topbar-count{color:#9d9183;font-size:10px;white-space:nowrap;padding-left:9px;border-left:1px solid rgba(255,235,215,.11)}
 .v-card-topbar-actions{display:flex;align-items:center;gap:6px;flex:none}.v-card-topbar-btn{height:26px;padding:0 10px;border:1px solid rgba(255,235,215,.14);border-radius:7px;background:rgba(255,255,255,.035);color:#c9bcaa;font:500 10px/1 var(--font-ui);letter-spacing:.02em;cursor:pointer;transition:border-color .15s,background .15s,color .15s;white-space:nowrap}.v-card-topbar-btn:hover{border-color:rgba(226,149,96,.48);background:rgba(218,112,44,.09);color:#f6d0af}.v-card-topbar-btn.is-active{border-color:rgba(226,149,96,.52);background:rgba(218,112,44,.16);color:#ffd9b8}.v-card-topbar-btn:focus-visible{outline:2px solid rgba(232,161,108,.72);outline-offset:2px}
 @media(max-width:760px){.v-card-head.v-card-topbar{padding:7px 12px;gap:7px}.v-card-topbar-main{gap:6px}.v-card-topbar-title{max-width:35vw;font-size:11.5px}.v-card-topbar-count{font-size:9px;padding-left:6px}.v-card-topbar-btn{height:26px;padding:0 8px}}
+/* Per-story custom background: image sits behind a dark readability veil inside the reading deck. */
+.v-card-deck.has-custom-bg{background-color:#101316;background-image:linear-gradient(180deg,rgba(10,14,18,.58) 0%,rgba(10,14,18,.72) 52%,rgba(8,11,15,.84) 100%),var(--story-bg);background-size:cover;background-position:center;background-repeat:no-repeat}
+.v-card-deck.has-custom-bg:before{opacity:.16}
+.v-bg-dialog{width:min(600px,100%)}
+.v-bg-dialog-body{display:flex;flex-direction:column;gap:11px;padding:16px 23px 18px;overflow:auto}
+.v-bg-preview{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:16/8.2;max-height:290px;overflow:hidden;border:1px solid rgba(255,235,215,.12);border-radius:13px;background:linear-gradient(145deg,#1b1c1f,#111418)}
+.v-bg-preview.has-image{background-color:#0e1216;background-image:linear-gradient(180deg,rgba(10,14,18,.38),rgba(8,11,15,.55)),var(--story-bg);background-size:cover;background-position:center;background-repeat:no-repeat}
+.v-bg-preview img{width:100%;height:100%;object-fit:cover;display:block;opacity:.82}
+.v-bg-empty{display:flex;flex-direction:column;align-items:center;gap:6px;color:#cbbba7;text-align:center}
+.v-bg-empty>span{display:grid;place-items:center;width:42px;height:42px;margin-bottom:2px;border:1px solid rgba(226,143,87,.32);border-radius:12px;background:rgba(218,112,44,.09);color:#e4ad7f;font-size:23px}
+.v-bg-empty strong{font-size:12px;font-weight:600;color:#f0dfca}.v-bg-empty small{font-size:10px;color:#928475}
+.v-bg-current{display:flex;align-items:baseline;gap:7px;flex-wrap:wrap;min-width:0;color:#a29383;font-size:9.5px}.v-bg-current strong{color:#eedfcd;font-weight:500;overflow-wrap:anywhere}.v-bg-current small{color:#817568}
+.v-bg-hint{margin:0;color:#9c8f80;font-size:10px;line-height:1.75}.v-bg-error{margin:0;padding:7px 9px;border:1px solid rgba(225,138,128,.28);border-radius:8px;background:rgba(160,73,63,.12);color:#f1b8af;font-size:10px;line-height:1.65}
+.v-bg-file{display:none}
+.v-bg-footer{display:flex;align-items:center;justify-content:flex-end;gap:8px;padding:13px 23px;border-top:1px solid rgba(255,235,215,.07);background:rgba(16,17,19,.27)}
+.v-bg-footer .v-card-dialog-hint{margin-right:auto}.v-bg-footer .v-card-ctl.is-danger{margin-right:0;border-color:rgba(225,138,128,.24);color:#e4b2a8}.v-bg-footer .v-card-ctl:disabled,.v-bg-footer .v-card-send:disabled{opacity:.5;cursor:wait}
 </style>
 
 <style>
@@ -524,7 +620,9 @@ html.v-plot-immersive #app .v-card-stage { grid-template-columns: minmax(0, 1fr)
 html.v-plot-immersive #app .v-card-aside { display: none !important; }
 html.v-plot-immersive #app .v-card-main { width: 100%; height: 100%; background: #13161a !important; }
 html.v-plot-immersive #app .v-card-head.v-card-topbar { background: #15181b !important; padding-left: clamp(14px, 3vw, 40px); padding-right: clamp(14px, 3vw, 40px); }
-html.v-plot-immersive #app .v-card-deck { padding: 20px clamp(18px, 6vw, 110px) 16px; background: #13161a !important; }
+html.v-plot-immersive #app .v-card-deck { padding: 20px clamp(18px, 6vw, 110px) 16px; }
+html.v-plot-immersive #app .v-card-deck:not(.has-custom-bg) { background: #13161a !important; }
+html.v-plot-immersive #app .v-card-stage:has(.has-custom-bg) .v-card-main { background: #101316 !important; }
 html.v-plot-immersive #app .v-card-deck .v-story-card { width: min(1040px, 100%) !important; }
 html.v-plot-immersive #app .v-card-composer { background: #111417 !important; padding-bottom: 12px; }
 html.v-plot-immersive #app .v-card-composer-inner,
