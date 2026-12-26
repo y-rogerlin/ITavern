@@ -328,7 +328,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <div class="v-card-stage" :class="{ 'is-replaying': replaying, 'is-immersive': immersive }" :data-immersive="immersive ? 'true' : 'false'">
+  <div class="v-card-stage" :class="{ 'is-replaying': replaying, 'is-immersive': immersive, 'has-custom-bg': storyBackground }" :style="storyBackgroundStyle" :data-immersive="immersive ? 'true' : 'false'">
     <aside class="v-card-aside">
       <div class="v-card-aside-head">
         <div class="v-card-aside-brand"><span>剧情</span><small>MULTI-MODEL · 单窗口推进</small></div>
@@ -377,7 +377,7 @@ onBeforeUnmount(() => {
           </div>
         </header>
 
-        <main class="v-card-deck" :class="{ 'has-custom-bg': storyBackground }" :style="storyBackgroundStyle" data-testid="story-deck">
+        <main class="v-card-deck" data-testid="story-deck">
           <div v-if="replaying" class="v-card-replay-note"><i></i>回放仅重放已经记录的 {{ show.replay.maxSeq }} 条内容，不调用模型，不改变任何角色或世界状态。</div>
           <article class="v-story-card" :class="{ 'is-streaming': isStreaming, 'is-opening': isOpening, 'is-breathing': status === 'running' && !isStreaming }" data-testid="story-card" aria-live="polite">
             <div class="v-story-ornament" aria-hidden="true"><span></span><b>◆</b><span></span></div>
@@ -594,9 +594,12 @@ onBeforeUnmount(() => {
 .v-card-topbar-main{display:flex;align-items:center;gap:9px;min-width:0;flex:1}.v-card-topbar-title{margin:0;min-width:0;max-width:44vw;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:#f2e7d7;font:600 12.5px/1.35 var(--font-ui);letter-spacing:.045em}.v-card-topbar .v-card-status{font-size:9px;padding:3px 7px;gap:5px}.v-card-topbar-count{color:#9d9183;font-size:10px;white-space:nowrap;padding-left:9px;border-left:1px solid rgba(255,235,215,.11)}
 .v-card-topbar-actions{display:flex;align-items:center;gap:6px;flex:none}.v-card-topbar-btn{height:26px;padding:0 10px;border:1px solid rgba(255,235,215,.14);border-radius:7px;background:rgba(255,255,255,.035);color:#c9bcaa;font:500 10px/1 var(--font-ui);letter-spacing:.02em;cursor:pointer;transition:border-color .15s,background .15s,color .15s;white-space:nowrap}.v-card-topbar-btn:hover{border-color:rgba(226,149,96,.48);background:rgba(218,112,44,.09);color:#f6d0af}.v-card-topbar-btn.is-active{border-color:rgba(226,149,96,.52);background:rgba(218,112,44,.16);color:#ffd9b8}.v-card-topbar-btn:focus-visible{outline:2px solid rgba(232,161,108,.72);outline-offset:2px}
 @media(max-width:760px){.v-card-head.v-card-topbar{padding:7px 12px;gap:7px}.v-card-topbar-main{gap:6px}.v-card-topbar-title{max-width:35vw;font-size:11.5px}.v-card-topbar-count{font-size:9px;padding-left:6px}.v-card-topbar-btn{height:26px;padding:0 8px}}
-/* Per-story custom background: image sits behind a dark readability veil inside the reading deck. */
-.v-card-deck.has-custom-bg{background-color:#101316;background-image:linear-gradient(180deg,rgba(10,14,18,.58) 0%,rgba(10,14,18,.72) 52%,rgba(8,11,15,.84) 100%),var(--story-bg);background-size:cover;background-position:center;background-repeat:no-repeat}
-.v-card-deck.has-custom-bg:before{opacity:.16}
+/* Per-story custom background: one continuous image covers the whole workspace from top bar through composer. */
+.v-card-stage.has-custom-bg{background-color:#0d1218;background-image:linear-gradient(180deg,rgba(9,13,20,.50) 0%,rgba(9,13,18,.62) 45%,rgba(7,10,15,.80) 100%),var(--story-bg);background-size:cover;background-position:center;background-repeat:no-repeat}
+.v-card-stage.has-custom-bg .v-card-head.v-card-topbar{background:linear-gradient(180deg,rgba(12,16,23,.72) 0%,rgba(11,15,21,.42) 100%);background-color:transparent;border-bottom-color:rgba(255,235,215,.09);-webkit-backdrop-filter:blur(9px) saturate(1.08);backdrop-filter:blur(9px) saturate(1.08)}
+.v-card-stage.has-custom-bg .v-card-deck{background:transparent}
+.v-card-stage.has-custom-bg .v-card-deck:before{opacity:.12}
+.v-card-stage.has-custom-bg .v-card-composer{background:linear-gradient(180deg,rgba(10,14,21,.46) 0%,rgba(8,11,16,.82) 100%);background-color:transparent;border-top-color:rgba(255,235,215,.09);-webkit-backdrop-filter:blur(12px) saturate(1.06);backdrop-filter:blur(12px) saturate(1.06)}
 .v-bg-dialog{width:min(600px,100%)}
 .v-bg-dialog-body{display:flex;flex-direction:column;gap:11px;padding:16px 23px 18px;overflow:auto}
 .v-bg-preview{position:relative;display:flex;align-items:center;justify-content:center;aspect-ratio:16/8.2;max-height:290px;overflow:hidden;border:1px solid rgba(255,235,215,.12);border-radius:13px;background:linear-gradient(145deg,#1b1c1f,#111418)}
@@ -616,15 +619,18 @@ onBeforeUnmount(() => {
 /* Unscoped on purpose: these ancestors live outside this component and must be hidden in immersive mode. */
 html.v-plot-immersive #ui-bg { display: none !important; }
 html.v-plot-immersive #app .topbar { display: none !important; }
-html.v-plot-immersive #app .v-card-stage { grid-template-columns: minmax(0, 1fr) !important; background: #111316 !important; }
+html.v-plot-immersive #app .v-card-stage { grid-template-columns: minmax(0, 1fr) !important; }
+html.v-plot-immersive #app .v-card-stage:not(.has-custom-bg) { background: #111316 !important; }
 html.v-plot-immersive #app .v-card-aside { display: none !important; }
-html.v-plot-immersive #app .v-card-main { width: 100%; height: 100%; background: #13161a !important; }
-html.v-plot-immersive #app .v-card-head.v-card-topbar { background: #15181b !important; padding-left: clamp(14px, 3vw, 40px); padding-right: clamp(14px, 3vw, 40px); }
+html.v-plot-immersive #app .v-card-main { width: 100%; height: 100%; }
+html.v-plot-immersive #app .v-card-stage:not(.has-custom-bg) .v-card-main { background: #13161a !important; }
+html.v-plot-immersive #app .v-card-head.v-card-topbar { padding-left: clamp(14px, 3vw, 40px); padding-right: clamp(14px, 3vw, 40px); }
+html.v-plot-immersive #app .v-card-stage:not(.has-custom-bg) .v-card-head.v-card-topbar { background: #15181b !important; }
 html.v-plot-immersive #app .v-card-deck { padding: 20px clamp(18px, 6vw, 110px) 16px; }
-html.v-plot-immersive #app .v-card-deck:not(.has-custom-bg) { background: #13161a !important; }
-html.v-plot-immersive #app .v-card-stage:has(.has-custom-bg) .v-card-main { background: #101316 !important; }
+html.v-plot-immersive #app .v-card-stage:not(.has-custom-bg) .v-card-deck { background: #13161a !important; }
 html.v-plot-immersive #app .v-card-deck .v-story-card { width: min(1040px, 100%) !important; }
-html.v-plot-immersive #app .v-card-composer { background: #111417 !important; padding-bottom: 12px; }
+html.v-plot-immersive #app .v-card-composer { padding-bottom: 12px; }
+html.v-plot-immersive #app .v-card-stage:not(.has-custom-bg) .v-card-composer { background: #111417 !important; }
 html.v-plot-immersive #app .v-card-composer-inner,
 html.v-plot-immersive #app .v-card-composer-tools { width: min(1040px, 100%) !important; }
 </style>
