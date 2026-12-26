@@ -164,3 +164,10 @@ npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不�
 - 提供范围极小的 `$`/`jQuery` show/hide 兼容与生成事件映射；官方设置抽屉及两开关可经桥持久化、刷新恢复；真实生成状态显示三个 SVG 动画点的 `.typing_indicator` 与文本，generation_ended/stopped/chat_id_changed 后移除，关闭任一开关抑制显示。
 - 限制：`t` 仅做插值，无 ST 本地化目录；isStreamingEnabled 缺省为 true；未运行真实 LLM，由真实宿主 store/tracker 生成事件驱动；不承诺其他扩展或更广 jQuery/模块。
 - 验证：ST 后端+安全审计 46/46；TypingIndicator 官方 E2E 10/10；此前 EmojiPicker 普通/认证版各8/8。
+
+## 14. 跨进程租约的真实验收与最终后端基线
+
+- 新增 `tools/audit-vector-multiprocess-test.py` / `npm run test:audit-vector-multiprocess`，用独立 Python OS 子进程和同一临时 SQLite 文件，通过注入文件时钟与短 TTL 验证，不改生产时钟后门。
+- 独立主控与专项各运行通过：并发领取由两个 PID 各得4个互斥任务、8个不同 token；A 持租约停顿时 B 不得抢；租约过期 B 重领后 A 的迟到成功/失败均 `stale=1` 不能覆写 B 向量；连续3个持租约进程在尝试上限被终止后，下一 worker 零上游调用将任务退休 failed，后续不再派发。
+- 此验收使用了受控文件时钟，不是墙钟压力测试，也不替代生产多实例部署建议；当前单实例仍应作为默认部署形态。
+- 在 StageHost 门面、发布者签名与两个 ST 官方扩展改动后，主控独立重跑完整后端组合 **132/132 通过**（74.2秒）。

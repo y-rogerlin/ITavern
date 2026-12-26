@@ -34,7 +34,8 @@
     "test:st-compat-official-typing": "node tools/st-compat-official-typing-test.mjs",
     "test:audit": "python -m unittest backend.test_audit_security backend.test_audit_stage",
     "test:audit-worldstate": "node tools/audit-worldstate-test.mjs",
-    "test:audit-chat-switch": "node tools/audit-chat-switch-test.mjs"
+    "test:audit-chat-switch": "node tools/audit-chat-switch-test.mjs",
+    "test:audit-vector-multiprocess": "python tools/audit-vector-multiprocess-test.py"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.2.0",
