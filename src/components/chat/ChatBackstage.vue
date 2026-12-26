@@ -5,6 +5,8 @@ import { useSessionStore } from '../../stores/session';
 import { useChatStore } from '../../stores/chat';
 import { useSettingsStore } from '../../stores/settings';
 import { useCatalogStore } from '../../stores/catalog';
+import { useChatMediaStore } from '../../stores/chatMedia';
+import { useToastStore } from '../../stores/toast';
 
 const props = defineProps<{ open: boolean }>();
 const emit = defineEmits<{ (e: 'close'): void }>();
@@ -12,6 +14,8 @@ const session = useSessionStore();
 const chat = useChatStore();
 const settings = useSettingsStore();
 const catalog = useCatalogStore();
+const mediaStore = useChatMediaStore();
+const toast = useToastStore();
 const tab = ref<'overview' | 'calls' | 'media' | 'automation'>('overview');
 const data = ref<any>(null);
 const loading = ref(false);
@@ -31,6 +35,11 @@ const contextPct = computed(() => {
 });
 const stats = computed<any>(() => data.value?.stats || {});
 const calls = computed<any[]>(() => data.value?.calls || []);
+const mediaJobs = computed<any[]>(() => data.value?.mediaJobs || []);
+const MEDIA_KINDS: Record<string, string> = { image: '生图', tts: '朗读', stt: '语音转写' };
+const MEDIA_STATUS: Record<string, string> = { pending: '等待中', generating: '生成中', ready: '已完成', failed: '失败', cancelled: '已取消' };
+async function retryMedia(job: any) { try { await mediaStore.retryJob(job.id); await refresh(); } catch (err) { toast.notify('重试失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
+async function cancelMedia(job: any) { try { await mediaStore.cancelJob(job.id); await refresh(); } catch (err) { toast.notify('取消失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
 const includedMessages = computed(() => Number(data.value?.messages?.included ?? context.value?.includedMessages ?? 0));
 const totalMessages = computed(() => Number(data.value?.messages?.total ?? active.value?.messageCount ?? 0));
 const ctxBlocks = computed<any[]>(() => Array.isArray(context.value?.blocks) ? context.value.blocks : []);
@@ -150,10 +159,17 @@ defineExpose({ refresh });
           </template>
 
           <template v-else-if="tab === 'media'">
-            <section class="v-chat-bs-placeholder" data-testid="backstage-media-placeholder">
-              <span class="v-chat-bs-placeholder-glyph">图</span><h3>媒体任务尚未启用</h3><p>生图、语音转文字与文字转语音将在阶段 B 接入真实模型运行时。本页将显示任务状态、来源消息、所用模型、耗时与重试次数，并提供重试、取消与查看结果。</p>
-              <div class="v-chat-bs-chips"><span>图片附件</span><span>STT 转写</span><span>TTS 朗读</span><span>异步任务</span></div>
-            </section>
+            <div class="v-chat-bs-statrow"><span>媒体任务 <strong>{{ mediaJobs.length }}</strong></span><span>已完成 <strong>{{ mediaJobs.filter(j => j.status === 'ready').length }}</strong></span><span>进行中 <strong>{{ mediaJobs.filter(j => ['pending','generating'].includes(j.status)).length }}</strong></span><span>失败 <strong>{{ mediaJobs.filter(j => j.status === 'failed').length }}</strong></span></div>
+            <div v-if="!mediaJobs.length" class="v-chat-bs-empty" data-testid="backstage-media-empty">这个会话还没有媒体任务。到输入栏上方点击「生图」「语音输入」或助手消息的「朗读」，任务会在后台异步执行并显示在这里。</div>
+            <template v-else><article v-for="job in mediaJobs" :key="job.id" class="v-chat-bs-call" :data-media-kind="job.kind" :data-media-status="job.status" :data-media-job-id="job.id">
+              <header><span class="v-chat-bs-call-mode">{{ MEDIA_KINDS[job.kind] || job.kind }}</span><span class="v-chat-bs-call-status" :class="job.status === 'ready' ? 'is-ok' : job.status === 'failed' ? 'is-error' : job.status === 'cancelled' ? 'is-cancelled' : 'is-running'">{{ MEDIA_STATUS[job.status] || job.status }}</span><time>{{ fmtClock(job.createdAt) }}</time></header>
+              <strong class="v-chat-bs-call-model">{{ job.model || '未知模型' }}<small v-if="job.configName"> · {{ job.configName }}</small></strong>
+              <div class="v-chat-bs-call-metrics"><span>尝试 <b>{{ job.attempts }}/{{ job.maxAttempts }}</b></span><span v-if="job.messageId">来源消息 <b>{{ job.messageId }}</b></span><span v-if="job.mime">格式 <b>{{ job.mime }}</b></span></div>
+              <p v-if="job.kind === 'image' && job.prompt" class="v-chat-bs-call-provider">描述：{{ job.prompt }}</p><p v-else-if="job.kind === 'stt' && job.transcript" class="v-chat-bs-call-provider">转写：{{ job.transcript }}</p><p v-else-if="job.kind === 'tts'" class="v-chat-bs-call-provider">{{ job.status === 'ready' ? '朗读音频已生成' : '文字转语音任务' }}</p>
+              <div v-if="job.error && job.status !== 'cancelled'" class="v-chat-bs-call-error">{{ job.error }}</div>
+              <div class="v-chat-bs-media-actions"><button v-if="['failed','cancelled'].includes(job.status)" type="button" data-action="media-retry" @click="retryMedia(job)">重试</button><button v-if="['pending','generating'].includes(job.status)" type="button" data-action="media-cancel" @click="cancelMedia(job)">取消</button><span v-if="job.status === 'ready' && job.contentUrl">附件只通过登录接口读取，不进入文本上下文</span></div>
+            </article></template>
+            <p class="v-chat-bs-note">任务由核心后台 worker 异步执行，失败自动重试至上限；重试/取消只影响该媒体任务，不修改文本消息或重放模型调用。刷新或重启后可恢复待处理任务。</p>
           </template>
 
           <template v-else>
@@ -163,7 +179,7 @@ defineExpose({ refresh });
             </section>
           </template>
         </div>
-        <footer class="v-chat-bs-foot"><span>只读观测 · 不修改模型、预算或聊天记录</span><button type="button" @click="refresh()">刷新数据</button></footer>
+        <footer class="v-chat-bs-foot"><span>只读观测 · 仅媒体任务支持重试或取消，不修改聊天正文</span><button type="button" @click="refresh()">刷新数据</button></footer>
       </aside>
     </div>
   </Teleport>
@@ -192,6 +208,7 @@ defineExpose({ refresh });
 .v-chat-bs-call{display:flex;flex-direction:column;gap:6px;padding:10px 11px;border:1px solid rgba(255,233,210,.075);border-radius:10px;background:linear-gradient(145deg,rgba(255,255,255,.036),rgba(255,255,255,.014))}.v-chat-bs-call[data-call-status="error"]{border-color:rgba(225,138,128,.25);background:linear-gradient(145deg,rgba(150,69,60,.11),rgba(255,255,255,.014))}.v-chat-bs-call[data-call-status="cancelled"]{border-color:rgba(225,184,120,.2)}
 .v-chat-bs-call header{display:flex;align-items:center;gap:6px;min-width:0}.v-chat-bs-call-mode{padding:1px 6px;border:1px solid rgba(226,143,87,.22);border-radius:5px;background:rgba(226,143,87,.09);color:#e6b485;font-size:9px}.v-chat-bs-call-status{padding:1px 6px;border-radius:999px;font-size:9px;border:1px solid rgba(255,233,210,.11);color:#b6a692}.v-chat-bs-call-status.is-ok{border-color:rgba(143,191,166,.25);background:rgba(143,191,166,.09);color:#a6ceb8}.v-chat-bs-call-status.is-error{border-color:rgba(225,138,128,.3);background:rgba(170,78,69,.13);color:#f0b4ac}.v-chat-bs-call-status.is-cancelled{border-color:rgba(225,184,120,.25);background:rgba(180,140,80,.09);color:#e4c590}.v-chat-bs-call-status.is-running{border-color:rgba(232,160,108,.35);color:#f4c697}.v-chat-bs-call header time{margin-left:auto;color:#8f8273;font:9px var(--font-mono)}
 .v-chat-bs-call-model{font-size:11.5px;color:#f0dfca;font-weight:600;overflow-wrap:anywhere}.v-chat-bs-call-model small{font-size:9.5px;font-weight:400;color:#a49584}.v-chat-bs-call-metrics{display:flex;flex-wrap:wrap;gap:4px 10px;color:#928474;font-size:9.5px}.v-chat-bs-call-metrics b{color:#d9c6ad;font:500 10px var(--font-mono)}.v-chat-bs-call-provider{margin:0;color:#968878;font-size:9px;line-height:1.6;overflow-wrap:anywhere}.v-chat-bs-call-error{margin:0;padding:6px 8px;border-left:2px solid rgba(225,138,128,.5);border-radius:0 6px 6px 0;background:rgba(140,63,55,.12);color:#e7b1a8;font-size:10px;line-height:1.65;overflow-wrap:anywhere}
+.v-chat-bs-media-actions{display:flex;align-items:center;gap:6px;font-size:9px;color:#968675}.v-chat-bs-media-actions button{padding:3px 9px;border:1px solid rgba(226,143,87,.28);border-radius:6px;background:rgba(218,112,44,.09);color:#e9ba90;font:500 9.5px var(--font-ui);cursor:pointer}.v-chat-bs-media-actions button:hover{border-color:rgba(232,160,108,.55);background:rgba(218,112,44,.16);color:#ffe1c6}
 .v-chat-bs-placeholder{display:flex;flex-direction:column;align-items:center;text-align:center;gap:8px;padding:32px 23px;border:1px dashed rgba(255,235,215,.14);border-radius:13px;background:rgba(255,255,255,.018)}.v-chat-bs-placeholder-glyph{display:grid;place-items:center;width:43px;height:43px;border:1px solid rgba(226,143,87,.3);border-radius:13px;background:rgba(218,112,44,.09);color:#e4ac79;font:500 18px/1 var(--font-serif)}.v-chat-bs-placeholder h3{margin:2px 0 0;color:#eddfcd;font-size:13px;font-weight:600}.v-chat-bs-placeholder p{margin:0;color:#a49686;font-size:10.5px;line-height:1.85;max-width:330px}.v-chat-bs-placeholder .v-chat-bs-chips{justify-content:center;margin-top:3px}
 .v-chat-bs-foot{flex:none;display:flex;align-items:center;justify-content:space-between;gap:9px;padding:10px 14px;border-top:1px solid rgba(255,231,208,.075);background:rgba(15,17,20,.4);color:#8f8171;font-size:9px}.v-chat-bs-foot button{padding:4px 9px;border:1px solid rgba(255,233,210,.13);border-radius:6px;background:rgba(255,255,255,.035);color:#d2b796;font-size:9.5px;cursor:pointer}.v-chat-bs-foot button:hover{border-color:rgba(232,160,108,.45);color:#ffe0c1}
 @keyframes vChatBsPulse{0%,100%{opacity:.45}50%{opacity:1}}

@@ -7,7 +7,7 @@ import { fileURLToPath } from 'node:url'; import { spawn } from 'node:child_proc
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((p) => fs.existsSync(p));
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
-const results = []; const failures = []; let backend = null; let upstream = null; let browser = null; let base = ''; let port = 0;
+const results = []; const failures = []; let backend = null; let upstream = null; let browser = null; let base = ''; let port = 0; let backendLog = [];
 const pageErrors = []; const consoleErrors = []; const upstreamRequests = [];
 const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lin-tavern-chat3a-')); const dataDir = path.join(tempDir, 'data'); const shots = path.join(ROOT, 'screenshots'); fs.mkdirSync(shots, { recursive: true });
 async function step(name, fn) { const t0 = Date.now(); try { await fn(); results.push({ name, ok: true }); console.log(`  ✓ ${name} (${Date.now() - t0}ms)`); } catch (err) { results.push({ name, ok: false }); failures.push(name + ': ' + (err?.message || err)); console.log(`  ✗ ${name} (${Date.now() - t0}ms)\n    ${String(err?.stack || err).split('\n').slice(0, 7).join('\n    ')}`); } }
@@ -18,6 +18,8 @@ async function api(pathname, opts = {}) { const res = await fetch(base.replace(/
 async function main() {
   console.log('\nITavern Phase A — immersive classic chat + read-only backstage (real backend, SQLite, mock upstream, Edge)');
   if (!EDGE) throw new Error('No Edge/Chromium executable');
+  const mediaRequests = []; const generatedImage = fs.readFileSync(path.join(ROOT, 'public', 'brand-yln.png'));
+  const pcm = Buffer.alloc(1600); const generatedAudio = Buffer.alloc(44 + pcm.length); generatedAudio.write('RIFF', 0); generatedAudio.writeUInt32LE(36 + pcm.length, 4); generatedAudio.write('WAVEfmt ', 8); generatedAudio.writeUInt32LE(16, 16); generatedAudio.writeUInt16LE(1, 20); generatedAudio.writeUInt16LE(1, 22); generatedAudio.writeUInt32LE(8000, 24); generatedAudio.writeUInt32LE(16000, 28); generatedAudio.writeUInt16LE(2, 32); generatedAudio.writeUInt16LE(16, 34); generatedAudio.write('data', 36); generatedAudio.writeUInt32LE(pcm.length, 40); pcm.copy(generatedAudio, 44);
   upstream = http.createServer((req, res) => { const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', async () => {
     if (req.method === 'POST' && req.url.endsWith('/chat/completions')) {
       let payload = {}; try { payload = JSON.parse(Buffer.concat(chunks).toString() || '{}'); } catch {} upstreamRequests.push({ at: Date.now(), payload });
@@ -25,11 +27,25 @@ async function main() {
       for (const piece of ['暮色里，', '铜灯亮了一下。']) { res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: piece } }] }) + '\n\n'); await sleep(90); }
       res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 40, completion_tokens: 15, total_tokens: 55 } }) + '\n\n'); res.write('data: [DONE]\n\n'); res.end(); return;
     }
+    const raw = Buffer.concat(chunks);
+    if (req.method === 'POST' && req.url.endsWith('/images/generations')) {
+      let payload = {}; try { payload = JSON.parse(raw.toString() || '{}'); } catch {} mediaRequests.push({ kind: 'image', payload }); await sleep(450);
+      const body = JSON.stringify({ data: [{ b64_json: generatedImage.toString('base64') }], usage: { total_tokens: 10 } }); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }); res.end(body); return;
+    }
+    if (req.method === 'POST' && req.url.endsWith('/audio/speech')) {
+      let payload = {}; try { payload = JSON.parse(raw.toString() || '{}'); } catch {} mediaRequests.push({ kind: 'tts', payload }); await sleep(180);
+      res.writeHead(200, { 'Content-Type': 'audio/wav', 'Content-Length': generatedAudio.length }); res.end(generatedAudio); return;
+    }
+    if (req.method === 'POST' && req.url.endsWith('/audio/transcriptions')) {
+      mediaRequests.push({ kind: 'stt', bytes: raw.length }); await sleep(180);
+      const body = JSON.stringify({ text: '这是语音转写的测试文本。', segments: [{ start: 0, end: 1.2, text: '这是语音转写的测试文本。' }] }); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }); res.end(body); return;
+    }
     res.writeHead(404); res.end('{}');
   }); });
   const uport = await new Promise((r) => upstream.listen(0, '127.0.0.1', () => r(upstream.address().port)));
   port = await freePort(); base = `http://127.0.0.1:${port}/`;
   backend = spawn(process.env.PYTHON || 'python', ['-m', 'backend.main', '--host', '127.0.0.1', '--port', String(port), '--data-dir', dataDir, '--site-dir', path.join(ROOT, 'dist')], { cwd: ROOT, env: { ...process.env, LIN_TAVERN_DATA_DIR: dataDir, LIN_TAVERN_AUTH_REQUIRED: '0', LIN_TAVERN_STAGE_MAINTENANCE: '0', PYTHONIOENCODING: 'utf-8' }, stdio: ['ignore', 'pipe', 'pipe'] });
+  backendLog = []; backend.stderr.on('data', (d) => backendLog.push(String(d))); backend.stdout.on('data', (d) => backendLog.push(String(d)));
   await waitUntil(async () => { const r = await fetch(base + 'api/health'); return r.ok && (await r.json()).ok; }, 15000, 100, 'backend health');
 
   // Real normalized tables, only test fixtures in a temporary data directory.
@@ -37,6 +53,12 @@ async function main() {
   const preset = await api('/api/presets', { method: 'POST', body: JSON.stringify({ name: '沉浸预设', kind: 'chat', params: { temperature: 0.65, max_tokens: 300 }, extraParams: {}, extraHeaders: {}, prompts: [] }) });
   const config = await api('/api/configs', { method: 'POST', body: JSON.stringify({ name: '沉浸对话配置', modelId: provider.id, presetId: preset.id }) });
   await api(`/api/configs/${config.id}/activate`, { method: 'POST', body: JSON.stringify({ connected: true }) });
+  const mediaConfigs = {};
+  for (const kind of ['image', 'tts', 'stt']) {
+    const m = await api('/api/providers', { method: 'POST', body: JSON.stringify({ name: '测试' + kind + '模型', template: 'openai-compatible', kind, baseUrl: `http://127.0.0.1:${uport}/v1`, apiKey: 'sk-media-secret', model: 'mock-' + kind, timeout: 20, proxy: '', defaults: {}, extraParams: {}, extraHeaders: {} }) });
+    const p = await api('/api/presets', { method: 'POST', body: JSON.stringify({ name: kind + '预设', kind, params: kind === 'tts' ? { voice: 'nova', response_format: 'mp3' } : {}, extraParams: {}, extraHeaders: {}, prompts: [] }) });
+    mediaConfigs[kind] = await api('/api/configs', { method: 'POST', body: JSON.stringify({ name: '对话' + kind + '配置', modelId: m.id, presetId: p.id }) });
+  }
   const char = await api('/api/characters', { method: 'POST', body: JSON.stringify({ id: 'phase-a-char', name: '暮色旅人', description: '站在旧港屋檐下的旅人。', firstMes: '雨还没停。', bookIds: [], tags: [] }) });
   const harborBg = { kind: 'harbor', background: 'harbor', dim: 0.62 };
   const s1 = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ charId: char.id, title: '第一篇沉浸对话', configId: config.id, appearance: harborBg }) });
@@ -81,7 +103,7 @@ async function main() {
     await page.screenshot({ path: path.join(shots, 'v3.0-chat-backstage.png') });
     await drawer.locator('[data-tab="calls"]').click(); await page.waitForSelector('.v-chat-bs-call'); assert.equal(await drawer.locator('.v-chat-bs-call').count(), 1);
     const callText = await drawer.locator('.v-chat-bs-call').innerText(); assert.ok(callText.includes('成功') && callText.includes('发送')); assert.ok(callText.includes('mock-immersive-3') && callText.includes('沉浸对话配置') && callText.includes('沉浸预设')); assert.ok(/tokens\s*55/.test(callText), 'call shows real total tokens: ' + callText); assert.ok(/输入\s*40/.test(callText), 'call shows prompt tokens'); assert.ok(/输出\s*15/.test(callText), 'call shows completion tokens'); assert.ok(/延迟\s*\d+(\.\d+)?(ms|s)/.test(callText)); assert.ok(/首 token\s*\d+(\.\d+)?(ms|s)/.test(callText)); assert.equal(await drawer.locator('.v-chat-bs-call-error').count(), 0);
-    await drawer.locator('[data-tab="media"]').click(); assert.ok((await drawer.locator('[data-testid="backstage-media-placeholder"]').innerText()).includes('阶段 B')); await drawer.locator('[data-tab="automation"]').click(); assert.ok((await drawer.locator('[data-testid="backstage-automation-placeholder"]').innerText()).includes('纯手动'));
+    await drawer.locator('[data-tab="media"]').click(); assert.ok((await drawer.locator('[data-testid="backstage-media-empty"]').innerText()).includes('还没有媒体任务')); await drawer.locator('[data-tab="automation"]').click(); assert.ok((await drawer.locator('[data-testid="backstage-automation-placeholder"]').innerText()).includes('纯手动'));
     await drawer.locator('button[title="刷新"]').click(); await sleep(150); assert.equal(upstreamRequests.length, requestsBefore, 'opening and refreshing backstage never invokes models'); assert.equal((await api(`/api/chat/backstage?sessionId=${s1.id}`)).stats.calls, 1);
     await page.keyboard.press('Escape'); await drawer.waitFor({ state: 'hidden' }); assert.equal(await page.locator('.v-chat-layout.is-fullscreen').count(), 1, 'Escape closes backstage before leaving fullscreen');
   });
@@ -104,7 +126,54 @@ async function main() {
     await page.keyboard.press('F2'); const inspector = page.locator('.v-inspector'); await inspector.waitFor({ state: 'visible' }); assert.ok((await inspector.innerText()).includes('估算总 tokens'), 'context inspector available again with windowed mode (F2)'); assert.equal(await page.locator('[data-testid="chat-backstage-toggle"]').isVisible(), true, 'backstage remains reachable in windowed mode');
     await page.locator('[data-testid="chat-fullscreen-toggle"]').click(); await page.waitForSelector('.v-chat-layout.is-fullscreen'); await page.waitForFunction(() => getComputedStyle(document.querySelector('.topbar')).display === 'none');
     const full = await page.locator('.v-chat-layout').evaluate((el) => { const r = el.getBoundingClientRect(); return { x: r.x, y: r.y, w: r.width, h: r.height, vw: innerWidth, vh: innerHeight }; }); assert.deepEqual(full, { x: 0, y: 0, w: full.vw, h: full.vh, vw: 1440, vh: 900 });
-    assert.deepEqual(pageErrors, []); assert.equal(consoleErrors.filter((e) => !e.includes('favicon')).length, 0, consoleErrors.join('\n'));
+  });
+
+  await step('B 媒体模型绑定：分别选择图像/TTS/STT具名配置，保存到核心 settings.chatMedia，不借用对话配置', async () => {
+    await page.locator('[data-action="media-bindings-toggle"]').click(); const panel = page.locator('[data-testid="chat-media-bindings"]'); await panel.waitFor({ state: 'visible' });
+    for (const kind of ['image', 'tts', 'stt']) {
+      const opts = await panel.locator(`select[data-binding="${kind}"] option`).allInnerTexts(); assert.ok(opts.some((t) => t.includes('对话' + kind + '配置'))); await panel.locator(`select[data-binding="${kind}"]`).selectOption(mediaConfigs[kind].id);
+    }
+    await panel.locator('[data-action="media-bindings-save"]').click(); await panel.waitFor({ state: 'hidden' });
+    const saved = await api('/api/settings'); assert.deepEqual(saved.chatMedia, { imageConfigId: mediaConfigs.image.id, ttsConfigId: mediaConfigs.tts.id, sttConfigId: mediaConfigs.stt.id });
+    assert.equal((await api('/api/chat/media/settings')).options.image[0].valid, true);
+  });
+
+  await step('B 显式生图：真实的图像配置异步生成附件，聊天输入不被阻塞，任务关联到当前助手消息，刷新仍在后台列表', async () => {
+    // Return to the first story-like chat fixture which already contains assistant replies from the Phase A send.
+    await page.locator('[data-testid="chat-conv-toggle"]').click(); const drawer = page.locator('.v-conv-sidebar.is-fullscreen-drawer'); await drawer.waitFor({ state: 'visible' }); await drawer.locator('.v-conv-row', { hasText: '第一篇沉浸对话' }).locator('.v-conv-select').click();
+    await waitUntil(async () => (await page.locator('.v-thread-sub').textContent()) === '第一篇沉浸对话', 5000, 60, 'switched back to chat with assistant'); await waitUntil(async () => (await page.locator('.v-message.role-assistant').count()) > 0, 5000, 60, 'assistant messages visible');
+    const textBefore = await page.locator('.v-messages-scroller').innerText(); const callsBefore = upstreamRequests.length;
+    await page.locator('[data-action="media-image-toggle"]').click(); await page.locator('[data-testid="chat-image-prompt"]').fill('暮色港口的铜灯，安静的氛围'); await page.locator('[data-testid="chat-image-submit"]').click();
+    const job = page.locator('.v-media-job[data-kind="image"]').first(); await job.waitFor({ state: 'visible' }); assert.ok(['pending', 'generating'].includes(await job.getAttribute('data-status')), 'image job starts asynchronously'); assert.equal(await page.locator('#composer-input').isDisabled(), false, 'main chat composer is not blocked by image generation');
+    await waitUntil(async () => (await job.getAttribute('data-status')) === 'ready', 10000, 80, 'image job ready'); assert.equal(upstreamRequests.length, callsBefore, 'explicit image does not invoke the chat model'); assert.equal(mediaRequests.filter((r) => r.kind === 'image').length, 1);
+    const img = job.locator('.v-media-job-preview img'); await img.waitFor({ state: 'visible' }); await waitUntil(async () => img.evaluate((el) => el.complete && el.naturalWidth > 0), 6000, 60, 'generated image decoded'); const src = await img.getAttribute('src'); assert.ok(src?.startsWith('/api/chat/media/') && src.endsWith('/content'));
+    const fetched = await fetch(new URL(src, base)); assert.equal(fetched.status, 200); assert.equal(fetched.headers.get('content-type'), 'image/png'); assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(generatedImage), 'stored image bytes equal upstream generated bytes');
+    const jobId = await job.getAttribute('data-job-id'); const stored = await api(`/api/chat/media/${jobId}`); assert.equal(stored.status, 'ready'); assert.equal(stored.kind, 'image'); assert.equal(stored.configId, mediaConfigs.image.id); assert.equal(stored.model, 'mock-image'); assert.ok(stored.messageId, 'image job is associated with the latest assistant message'); assert.ok((await page.locator('.v-messages-scroller').innerText()).startsWith(textBefore.slice(0, 15)));
+    await page.reload({ waitUntil: 'domcontentloaded' }); await page.waitForFunction(() => window.__itavern?.app?.loaded === true, null, { timeout: 16000 }); await page.waitForSelector('.v-chat-layout.is-fullscreen'); await waitUntil(async () => (await page.locator('.v-media-job[data-kind="image"][data-status="ready"]').count()) === 1, 10000, 90, 'image attachment restored after reload');
+    assert.equal(await page.locator('.v-conv-sidebar').count(), 0, 'reload returns to default fullscreen'); assert.equal(await page.locator('#composer-input').inputValue(), '', 'generated media is not injected into chat text or composer');
+  });
+
+  await step('B 显式朗读：在助手消息点击朗读，TTS 生成真实音频附件并保留来源消息，正文和模型上下文不变', async () => {
+    const assistant = page.locator('.v-message.role-assistant').first(); const msgId = await assistant.getAttribute('data-message-id'); const text = await assistant.innerText(); await assistant.locator('[data-action="message-speak"]').click();
+    const job = page.locator('.v-media-job[data-kind="tts"]').first(); await job.waitFor({ state: 'visible' }); await waitUntil(async () => (await job.getAttribute('data-status')) === 'ready', 10000, 80, 'TTS job ready');
+    const audio = job.locator('.v-media-job-preview audio'); await audio.waitFor({ state: 'visible' }); const src = await audio.getAttribute('src'); const fetched = await fetch(new URL(src, base)); assert.equal(fetched.status, 200); assert.equal(fetched.headers.get('content-type'), 'audio/wav'); assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(generatedAudio));
+    const stored = await api(`/api/chat/media/${await job.getAttribute('data-job-id')}`); assert.equal(stored.status, 'ready'); assert.equal(stored.configId, mediaConfigs.tts.id); assert.equal(stored.messageId, msgId); assert.equal(stored.model, 'mock-tts'); assert.equal(mediaRequests.find((r) => r.kind === 'tts').payload.input, '暮色里，铜灯亮了一下。'); assert.ok((await assistant.innerText()).includes(text.trim().split('\n')[0]), 'message text remains untouched');
+  });
+
+  await step('B 语音转文字：上传录音由 STT 后台转写，结果自动进入可编辑输入框但不自动发送，原录音可回放', async () => {
+    const audioInput = page.locator('[data-testid="chat-media-audio-file"]'); const voice = Buffer.from('FAKE-WEBM-VOICE-ATTACHMENT'); await audioInput.setInputFiles({ name: '我的语音.webm', mimeType: 'audio/webm', buffer: voice });
+    const job = page.locator('.v-media-job[data-kind="stt"]').first(); await job.waitFor({ state: 'visible' }); await waitUntil(async () => (await job.getAttribute('data-status')) === 'ready', 10000, 80, 'STT job ready');
+    await waitUntil(async () => (await page.locator('#composer-input').inputValue()).includes('这是语音转写的测试文本。'), 5000, 60, 'transcript inserted into editable composer'); assert.equal(upstreamRequests.length, 1, 'transcription alone never auto-sends or calls chat');
+    const stored = await api(`/api/chat/media/${await job.getAttribute('data-job-id')}`); assert.equal(stored.transcript, '这是语音转写的测试文本。'); assert.equal(stored.configId, mediaConfigs.stt.id); assert.equal(stored.messageId, null); assert.equal(mediaRequests.filter((r) => r.kind === 'stt').length, 1);
+    const response = await fetch(new URL(stored.contentUrl, base)); assert.equal(response.status, 200); assert.equal(response.headers.get('content-type'), 'audio/webm'); assert.ok(Buffer.from(await response.arrayBuffer()).equals(voice), 'original recording bytes are retained');
+    await page.locator('#composer-input').fill((await page.locator('#composer-input').inputValue()) + '（已人工修改）'); assert.equal(await page.locator('#composer-input').inputValue(), '这是语音转写的测试文本。（已人工修改）');
+  });
+
+  await step('B 对话后台媒体任务：概览真实任务、仅任务操作按钮，刷新读取不触发任何模型，页面零异常', async () => {
+    const before = mediaRequests.length; await page.locator('[data-testid="chat-backstage-toggle"]').click(); const drawer = page.locator('[data-testid="chat-backstage"]'); await drawer.waitFor({ state: 'visible' }); await drawer.locator('[data-tab="media"]').click(); await waitUntil(async () => (await drawer.locator('[data-media-job-id]').count()) === 3, 5000, 70, 'three media jobs in backstage');
+    const cards = drawer.locator('[data-media-job-id]'); const kinds = await cards.evaluateAll((els) => els.map((e) => e.getAttribute('data-media-kind'))); assert.ok(kinds.includes('image') && kinds.includes('tts') && kinds.includes('stt')); assert.equal(await drawer.locator('[data-media-status="ready"]').count(), 3); assert.equal(await drawer.locator('[data-action="media-retry"], [data-action="media-cancel"]').count(), 0, 'completed media jobs expose no retry/cancel action');
+    await page.screenshot({ path: path.join(shots, 'v3.0-chat-media-backstage.png') }); await drawer.locator('button[title="刷新"]').click(); await sleep(160); assert.equal(mediaRequests.length, before, 'reading backstage media never invokes models');
+    await page.keyboard.press('Escape'); await drawer.waitFor({ state: 'hidden' }); assert.deepEqual(pageErrors, []); assert.equal(consoleErrors.filter((e) => !e.includes('favicon')).length, 0, consoleErrors.join('\n'));
   });
 }
 
@@ -116,5 +185,5 @@ try { await main(); } catch (err) { failures.push('fatal: ' + (err?.stack || err
 }
 const passed = results.filter((r) => r.ok).length;
 console.log(`\n--- ITavern chat workspace Phase A browser E2E: ${passed}/${results.length} steps passed ---`);
-if (failures.length) { console.log('FAILURES:\n' + failures.join('\n')); process.exit(1); }
+if (failures.length) { console.log('FAILURES:\n' + failures.join('\n')); console.log('PAGE ERRORS:', pageErrors); console.log('CONSOLE ERRORS:', consoleErrors); console.log('BACKEND LOG TAIL:\n' + backendLog.join('').slice(-2500)); process.exit(1); }
 console.log('ALL CHAT WORKSPACE PHASE A STEPS PASSED');

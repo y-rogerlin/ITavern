@@ -4,12 +4,14 @@ import type { Message } from '../../types';
 import { useChatStore } from '../../stores/chat';
 import { useSessionStore } from '../../stores/session';
 import { useToastStore } from '../../stores/toast';
+import { useChatMediaStore } from '../../stores/chatMedia';
 import MessageContent from './MessageContent.vue';
 
 const props = defineProps<{ message: Message }>();
 const chat = useChatStore();
 const session = useSessionStore();
 const toast = useToastStore();
+const media = useChatMediaStore();
 const editing = ref(false);
 const editText = ref('');
 const confirmDelete = ref(false);
@@ -39,6 +41,12 @@ async function copy() {
 async function confirmRemove() {
   confirmDelete.value = false;
   await chat.deleteMessage(props.message.id);
+}
+async function speak() {
+  const text = activeText.value.trim();
+  if (!text || busy.value || isStreaming.value) return;
+  try { await media.submit({ kind: 'tts', messageId: props.message.id, text }); toast.notify('朗读任务已提交，音频会出现在输入栏上方'); }
+  catch (err) { toast.notify('朗读失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); }
 }
 </script>
 
@@ -76,6 +84,7 @@ async function confirmRemove() {
         <template v-if="isAssistant">
           <button class="v-text-btn" type="button" :disabled="busy" @click="chat.regenerateMessage(message.id)">重新生成</button>
           <button class="v-text-btn" type="button" :disabled="busy" @click="chat.continueMessage(message.id)">继续</button>
+          <button class="v-text-btn" type="button" data-action="message-speak" :disabled="busy || isStreaming || !activeText.trim()" @click="speak">朗读</button>
         </template>
         <button class="v-text-btn is-danger" type="button" :disabled="busy || isStreaming" @click="confirmDelete = true">删除</button>
       </div>
