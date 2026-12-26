@@ -3,6 +3,7 @@ import { computed, ref } from 'vue';
 import type { ContextData, Message, Session } from '../types';
 import { ApiError, post, streamChat } from '../services/api';
 import { cacheMessagesIfNotNewer } from '../composables/useChatPersistence';
+import { useChatMediaStore } from './chatMedia';
 import { useSessionStore } from './session';
 import { useSettingsStore } from './settings';
 import { useCatalogStore } from './catalog';
@@ -124,8 +125,22 @@ export const useChatStore = defineStore('chat', () => {
     const origin: GenerationOrigin = { sid: originSid, messages: session.messages, hasMore: session.hasMore, total: session.total, startedAt: Date.now() };
     let stopped = false;
     try {
+      let outboundMessages = ctx.messages;
+      if (mode === 'send') {
+        try {
+          const lastUser = [...ctx.messages].reverse().find((m) => m.role === 'user');
+          const plan = await post<any>('/api/chat/tools/plan', { sessionId: origin.sid, messageId: target.id, userText: lastUser?.content || '', recent: ctx.messages.slice(-7, -1) });
+          if (plan?.toolResults?.length) {
+            outboundMessages = [...ctx.messages, ...plan.toolResults];
+            if (plan.jobs?.length) { useToastStore().notify(`辅助规划已创建 ${plan.jobs.length} 个生图任务，图像将在后台异步生成`, { kind: 'ok' }); const media = useChatMediaStore(); await media.refresh(origin.sid, true).catch(() => {}); }
+          }
+          if (plan?.warning) useToastStore().notify('辅助规划：' + plan.warning, { kind: 'info', ms: 6500 });
+        } catch (err) {
+          useToastStore().notify('辅助规划暂不可用，已按普通纯文本继续：' + (err instanceof Error ? err.message : String(err)), { kind: 'info', ms: 5000 });
+        }
+      }
       // Send only the config reference at request time: model advanced defaults + preset overrides resolve live on the backend.
-      await streamChat({ configId: ctx.configId, messages: ctx.messages, sessionId: origin.sid, messageId: target.id, mode }, {
+      await streamChat({ configId: ctx.configId, messages: outboundMessages, sessionId: origin.sid, messageId: target.id, mode }, {
         onDelta: (delta) => appendCandidateDelta(target, delta),
         onUsage: (usage) => { target.usage = usage; },
         onReasoning: () => { /* reasoning can be surfaced later; display stays token-isolated */ },

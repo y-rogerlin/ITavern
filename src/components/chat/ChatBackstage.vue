@@ -36,6 +36,7 @@ const contextPct = computed(() => {
 const stats = computed<any>(() => data.value?.stats || {});
 const calls = computed<any[]>(() => data.value?.calls || []);
 const mediaJobs = computed<any[]>(() => data.value?.mediaJobs || []);
+const plannerName = computed(() => mediaStore.planners.find((p) => p.id === mediaStore.tools.plannerConfigId)?.name || '未选择有效规划配置');
 const MEDIA_KINDS: Record<string, string> = { image: '生图', tts: '朗读', stt: '语音转写' };
 const MEDIA_STATUS: Record<string, string> = { pending: '等待中', generating: '生成中', ready: '已完成', failed: '失败', cancelled: '已取消' };
 async function retryMedia(job: any) { try { await mediaStore.retryJob(job.id); await refresh(); } catch (err) { toast.notify('重试失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } }
@@ -45,7 +46,7 @@ const totalMessages = computed(() => Number(data.value?.messages?.total ?? activ
 const ctxBlocks = computed<any[]>(() => Array.isArray(context.value?.blocks) ? context.value.blocks : []);
 const memoryHits = computed<any[]>(() => Array.isArray(context.value?.memoryHits) ? context.value.memoryHits : []);
 const statusText = computed(() => chat.isStreaming ? '生成中' : settings.connected ? '就绪' : '未连接');
-const MODE_LABELS: Record<string, string> = { send: '发送', regenerate: '重新生成', continue: '续写', chat: '对话' };
+const MODE_LABELS: Record<string, string> = { send: '发送', regenerate: '重新生成', continue: '续写', chat: '对话', planner: '辅助规划' };
 const STATUS_LABELS: Record<string, string> = { ok: '成功', error: '失败', cancelled: '已取消', running: '进行中' };
 
 function fmtClock(value?: string | null) {
@@ -173,8 +174,14 @@ defineExpose({ refresh });
           </template>
 
           <template v-else>
-            <section class="v-chat-bs-placeholder" data-testid="backstage-automation-placeholder">
-              <span class="v-chat-bs-placeholder-glyph">规</span><h3>自动化策略尚未启用</h3><p>当前只有显式发送一条消息才调用主对话模型。自动配图、自动朗读、语音自动发送及工具调用预算将在 C、D 期实现，默认关闭并可随时暂停。</p>
+            <section v-if="mediaStore.tools.enabled" class="v-chat-bs-card" data-testid="backstage-automation-assisted">
+              <h3>辅助规划 · 已开启</h3>
+              <dl class="v-chat-bs-kv"><dt>规划模型</dt><dd>{{ plannerName }}</dd><dt>规划模式</dt><dd>用户发送消息前一次非流式结构化规划</dd><dt>允许动作</dt><dd>仅 image.generate，由宿主校验参数与预算后异步入队</dd><dt>预算</dt><dd>每回合最多 1 次规划、2 个工具动作、1 次生图</dd><dt>失败策略</dt><dd>拒绝恶意/非法动作；规划或生图配置失败时继续纯文本回复</dd></dl>
+              <p class="v-chat-bs-note">规划调用在「模型调用」中以“辅助规划”模式记账。自动朗读、自动配图与语音自动发送仍关闭；可在输入栏「媒体模型」中随时关闭。</p>
+              <div class="v-chat-bs-chips"><span>辅助规划：开启</span><span>自动 TTS/STT：关闭</span><span>后台读取：只读</span></div>
+            </section>
+            <section v-else class="v-chat-bs-placeholder" data-testid="backstage-automation-placeholder">
+              <span class="v-chat-bs-placeholder-glyph">规</span><h3>自动化策略尚未启用</h3><p>当前只有显式发送一条消息才调用主对话模型。可在输入栏上方「媒体模型」中选择规划文本模型并启用辅助生图规划；自动配图、自动朗读、语音自动发送将在 D 期实现，默认关闭。</p>
               <div class="v-chat-bs-chips"><span>当前：纯手动</span><span>后台读取：只读</span><span>无隐藏模型调用</span></div>
             </section>
           </template>

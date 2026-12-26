@@ -25,12 +25,14 @@ from backend.database.repo import Repo
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
 from backend.chat_media import ChatMediaError, ChatMediaManager
+from backend.chat_orchestrator import ChatToolOrchestrator
 from backend.security import redact_urls_in_text
 from backend.plugins import MAX_INSTALL_JSON_BYTES, MAX_PACKAGE_BYTES, PluginError, PluginManager, decode_base64_package
 from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, ST_VIRTUAL_MODULES, STCompatError, STCompatManager
 
 REPO = Repo(os.environ.get("LIN_TAVERN_DATA_DIR") or None)
 CHAT_MEDIA: ChatMediaManager | None = None
+CHAT_ORCHESTRATOR: ChatToolOrchestrator | None = None
 STAGE = None
 PLUGIN_MANAGER: PluginManager | None = None
 ST_COMPAT_MANAGER: STCompatManager | None = None
@@ -296,9 +298,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.8.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.9.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.8.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.9.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -331,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.8.0"
+                data["version"] = "2.9.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -526,7 +528,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/chat/media/settings":
                 cfg = REPO.get_settings().get("chatMedia") or {}
                 options = {kind: [{"id": c["id"], "name": c["name"], "kind": c.get("kind"), "valid": bool(c.get("valid"))} for c in REPO.list_configs() if c.get("kind") == kind and c.get("valid")] for kind in ("image", "tts", "stt")}
-                self._json(200, {"bindings": {kind: cfg.get(key) or None for kind, key in (("image", "imageConfigId"), ("tts", "ttsConfigId"), ("stt", "sttConfigId"))}, "options": options}); return
+                tools_cfg = REPO.get_settings().get("chatTools") or {}
+                planners = [{"id": c["id"], "name": c["name"], "valid": bool(c.get("valid"))} for c in REPO.list_configs() if c.get("kind") == "chat" and c.get("valid")]
+                self._json(200, {"bindings": {kind: cfg.get(key) or None for kind, key in (("image", "imageConfigId"), ("tts", "ttsConfigId"), ("stt", "sttConfigId"))}, "options": options, "tools": {"enabled": bool(tools_cfg.get("enabled")), "plannerConfigId": tools_cfg.get("plannerConfigId") or None, "limits": {"maxPlannerCallsPerTurn": int(tools_cfg.get("maxPlannerCallsPerTurn", 1)), "maxToolsPerTurn": int(tools_cfg.get("maxToolsPerTurn", 2)), "maxImageCallsPerTurn": int(tools_cfg.get("maxImageCallsPerTurn", 1))}}, "planners": planners}); return
             if path == "/api/chat/media":
                 if CHAT_MEDIA is None: self._error(503, "chat media manager is not available"); return
                 q = parse_qs(parsed.query); sid = (q.get("sessionId") or [""])[0]
@@ -579,6 +583,9 @@ class Handler(BaseHTTPRequestHandler):
         if path == "/api/import":
             data = self._json_body(32 * 1024 * 1024)
             self._json(200, REPO.import_state(data)); return
+        if path == "/api/chat/tools/plan":
+            if CHAT_ORCHESTRATOR is None: raise ValueError("chat tool orchestrator is not available")
+            self._json(200, CHAT_ORCHESTRATOR.plan(self._json_body(4 * 1024 * 1024))); return
         if path == "/api/chat/media":
             if CHAT_MEDIA is None: raise ChatMediaError("chat media manager is not available", 503)
             self._json(200, {"job": CHAT_MEDIA.create_job(self._json_body(40 * 1024 * 1024))}); return
@@ -1219,12 +1226,13 @@ class PluginHTTPServer(ThreadingHTTPServer):
 
 def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | None = None, data_dir: str | None = None, auth_enabled: bool | None = None,
                   plugins_dir: str | None = None, package_dir: str | None = None, tls_cert: str | None = None, tls_key: str | None = None):
-    global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER, CHAT_MEDIA
+    global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER, CHAT_MEDIA, CHAT_ORCHESTRATOR
     if data_dir:
         REPO = Repo(data_dir)
     REPO.init()
     CHAT_MEDIA = ChatMediaManager(REPO, start_worker=os.environ.get("LIN_TAVERN_CHAT_MEDIA_WORKER", "1") != "0")
     CHAT_MEDIA.start()
+    CHAT_ORCHESTRATOR = ChatToolOrchestrator(REPO, CHAT_MEDIA)
     if site_dir:
         SITE_DIR = pathlib.Path(site_dir).resolve()
     if auth_enabled is not None:
