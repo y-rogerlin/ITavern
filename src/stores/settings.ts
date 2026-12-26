@@ -128,11 +128,8 @@ export const useSettingsStore = defineStore('settings', () => {
   }
   // Legacy active provider mirrors the chat model of the active configuration; kept for old data & labels.
   const activeProvider = computed(() => providers.value.find((p) => p.id === activeProviderId.value) || null);
-  const connected = computed(() => {
-    if (activeConfig.value) return !!activeConfig.value.valid;
-    return connectionEnabled.value && !!activeProvider.value && !!activeProvider.value.model;
-  });
   const activeChatConfig = computed<ModelConfig | null>(() => activeConfigValid.value ? activeConfig.value : (chatConfigs.value.find((c) => c.isDefault && c.valid) || chatConfigs.value.find((c) => c.valid) || null));
+  const connected = computed(() => !!activeChatConfig.value);
   async function reloadProviders() { const res = await get<{ items: Provider[] }>('/api/providers'); providers.value = res.items; }
   async function reloadConfigs() {
     const res = await get<{ items: ModelConfig[]; activeConfigId?: string | null }>('/api/configs');

@@ -71,6 +71,7 @@ flowchart LR
 | S-07/09 | P2 | 旧导入 zTxt/CharX 解压上限；旧 README“明文/签名”与实际冲突 | 旧栈未改；说明校正：原生插件仅完整性哈希，ST ready 仅静态筛选，均非签名信任根 |
 | F6/F7/F8 | P2 | to_thread 不可强停、SSE 无服务端停用关闭哨兵/HEAD 流、路由删除语义与死代码 | 记录，不扩范围重构；保留 tick 幂等原子事务、先订阅再重放、回库补洞 |
 | 质量 P2 | P2 | 37 非测试 Python 模块/797 函数；核心热点 `build_context`327 行、`_run_tick`250 行、`do_GET`231 行；显式 any287（宿主89/舞台198）；宽泛 except+pass/continue 52 处（核心15/舞台37，部分为可选清理）；无 lint/格式脚本；Python 仅宽范围、Node 无 engines；原生 zip 版本曾落后 | 不机械拆文件。已统一插件版本2.0.1重建；其余列入按热点提取纯函数、逐步类型化、可观测错误与依赖锁定。`npm audit --registry=https://registry.npmjs.org` 0 漏洞仅时点证据，不等于供应链安全保证 |
+| P2-3 连接就绪单源 | P2 一致性 | 发送按钮用 settings.connected（失效 activeConfig 即 false），聊天守卫/顶栏却允许回退默认有效配置 | **批次2已修**：settings.connected 与 ChatComposer、chat.connectionPayload、顶栏标签统一使用 activeChatConfig；按钮、Enter、提示与实际请求同一判据 |
 
 ## 4. 测试覆盖与真实基线
 

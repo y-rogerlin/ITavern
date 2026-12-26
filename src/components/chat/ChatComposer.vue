@@ -7,7 +7,7 @@ const chat = useChatStore();
 const settings = useSettingsStore();
 const count = computed(() => chat.contextData?.total ?? 0);
 const windowSize = computed(() => chat.contextData?.window ?? 8192);
-const canSend = computed(() => !!chat.composer.trim() && !chat.isStreaming && settings.connected);
+const canSend = computed(() => !!chat.composer.trim() && !chat.isStreaming && !!settings.activeChatConfig);
 </script>
 
 <template>

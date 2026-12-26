@@ -44,7 +44,7 @@ const activeComponent = computed(() => {
   if (app.view === 'compat') return plugins.stEnabled.length ? StCompatWorkspace : ChatView;
   return views[app.view] || ChatView;
 });
-const connectedLabel = computed(() => settings.activeConfig?.valid ? settings.activeConfig.name : '未选对话配置');
+const connectedLabel = computed(() => settings.activeChatConfig?.name || '未选对话配置');
 function openConfig(tab: 'models' | 'presets' | 'configs') { app.configTab = tab; app.view = 'config'; }
 const importCount = computed(() => imports.rows.filter((r) => r.status === 'ready' || r.status === 'review' || r.status === 'error').length);
 

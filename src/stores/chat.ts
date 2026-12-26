@@ -69,7 +69,7 @@ export const useChatStore = defineStore('chat', () => {
   function connectionPayload() {
     const settings = useSettingsStore();
     // Classic chat only needs a saved, valid chat configuration. Effective params/headers are resolved server-side.
-    return settings.chatConfigs.some((c) => c.valid) || settings.activeConfigValid;
+    return !!settings.activeChatConfig;
   }
   function fail(message: string) {
     error.value = message;
