@@ -149,3 +149,10 @@ npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不�
 - 新增 `tools/st-compat-auth-official-test.mjs`：真实临时启用登录门，Edge 经 `/login` 登录后安装并运行固定提交的官方 EmojiPicker。8/8 通过：证明不透明沙箱的 bootstrap/官方入口/懒加载 chunk 请求服务端均无 Cookie 但仍返回200且 chunk 哈希匹配；未登录 API 401 JSON、不存在资源404 JSON；表情插入成功且零页面/控制台错误。测试只使用临时随机凭据与临时数据。
 - 经典综合 E2E `tools/vue-e2e-test.mjs` 已迁移到当前产品契约：**20/20 通过**（基线14/19）。五个旧失败均为过时断言：设置抽屉现为数据备份、可选舞台设置已迁出、嵌入配置激活不覆盖当前可用对话配置、默认导出为脱敏可移植状态；另新增真实点击发送、上游参数/上下文、流式回复与双方消息 SQLite 持久化检查。未发现这些失败对应产品回归。
 - 命令：`npm run test:st-compat-official-auth`、`npm test`。
+
+## 12. F1 边界小步收敛：显式 StageHost
+
+- 新增 `backend/stage_host.py`，PluginManager 激活舞台时不再传入整个核心 Repo，而只暴露舞台静态 AST 证实使用的 11 个业务操作与 `db_path`。
+- `backend/test_audit_stage_host.py` 扫描舞台源码，若再次访问未声明 `self.repo` 操作即失败；同时验证门面无导出数据库/账号/归档等任意核心能力。
+- 这是权限面收窄与漂移护栏，不是完整解耦完成：舞台仍与核心共库，并直接导入核心加密/脱敏/模型运行时等辅助模块。后续可将这些能力也迁为显式宿主服务。
+- 相关 `test_audit_stage_host + test_plugins + test_st_compat` 48/48 通过。

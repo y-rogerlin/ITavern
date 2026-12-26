@@ -34,6 +34,8 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Any
 
+from .stage_host import StageHost
+
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 PLUGIN_API_VERSION = 1
 STAGE_PLUGIN_ID = "stage"
@@ -740,7 +742,7 @@ class PluginManager:
             service_module = importlib.import_module("backend.stage.service")
             contracts_module = importlib.import_module("backend.stage.contracts")
             service_cls = getattr(service_module, backend["service"])
-            service = service_cls(self.repo)
+            service = service_cls(StageHost(self.repo))
             service.recover_on_startup()
             try:
                 if self.start_maintenance and os.environ.get("LIN_TAVERN_STAGE_MAINTENANCE", "1") != "0":
