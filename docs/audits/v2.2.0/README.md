@@ -52,7 +52,7 @@ flowchart LR
 | ID | 级别 | 证据/影响 | 本轮状态 |
 |---|---|---|---|
 | S-02 | P1 安全 | 核心 urllib 与 stage aiohttp 跟随跨源 3xx，携带 Bearer/自定义头；本机双端口已证明 | **已修**：全部禁止自动重定向，3xx 作为错误；跨端口陷阱回归覆盖两栈 |
-| S-01 | P1 安全信任 | 默认无认证 + Host 未限 + 原生插件自声明哈希，无签名信任根；DNS rebinding 可放大 | **部分修复**：无认证只接受回环 Host；非回环无认证部署、CSRF token、发布者签名仍为上线公网前必须评审项。生产已启认证，不声称完整修复 |
+| S-01 | P1 安全信任 | 默认无认证 + Host 未限 + 原生插件自声明哈希，无签名信任根；DNS rebinding 可放大 | **部分修复**：无认证只接受回环 Host；原生插件新装/升级已强制固定公钥验证 Ed25519 发布者签名，已装未签名 v2.0.1 兼容加载（见 [PLUGIN-SIGNING.md](../../PLUGIN-SIGNING.md)）。非回环无认证部署、CSRF token 仍为上线公网前必须评审项；生产已启认证，不声称完整修复 |
 | F2 | P1 数据一致 | 向量 outbox 后台线程/手动 API 并发重复调用、旧失败覆盖成功 | **已修单进程并加固 SQL 守卫**：同 DB 文件锁串行 process/update/reindex/retry；完成/失败仅允许预期尝试与未完成状态，陈旧结果不进计数。跨 OS 进程租约仍为后续 |
 | F3 | P1 恢复 | 媒体崩溃回收混用带时区 ISO 与 UTC 空格字符串，+08 旧任务永不回收 | **已修**：`julianday` 比较；2 小时前 +08 回收、新鲜任务不误回收有回归 |
 | F4 | P2 漂移 | stage `negative_prompt` 到核心生图被丢弃 | **已修**：snake_case 兼容，camelCase/默认优先级保留 |
@@ -68,7 +68,7 @@ flowchart LR
 | S-03/04/05 | P2 安全 | 启发式脱敏未覆盖 `key/sig`、URL userinfo；迁移/VACUUM 残影；Windows ACL/轮换原子性 | 保留并注明限制；当前按可信单管理员部署。下一轮采用安全白名单导出与统一清洗 |
 | S-06 | P2 安全 | 原生 TLS Secure Cookie、next 制表符开放跳转 | **已修**并回归，保留 env/反代兼容 |
 | S-08 | P2 安全授权 | ST 更新重装时把用户停用的扩展重新启用 | **已修**：已有记录继承 enabled，不兼容更新仍禁用 |
-| S-07/09 | P2 | 旧导入 zTxt/CharX 解压上限；旧 README“明文/签名”与实际冲突 | 旧栈未改；说明校正：原生插件仅完整性哈希，ST ready 仅静态筛选，均非签名信任根 |
+| S-07/09 | P2 | 旧导入 zTxt/CharX 解压上限；旧 README“明文/签名”与实际冲突 | 旧栈未改；原生插件新装/升级现已真实验 Ed25519 发布者签名，旧未签名安装仅兼容加载，说明见 [PLUGIN-SIGNING.md](../../PLUGIN-SIGNING.md)；ST ready 仍仅静态筛选，非签名信任根 |
 | F6/F7/F8 | P2 | to_thread 不可强停、SSE 无服务端停用关闭哨兵/HEAD 流、路由删除语义与死代码 | 记录，不扩范围重构；保留 tick 幂等原子事务、先订阅再重放、回库补洞 |
 | 质量 P2 | P2 | 37 非测试 Python 模块/797 函数；核心热点 `build_context`327 行、`_run_tick`250 行、`do_GET`231 行；显式 any287（宿主89/舞台198）；宽泛 except+pass/continue 52 处（核心15/舞台37，部分为可选清理）；无 lint/格式脚本；Python 仅宽范围、Node 无 engines；原生 zip 版本曾落后 | 不机械拆文件。已统一插件版本2.0.1重建；其余列入按热点提取纯函数、逐步类型化、可观测错误与依赖锁定。`npm audit --registry=https://registry.npmjs.org` 0 漏洞仅时点证据，不等于供应链安全保证 |
 | P2-3 连接就绪单源 | P2 一致性 | 发送按钮用 settings.connected（失效 activeConfig 即 false），聊天守卫/顶栏却允许回退默认有效配置 | **批次2已修**：settings.connected 与 ChatComposer、chat.connectionPayload、顶栏标签统一使用 activeChatConfig；按钮、Enter、提示与实际请求同一判据 |

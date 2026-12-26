@@ -106,8 +106,8 @@ class ArchiveForkCostTests(unittest.TestCase):
         # no API key / secret header value / credential key name in archive
         for forbidden in ("sk-chat-secret-XYZ", "super-secret-token-999", "Authorization", '"apiKey"', '"api_key"', "X-Custom-Token"):
             self.assertNotIn(forbidden, raw, f"archive leaked {forbidden}")
-        self.assertIn("visible-trace", raw, "non-secret custom header can stay for same-install restore")
-        self.assertEqual(bundle["config"]["resolvedRoutes"]["character"]["extraHeaders"].get("X-Trace"), "visible-trace"); self.assertNotIn("X-Custom-Token", bundle["config"]["resolvedRoutes"]["character"]["extraHeaders"])
+        self.assertNotIn("visible-trace", raw, "default archive redacts every custom header value")
+        self.assertEqual(bundle["config"]["resolvedRoutes"]["character"]["extraHeaders"], {})
         # tampering detected
         bad = copy.deepcopy(bundle); bad["title"] = "被篡改"; 
         with self.assertRaises(ArchiveError): self.service.import_archive(bad)

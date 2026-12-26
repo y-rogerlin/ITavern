@@ -157,6 +157,8 @@ CREATE TABLE IF NOT EXISTS stage_memory_jobs (
   attempts INTEGER NOT NULL DEFAULT 0,
   max_attempts INTEGER NOT NULL DEFAULT 3,
   last_error TEXT NOT NULL DEFAULT '',
+  lease_token TEXT,
+  lease_expires_at REAL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL,
   FOREIGN KEY (memory_id) REFERENCES stage_memories(id) ON DELETE CASCADE

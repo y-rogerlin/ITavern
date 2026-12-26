@@ -12,7 +12,7 @@ from pathlib import Path
 
 from .connection import connect, transaction, init_db, new_id, now_iso, DB_PATH as DEFAULT_DB_PATH
 from ..models.defaults import default_settings
-from ..security import SecretBox, SecretError, is_encrypted as _is_encrypted
+from ..security import REDACTED as _REDACTED, SecretBox, SecretError, is_encrypted as _is_encrypted, is_sensitive_key, redact_export_headers, redact_export_params, sanitize_url_credentials
 from ..services import model_runtime as mr
 from ..entity_kind import classify_world_entry, normalize_entity_kind
 
@@ -2268,51 +2268,30 @@ class Repo:
             }
 
     # ---------------- redacted export / import ----------------
-    REDACTED = "***"
+    REDACTED = _REDACTED
     EXPORT_SCHEMA = "itavern.state.v1"
-    _SENSITIVE_KEY_WORDS = {"token", "secret", "secrets", "password", "passwd", "pwd", "passphrase", "authorization", "authentication", "cookie", "cookies", "credential", "credentials", "signature", "bearer", "auth"}
-    _SENSITIVE_KEY_COMPACT = {"apikey", "accesskey", "secretkey", "privatekey", "clientsecret", "sessiontoken", "authtoken", "accesstoken", "refreshtoken", "idtoken", "proxyauthorization", "setcookie", "xapikey", "authorization"}
-    _SENSITIVE_KEY_SUFFIXES = ("apikey", "accesskey", "secretkey", "privatekey", "password", "passwd", "authorization", "cookie", "credential", "credentials", "token", "secret")
 
     @classmethod
     def _is_sensitive_param(cls, key) -> bool:
-        raw = str(key or "")
-        spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw)
-        words = [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
-        compact = "".join(words)
-        if compact in cls._SENSITIVE_KEY_COMPACT or compact.endswith(cls._SENSITIVE_KEY_SUFFIXES):
-            return True
-        return any(w in cls._SENSITIVE_KEY_WORDS for w in words)
+        return is_sensitive_key(key)
 
     @classmethod
     def _redact_secret_values(cls, value):
-        if isinstance(value, dict):
-            out = {}
-            for k, v in value.items():
-                if cls._is_sensitive_param(k) and v not in (None, "", {}, []):
-                    out[k] = cls.REDACTED
-                else:
-                    out[k] = cls._redact_secret_values(v)
-            return out
-        if isinstance(value, list):
-            return [cls._redact_secret_values(x) for x in value]
-        return copy.deepcopy(value)
+        return redact_export_params(value, redacted=cls.REDACTED)
 
     @classmethod
     def _redact_headers(cls, headers) -> dict:
-        if not isinstance(headers, dict):
-            return {}
-        return {str(k): (cls.REDACTED if v not in (None, "") else v) for k, v in headers.items()}
+        return redact_export_headers(headers, redacted=cls.REDACTED)
 
     @classmethod
     def _restore_secret_values(cls, incoming, existing):
-        """Redacted sensitive values become the existing local values (same id); unrecoverable placeholders are dropped."""
+        """Redacted values become the existing local values (same id); unrecoverable placeholders are dropped."""
         if not isinstance(incoming, dict):
             return copy.deepcopy(incoming)
         existing = existing if isinstance(existing, dict) else {}
         out = {}
         for k, v in incoming.items():
-            if v == cls.REDACTED and cls._is_sensitive_param(k):
+            if v == cls.REDACTED:
                 if k in existing and existing[k] not in (None, "", {}, []):
                     out[k] = copy.deepcopy(existing[k])
                 continue
@@ -2371,6 +2350,8 @@ class Repo:
             item = copy.deepcopy(p)
             if not include:
                 item["apiKey"] = ""
+                item["baseUrl"] = sanitize_url_credentials(item.get("baseUrl") or "")
+                item["proxy"] = sanitize_url_credentials(item.get("proxy") or "")
                 item["defaults"] = self._redact_secret_values(item.get("defaults") or {})
                 item["extraParams"] = self._redact_secret_values(item.get("extraParams") or {})
                 item["extraHeaders"] = self._redact_headers(item.get("extraHeaders") or {})

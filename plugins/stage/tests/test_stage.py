@@ -29,6 +29,7 @@ from backend.stage.contracts import (
 from backend.stage.gateway import normalize_usage
 from backend.stage.service import StageService
 from backend.stage.store import StageStore
+from tools.sign_plugin_package import generate_keypair, load_signing_key
 
 ROOT = pathlib.Path(__file__).resolve().parents[3]
 
@@ -310,6 +311,14 @@ class StageBackendTests(unittest.TestCase):
         cls.uport = cls.upstream.server_address[1]
         cls.uthread = threading.Thread(target=cls.upstream.serve_forever, daemon=True)
         cls.uthread.start()
+        # Use an ephemeral test publisher, never the release private key, for this integration package.
+        cls._previous_trusted_keys = os.environ.get("LIN_TAVERN_PLUGIN_TRUSTED_KEYS")
+        signing_dir = pathlib.Path(tempfile.mkdtemp(prefix="itavern-stage-signing-"))
+        cls._signing_dir = signing_dir
+        private_key_path = signing_dir / "publisher.pem"
+        trust_path = signing_dir / "trusted-publishers.json"
+        generate_keypair(private_key_path, trust_path, "stage-integration-test")
+        os.environ["LIN_TAVERN_PLUGIN_TRUSTED_KEYS"] = str(trust_path)
         cls.server = backend_main.create_server("127.0.0.1", 0, site_dir=str(ROOT / "dist"), data_dir=cls.tempdir, auth_enabled=False)
         # Core plugin activation replaces and later purges backend.stage.* in sys.modules. Keep the
         # test-collection-time module objects so modules imported after this class (archive, memory,
@@ -319,7 +328,7 @@ class StageBackendTests(unittest.TestCase):
         from tools.package_stage_plugin import build_stage_package_bytes
         with tempfile.TemporaryDirectory(prefix="itavern-stage-fe-") as frontend_dir:
             (pathlib.Path(frontend_dir) / "index.html").write_text("<!doctype html><html><body>stage backend test</body></html>", encoding="utf-8")
-            package_raw, _manifest = build_stage_package_bytes(frontend_dir=frontend_dir)
+            package_raw, _manifest = build_stage_package_bytes(frontend_dir=frontend_dir, signing_key=load_signing_key(private_key_path))
         cls.server.plugin_manager.install_package(package_raw)
         cls.port = cls.server.server_address[1]
         cls.thread = threading.Thread(target=cls.server.serve_forever, daemon=True)
@@ -338,6 +347,11 @@ class StageBackendTests(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
+        if cls._previous_trusted_keys is None:
+            os.environ.pop("LIN_TAVERN_PLUGIN_TRUSTED_KEYS", None)
+        else:
+            os.environ["LIN_TAVERN_PLUGIN_TRUSTED_KEYS"] = cls._previous_trusted_keys
+        shutil.rmtree(cls._signing_dir, ignore_errors=True)
         for c in cls.collectors:
             c.close()
         try:

@@ -1,10 +1,13 @@
-"""Plugin architecture tests: signed-hash zip validation, lifecycle HTTP API, static assets, CLI.
+"""Plugin architecture tests: integrity + publisher-signature zip validation, lifecycle HTTP API, static assets, CLI.
 
 Run: python -m unittest backend.test_plugins -v
-All state lives in temporary directories; production data is never touched.
+All state, including the throwaway test publisher key, lives in temporary directories; production
+data and the release signing key are never touched. Dedicated trust-boundary regressions live in
+backend.test_plugin_signing.
 """
 from __future__ import annotations
 
+import atexit
 import base64
 import contextlib
 import hashlib
@@ -23,11 +26,19 @@ import threading
 import unittest
 import warnings
 import zipfile
+from unittest import mock
 
 from backend import main as backend_main
 from backend.plugins import MAX_PACKAGE_BYTES, PluginError, decode_base64_package, validate_package
+from tools.sign_plugin_package import generate_keypair, load_signing_key, sign_plugin_manifest
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+_TEST_KEYS_DIR = pathlib.Path(tempfile.mkdtemp(prefix="itavern-plugin-test-keys-"))
+atexit.register(shutil.rmtree, _TEST_KEYS_DIR, True)
+_TEST_PRIVATE_KEY = _TEST_KEYS_DIR / "publisher-private.pem"
+_TEST_TRUST_FILE = _TEST_KEYS_DIR / "trusted-publishers.json"
+generate_keypair(_TEST_PRIVATE_KEY, _TEST_TRUST_FILE, "test-release")
+_TEST_SIGNING_KEY = load_signing_key(_TEST_PRIVATE_KEY)
 PLACEHOLDER_HTML = b"<!doctype html><html><body><div id=\"stage-test\">stage plugin frontend placeholder</div></body></html>"
 PLACEHOLDER_JS = b"window.__stagePluginTest = true;\n"
 DEMO_HTML = b"<!doctype html><html><body><h1>Demo frontend-only plugin</h1></body></html>"
@@ -70,7 +81,7 @@ def rewrite_zip(raw: bytes, replacements: dict[str, bytes] | None = None, additi
 def make_demo_zip(*, pid: str = "demo", version: str = "1.0.0", files: dict[str, bytes] | None = None,
                   manifest_change=None, hash_overrides: dict[str, str] | None = None,
                   extra_entries: list[tuple[str, bytes]] | None = None, include_frontend: bool = True,
-                  include_manifest: bool = True) -> bytes:
+                  include_manifest: bool = True, sign: bool = True, signing_key=None) -> bytes:
     files = dict(files if files is not None else {"frontend/index.html": DEMO_HTML, "frontend/assets/app.js": DEMO_JS})
     manifest = {
         "id": pid, "name": "Demo Plugin", "description": "frontend-only test plugin", "version": version,
@@ -85,6 +96,8 @@ def make_demo_zip(*, pid: str = "demo", version: str = "1.0.0", files: dict[str,
                 entry["sha256"] = hash_overrides[entry["path"]]
     if manifest_change:
         manifest_change(manifest)
+    if sign:
+        manifest = sign_plugin_manifest(manifest, _TEST_SIGNING_KEY if signing_key is None else signing_key)
     entries: list[tuple[str, bytes]] = []
     if include_manifest:
         entries.append(("plugin.json", (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")))
@@ -93,14 +106,17 @@ def make_demo_zip(*, pid: str = "demo", version: str = "1.0.0", files: dict[str,
     return build_zip(entries)
 
 
-def make_stage_package(source_dir: pathlib.Path | None = None) -> bytes:
+def make_stage_package(source_dir: pathlib.Path | None = None, *, signed: bool = True) -> bytes:
     from tools.package_stage_plugin import build_stage_package_bytes
     with tempfile.TemporaryDirectory(prefix="itavern-stage-fe-") as frontend:
         fe = pathlib.Path(frontend)
         (fe / "assets").mkdir()
         (fe / "index.html").write_bytes(PLACEHOLDER_HTML)
         (fe / "assets" / "app.js").write_bytes(PLACEHOLDER_JS)
-        raw, _manifest = build_stage_package_bytes(source_dir=source_dir or (ROOT / "plugins" / "stage"), frontend_dir=fe)
+        raw, _manifest = build_stage_package_bytes(
+            source_dir=source_dir or (ROOT / "plugins" / "stage"), frontend_dir=fe,
+            signing_key=_TEST_SIGNING_KEY if signed else None, allow_unsigned=not signed,
+        )
     return raw
 
 
@@ -153,6 +169,11 @@ def call(api: Api, method: str, path: str, body=None, **kwargs):
 
 
 class PackageValidationTests(unittest.TestCase):
+    def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"LIN_TAVERN_PLUGIN_TRUSTED_KEYS": str(_TEST_TRUST_FILE)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
     def test_valid_frontend_only_package(self):
         raw = make_demo_zip()
         package = validate_package(raw)
@@ -163,6 +184,7 @@ class PackageValidationTests(unittest.TestCase):
         self.assertEqual(set(package.files), {"frontend/index.html", "frontend/assets/app.js"})
         self.assertEqual(package.sha256, hashlib.sha256(raw).hexdigest())
         self.assertEqual(json.loads(package.manifest_bytes.decode("utf-8"))["id"], "demo")
+        self.assertEqual(len(base64.b64decode(package.manifest["signature"], validate=True)), 64)
 
     def test_real_stage_package_is_deterministic_and_complete(self):
         first = make_stage_package()
@@ -176,6 +198,7 @@ class PackageValidationTests(unittest.TestCase):
         self.assertEqual(manifest["capabilities"], ["stage"])
         self.assertEqual(manifest["backend"], {"path": "backend", "package": "stage", "module": "stage.service", "service": "StageService"})
         self.assertEqual(manifest["frontend"], {"path": "frontend", "entry": "index.html"})
+        self.assertEqual(len(base64.b64decode(manifest["signature"], validate=True)), 64)
         paths = set(package.files)
         for required in ("backend/stage/__init__.py", "backend/stage/service.py", "backend/stage/store.py", "backend/stage/show.py", "backend/stage/schema.sql", "frontend/index.html", "frontend/assets/app.js"):
             self.assertIn(required, paths)
@@ -279,6 +302,9 @@ class PluginHttpTests(unittest.TestCase):
         cls.demo_raw = make_demo_zip()
 
     def setUp(self):
+        patcher = mock.patch.dict(os.environ, {"LIN_TAVERN_PLUGIN_TRUSTED_KEYS": str(_TEST_TRUST_FILE)})
+        patcher.start()
+        self.addCleanup(patcher.stop)
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="itavern-plugin-test-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
         self.data = self.tmp / "data"

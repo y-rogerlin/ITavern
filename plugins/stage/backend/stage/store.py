@@ -64,6 +64,10 @@ class StageStore:
             for name, decl in (("memory_type", "TEXT NOT NULL DEFAULT 'fact'"), ("source_event_start", "INTEGER"), ("source_event_end", "INTEGER"), ("location_id", "TEXT"), ("source_tick", "INTEGER NOT NULL DEFAULT 0"), ("confidence", "REAL NOT NULL DEFAULT 1.0"), ("confirmed", "INTEGER NOT NULL DEFAULT 1"), ("status", "TEXT NOT NULL DEFAULT 'active'"), ("superseded_by", "TEXT"), ("known_by_json", "TEXT NOT NULL DEFAULT '[]'"), ("embedding_config_id", "TEXT"), ("embedding_dimensions", "INTEGER"), ("embedding_status", "TEXT NOT NULL DEFAULT 'pending'"), ("embedding_error", "TEXT NOT NULL DEFAULT ''"), ("embedding_updated_at", "TEXT"), ("embedding_attempts", "INTEGER NOT NULL DEFAULT 0"), ("recall_count", "INTEGER NOT NULL DEFAULT 0"), ("last_recalled_tick", "INTEGER"), ("origin_session_id", "TEXT"), ("origin_memory_id", "TEXT"), ("content_hash", "TEXT NOT NULL DEFAULT ''")):
                 if name not in mem_cols:
                     conn.execute(f"ALTER TABLE stage_memories ADD COLUMN {name} {decl}")
+            job_cols = {r[1] for r in conn.execute("PRAGMA table_info(stage_memory_jobs)").fetchall()}
+            for name, decl in (("lease_token", "TEXT"), ("lease_expires_at", "REAL")):
+                if name not in job_cols:
+                    conn.execute(f"ALTER TABLE stage_memory_jobs ADD COLUMN {name} {decl}")
             media_cols = {r[1] for r in conn.execute("PRAGMA table_info(stage_media_assets)").fetchall()}
             if "source_asset_id" not in media_cols:
                 conn.execute("ALTER TABLE stage_media_assets ADD COLUMN source_asset_id TEXT")

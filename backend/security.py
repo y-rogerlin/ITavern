@@ -13,12 +13,15 @@ from __future__ import annotations
 
 import base64
 import binascii
+import copy
 import hashlib
+import math
 import os
 import re
 import stat
 import threading
 from pathlib import Path
+from urllib.parse import unquote_plus, urlsplit, urlunsplit
 
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
@@ -327,3 +330,151 @@ def encrypt_text(value, context: str = "", *, data_dir: Path | str | None = None
 
 def decrypt_text(value, context: str = "", *, data_dir: Path | str | None = None):
     return SecretBox(data_dir).decrypt(value, context)
+
+
+# ---------------- redacted export helpers ----------------
+# Shared by core state export and the stage archive plugin. Default exports only keep values that
+# are provably non-secret (an explicit scalar allowlist); everything else in a free-form container
+# is replaced with a placeholder (core, restorable on import) or omitted (stage archive).
+
+REDACTED = "***"
+
+_SENSITIVE_KEY_WORDS = frozenset({"token", "secret", "secrets", "password", "passwd", "pwd", "passphrase", "authorization", "authentication", "cookie", "cookies", "credential", "credentials", "signature", "bearer", "auth"})
+_SENSITIVE_KEY_COMPACT = frozenset({"apikey", "accesskey", "secretkey", "privatekey", "clientsecret", "sessiontoken", "authtoken", "accesstoken", "refreshtoken", "idtoken", "proxyauthorization", "setcookie", "xapikey", "authorization"})
+_SENSITIVE_KEY_SUFFIXES = ("apikey", "accesskey", "secretkey", "privatekey", "password", "passwd", "authorization", "cookie", "credential", "credentials", "token", "secret")
+
+# Numeric sampling/decoding controls and harmless booleans that cannot carry a credential.
+_SAFE_EXPORT_PARAM_KEYS = frozenset({
+    "temperature", "top_p", "top_k", "top_a", "min_p", "typical_p", "tfs",
+    "max_tokens", "max_completion_tokens", "max_output_tokens", "max_new_tokens",
+    "context", "context_length", "n", "seed", "best_of",
+    "frequency_penalty", "presence_penalty", "repetition_penalty",
+    "dimensions", "top_n", "speed", "timeout", "logprobs", "top_logprobs",
+    "stream", "return_documents", "store", "echo",
+})
+
+_URL_SECRET_WORDS = frozenset({"token", "secret", "password", "passwd", "pwd", "passphrase", "authorization", "authentication", "auth", "cookie", "cookies", "credential", "credentials", "signature", "sig", "key", "apikey", "accesskey", "privatekey", "session", "sessionid", "bearer", "assertion", "jwt"})
+_URL_SECRET_COMPACT = frozenset({"apikey", "accesskey", "secretkey", "privatekey", "clientsecret", "sessiontoken", "authtoken", "accesstoken", "refreshtoken", "idtoken", "proxyauthorization", "setcookie", "xapikey", "authorization", "signature", "sig", "key"})
+_URL_SECRET_MARKERS = ("apikey", "accesskey", "secretkey", "privatekey", "clientsecret", "signature", "password", "passwd", "passphrase", "secret", "token", "credential", "authorization", "cookie", "session", "bearer")
+_URL_FIELDS = frozenset({"baseurl", "proxy", "url", "endpoint", "remoteurl", "uri"})
+
+
+def _split_key(key) -> tuple[list[str], str]:
+    raw = str(key or "")
+    spaced = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", raw)
+    words = [w for w in re.split(r"[^a-z0-9]+", spaced.lower()) if w]
+    return words, "".join(words)
+
+
+def is_sensitive_key(key) -> bool:
+    words, compact = _split_key(key)
+    if compact in _SENSITIVE_KEY_COMPACT or compact.endswith(_SENSITIVE_KEY_SUFFIXES):
+        return True
+    return any(w in _SENSITIVE_KEY_WORDS for w in words)
+
+
+def compact_key(key) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key or "").lower())
+
+
+def is_safe_export_param(key, value) -> bool:
+    """True only for an explicitly allowlisted numeric/boolean scalar (no strings, lists or maps)."""
+    if _normalize_param_key(key) not in _SAFE_EXPORT_PARAM_KEYS:
+        return False
+    if isinstance(value, bool):
+        return True
+    return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
+
+
+def redact_export_params(mapping, *, allowlist=_SAFE_EXPORT_PARAM_KEYS, drop: bool = False, redacted: str = REDACTED) -> dict:
+    """Sanitize a free-form parameter/env map: keep only allowlisted scalar values; redact or drop the rest."""
+    if not isinstance(mapping, dict):
+        return {}
+    out = {}
+    for key, value in mapping.items():
+        if value is None or value == "" or value == {} or value == []:
+            out[key] = copy.deepcopy(value)
+            continue
+        if _normalize_param_key(key) in allowlist and is_safe_export_param(key, value):
+            out[key] = copy.deepcopy(value)
+            continue
+        if not drop:
+            out[key] = redacted
+    return out
+
+
+def _normalize_param_key(key) -> str:
+    words, _compact = _split_key(key)
+    return "_".join(words)
+
+
+def redact_export_headers(headers, *, drop_sensitive: bool = False, drop: bool = False, redacted: str = REDACTED) -> dict:
+    """Redact every non-empty header value; optionally omit sensitive header names (archive) or all redacted entries."""
+    if not isinstance(headers, dict):
+        return {}
+    out = {}
+    for key, value in headers.items():
+        if drop_sensitive and (is_sensitive_key(key) or compact_key(key) in _SENSITIVE_KEY_COMPACT):
+            continue
+        if value is None or value == "" or value == {} or value == []:
+            out[str(key)] = copy.deepcopy(value)
+            continue
+        if not drop:
+            out[str(key)] = redacted
+    return out
+
+
+def is_sensitive_query_name(name) -> bool:
+    words, compact = _split_key(unquote_plus(str(name or "")))
+    if compact in _URL_SECRET_COMPACT or any(marker in compact for marker in _URL_SECRET_MARKERS):
+        return True
+    return any(w in _URL_SECRET_WORDS for w in words)
+
+
+def _redact_url_params(text: str) -> str:
+    if not text:
+        return text
+    pairs = []
+    for pair in text.split("&"):
+        name, sep, value = pair.partition("=")
+        if sep and value and is_sensitive_query_name(name):
+            pairs.append(f"{name}={REDACTED}")
+        else:
+            pairs.append(pair)
+    return "&".join(pairs)
+
+
+def sanitize_url_credentials(value):
+    """Strip URL userinfo and redact sensitive query/fragment parameter values; non-URLs pass through unchanged."""
+    if not isinstance(value, str) or not value:
+        return value
+    try:
+        probe = value
+        if "://" not in probe and "@" in probe.split("/", 1)[0]:
+            if not probe.startswith("//"):
+                probe = "//" + probe
+            added_slashes = not value.startswith("//")
+        else:
+            added_slashes = False
+        parts = urlsplit(probe)
+    except ValueError:
+        return REDACTED if ("@" in value or "?" in value or "&" in value) else value
+    netloc = parts.netloc
+    if "@" in netloc:
+        netloc = netloc.rsplit("@", 1)[1]
+    query = _redact_url_params(parts.query)
+    fragment = _redact_url_params(parts.fragment) if "=" in parts.fragment else parts.fragment
+    cleaned = urlunsplit((parts.scheme, netloc, parts.path, query, fragment))
+    if added_slashes and cleaned.startswith("//"):
+        cleaned = cleaned[2:]
+    return cleaned
+
+
+def redact_urls_in_text(text):
+    """Sanitize URL credentials embedded in a free-form string while leaving other text intact."""
+    if not isinstance(text, str) or not text:
+        return text
+    if text.startswith("data:") and ";base64," in text[:100]:
+        return text
+    pattern = re.compile(r"(?:[A-Za-z][A-Za-z0-9+.\-]*:)?//[^\s<>\"'`]+")
+    return pattern.sub(lambda match: sanitize_url_credentials(match.group(0)), text)

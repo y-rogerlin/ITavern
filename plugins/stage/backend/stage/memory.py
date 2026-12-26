@@ -14,6 +14,7 @@ import operator
 import re
 import struct
 import threading
+import time
 from contextlib import closing
 from pathlib import Path
 from typing import Any
@@ -29,6 +30,7 @@ DEFAULT_IMPORTANCE = {"fact": 0.5, "character_belief": 0.6, "speculation": 0.4, 
 HYBRID_WEIGHTS = {"semantic": 0.76, "keyword": 0.20, "importance": 0.03, "recency": 0.01}
 KEYWORD_WEIGHTS = {"semantic": 0.0, "keyword": 0.72, "importance": 0.18, "recency": 0.10}
 GRAPH_MAX_NEIGHBORS = 6
+EMBEDDING_LEASE_SECONDS = 300.0
 
 _EMBEDDING_LOCKS: dict[str, threading.Lock] = {}
 _EMBEDDING_LOCKS_GUARD = threading.Lock()
@@ -175,9 +177,12 @@ def derive_memories(base_world: dict[str, Any], events: list[dict[str, Any]]) ->
 
 
 class StageMemoryService:
-    def __init__(self, store, repo):
+    def __init__(self, store, repo, *, lease_seconds: float | None = None, clock=None):
         self.store = store; self.repo = repo; self.db_path = store.db_path
         self._embedding_process_lock = _embedding_lock_for_db(self.db_path)
+        self._lease_seconds = float(EMBEDDING_LEASE_SECONDS if lease_seconds is None else lease_seconds)
+        if self._lease_seconds <= 0: raise ValueError("lease_seconds must be positive")
+        self._clock = clock or time.time
         self._index_tasks: dict[str, Any] = {}
         try:
             with closing(connect(self.db_path)) as conn:
@@ -258,7 +263,7 @@ class StageMemoryService:
                     js = r["job_status"]
                     if js in ("pending", "retry", "failed"): continue
                     queued += 1
-                    conn.execute("INSERT INTO stage_memory_jobs(memory_id,session_id,status,attempts,max_attempts,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET status='pending',attempts=0,last_error='',updated_at=excluded.updated_at", (r["id"], sid, "pending", 0, 3, "", now, now))
+                    conn.execute("INSERT INTO stage_memory_jobs(memory_id,session_id,status,attempts,max_attempts,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET status='pending',attempts=0,last_error='',lease_token=NULL,lease_expires_at=NULL,updated_at=excluded.updated_at", (r["id"], sid, "pending", 0, 3, "", now, now))
                     conn.execute("UPDATE stage_memories SET embedding=NULL, embedding_model=NULL, embedding_config_id=NULL, embedding_dimensions=NULL, embedding_status='pending', embedding_error='', embedding_attempts=0 WHERE id=?", (r["id"],))
         return {"queued": queued, "paused": False}
 
@@ -375,7 +380,7 @@ class StageMemoryService:
                 conn.execute(f"UPDATE stage_memories SET {','.join(sets)} WHERE session_id=? AND id=?", (*args, sid, mid))
                 if "content" in data:
                     conn.execute("DELETE FROM stage_memories_fts WHERE memory_id=?", (mid,)); conn.execute("INSERT INTO stage_memories_fts(memory_id,content) VALUES(?,?)", (mid, str(data["content"]).strip()[:4000]))
-                    now = now_iso(); conn.execute("INSERT INTO stage_memory_jobs(memory_id,session_id,status,attempts,max_attempts,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET status='pending',attempts=0,last_error='',updated_at=excluded.updated_at", (mid, sid, "pending", 0, 3, "", now, now))
+                    now = now_iso(); conn.execute("INSERT INTO stage_memory_jobs(memory_id,session_id,status,attempts,max_attempts,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET status='pending',attempts=0,last_error='',lease_token=NULL,lease_expires_at=NULL,updated_at=excluded.updated_at", (mid, sid, "pending", 0, 3, "", now, now))
         return self.get_memory(sid, mid) or {}
 
     def retract_memory(self, sid: str, mid: str) -> dict[str, Any]:
@@ -386,34 +391,76 @@ class StageMemoryService:
         with self._embedding_process_lock:
             return self._process_pending_locked(sid, limit)
 
+    def _now_epoch(self) -> float:
+        return float(self._clock())
+
+    def _claim_batch(self, sid: str | None, limit: int, summary: dict[str, Any]) -> dict[tuple[str, str | None], list[dict[str, Any]]]:
+        """Atomically lease claimable jobs. BEGIN IMMEDIATE serializes workers across threads and processes."""
+        now = now_iso(); now_epoch = self._now_epoch(); expires_at = now_epoch + self._lease_seconds
+        groups: dict[tuple[str, str | None], list[dict[str, Any]]] = {}
+        with closing(connect(self.db_path)) as conn:
+            with transaction(conn):
+                sql = "SELECT j.memory_id, j.session_id, j.attempts, j.max_attempts, m.content, m.status AS memory_status, s.config_json FROM stage_memory_jobs j JOIN stage_memories m ON m.id=j.memory_id JOIN stage_sessions s ON s.id=j.session_id WHERE j.status IN ('pending','retry') AND (j.lease_token IS NULL OR j.lease_expires_at IS NULL OR j.lease_expires_at <= ?)"
+                args: list[Any] = [now_epoch]
+                if sid:
+                    sql += " AND j.session_id=?"; args.append(sid)
+                sql += " ORDER BY j.created_at, j.rowid LIMIT ?"; args.append(max(1, int(limit)))
+                rows = conn.execute(sql, tuple(args)).fetchall()
+                for r in rows:
+                    rsid = r["session_id"]
+                    if self._paused_conn(conn, rsid):
+                        summary["paused"] = True; continue
+                    summary["processed"] += 1
+                    mid = r["memory_id"]; old_attempts = int(r["attempts"] or 0); max_attempts = int(r["max_attempts"] or 3)
+                    free = "status IN ('pending','retry') AND attempts=? AND (lease_token IS NULL OR lease_expires_at IS NULL OR lease_expires_at <= ?)"
+                    if r["memory_status"] != "active":
+                        cur = conn.execute(f"UPDATE stage_memory_jobs SET status='skipped', last_error='memory not active', lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE memory_id=? AND {free} AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (now, mid, old_attempts, now_epoch, mid))
+                        if cur.rowcount == 1:
+                            conn.execute("UPDATE stage_memories SET embedding_status='skipped', embedding_error='memory not active', embedding_updated_at=? WHERE id=? AND embedding_status IN ('pending','retry')", (now, mid))
+                            summary["skipped"] += 1
+                        else:
+                            summary["stale"] += 1
+                        continue
+                    if old_attempts >= max_attempts:
+                        # An expired lease (or legacy row) already at its attempt limit is poison: retire it instead of redispatching forever.
+                        err = "嵌入租约过期且已达最大尝试次数"
+                        cur = conn.execute(f"UPDATE stage_memory_jobs SET status='failed', last_error=?, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE memory_id=? AND {free} AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (err, now, mid, old_attempts, now_epoch, mid))
+                        if cur.rowcount == 1:
+                            conn.execute("UPDATE stage_memories SET embedding_status='failed', embedding_error=?, embedding_attempts=?, embedding_updated_at=? WHERE id=? AND embedding_status IN ('pending','retry')", (err, old_attempts, now, mid))
+                            summary["failed"] += 1
+                        else:
+                            summary["stale"] += 1
+                        continue
+                    attempts = old_attempts + 1; token = new_id("lease")
+                    cur = conn.execute(f"UPDATE stage_memory_jobs SET attempts=?, lease_token=?, lease_expires_at=?, updated_at=? WHERE memory_id=? AND {free}", (attempts, token, expires_at, now, mid, old_attempts, now_epoch))
+                    if cur.rowcount != 1:
+                        summary["stale"] += 1; summary["processed"] = max(0, summary["processed"] - 1); continue
+                    conn.execute("UPDATE stage_memories SET embedding_attempts=? WHERE id=? AND embedding_status IN ('pending','retry')", (attempts, mid))
+                    item = {"memory_id": mid, "session_id": rsid, "attempts": attempts, "max_attempts": max_attempts, "content": r["content"], "memory_status": r["memory_status"], "config_json": r["config_json"], "lease_token": token, "lease_expires_at": expires_at}
+                    cfg = normalize_memory_config(_loads(r["config_json"], {}))
+                    groups.setdefault((rsid, cfg.get("embeddingConfigId")), []).append(item)
+        return groups
+
+    def _release_claims(self, items: list[dict[str, Any]]) -> None:
+        """Undo our own still-owned leases (pause path) so attempts are not consumed without a model result."""
+        now = now_iso()
+        with closing(connect(self.db_path)) as conn:
+            with transaction(conn):
+                for it in items:
+                    token = it.get("lease_token"); mid = it["memory_id"]; attempts = int(it["attempts"] or 0); prior = max(0, attempts - 1)
+                    cur = conn.execute("UPDATE stage_memory_jobs SET attempts=?, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE memory_id=? AND status IN ('pending','retry') AND attempts=? AND lease_token=?", (prior, now, mid, attempts, token))
+                    if cur.rowcount == 1:
+                        conn.execute("UPDATE stage_memories SET embedding_attempts=? WHERE id=? AND embedding_status IN ('pending','retry') AND embedding_attempts=?", (prior, mid, attempts))
+
     def _process_pending_locked(self, sid: str | None = None, limit: int = 16) -> dict[str, Any]:
-        now = now_iso(); summary = {"processed": 0, "done": 0, "skipped": 0, "retry": 0, "failed": 0, "stale": 0, "paused": False}
+        summary = {"processed": 0, "done": 0, "skipped": 0, "retry": 0, "failed": 0, "stale": 0, "paused": False}
         if sid and self.embedding_paused(sid):
             summary["paused"] = True
             return summary
-        with closing(connect(self.db_path)) as conn:
-            if sid:
-                rows = conn.execute("SELECT j.memory_id, j.session_id, j.attempts, j.max_attempts, m.content, m.status AS memory_status, s.config_json FROM stage_memory_jobs j JOIN stage_memories m ON m.id=j.memory_id JOIN stage_sessions s ON s.id=j.session_id WHERE j.session_id=? AND j.status IN ('pending','retry') ORDER BY j.created_at, j.rowid LIMIT ?", (sid, max(1, int(limit)))).fetchall()
-            else:
-                rows = conn.execute("SELECT j.memory_id, j.session_id, j.attempts, j.max_attempts, m.content, m.status AS memory_status, s.config_json FROM stage_memory_jobs j JOIN stage_memories m ON m.id=j.memory_id JOIN stage_sessions s ON s.id=j.session_id WHERE j.status IN ('pending','retry') ORDER BY j.created_at, j.rowid LIMIT ?", (max(1, int(limit)),)).fetchall()
-        groups: dict[tuple[str, str | None], list[Any]] = {}
-        for r in rows:
-            if self.embedding_paused(r["session_id"]):
-                summary["paused"] = True; continue
-            summary["processed"] += 1
-            if r["memory_status"] != "active":
-                with closing(connect(self.db_path)) as conn:
-                    with transaction(conn):
-                        cur = conn.execute("UPDATE stage_memory_jobs SET status='skipped', last_error='memory not active', updated_at=? WHERE memory_id=? AND status IN ('pending','retry') AND attempts=? AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (now, r["memory_id"], int(r["attempts"] or 0), r["memory_id"]))
-                        if cur.rowcount == 1:
-                            conn.execute("UPDATE stage_memories SET embedding_status='skipped', embedding_error='memory not active', embedding_updated_at=? WHERE id=? AND embedding_status IN ('pending','retry')", (now, r["memory_id"]))
-                if cur.rowcount == 1: summary["skipped"] += 1
-                else: summary["stale"] += 1
-                continue
-            cfg = normalize_memory_config(_loads(r["config_json"], {}))
-            groups.setdefault((r["session_id"], cfg.get("embeddingConfigId")), []).append(r)
+        groups = self._claim_batch(sid, limit, summary)
         for (session_id, config_id), items in groups.items():
             if self.embedding_paused(session_id):
+                self._release_claims(items)
                 summary["paused"] = True; summary["processed"] = max(0, summary["processed"] - len(items)); continue
             if not config_id:
                 result = self._fail_jobs(items, "未绑定嵌入配置，已退化关键词检索", permanent=True)
@@ -421,6 +468,7 @@ class StageMemoryService:
             texts = [str(it["content"]) for it in items]
             try:
                 if self.embedding_paused(session_id):
+                    self._release_claims(items)
                     summary["paused"] = True; summary["processed"] = max(0, summary["processed"] - len(items)); continue
                 out = mr.invoke_model(self.repo, str(config_id), "embedding", {"input": texts})
                 if not out.get("ok"):
@@ -440,17 +488,19 @@ class StageMemoryService:
                     elif len(emb) != dim: raise RuntimeError("同一批嵌入向量维度不一致")
                     parsed.append((item, [float(x) for x in emb]))
                 if self.embedding_paused(session_id):
+                    self._release_claims(items)
                     summary["paused"] = True; summary["processed"] = max(0, summary["processed"] - len(items)); continue
+                now = now_iso(); now_epoch = self._now_epoch()
                 with closing(connect(self.db_path)) as conn:
                     with transaction(conn):
                         for item, emb in parsed:
-                            expected = int(item["attempts"] or 0); attempts = expected + 1; mid = item["memory_id"]
-                            # Only the call that still owns the current attempt may complete the job and store its vector.
-                            cur = conn.execute("UPDATE stage_memory_jobs SET status='done', attempts=?, last_error='', updated_at=? WHERE memory_id=? AND status IN ('pending','retry') AND attempts=? AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (attempts, now, mid, expected, mid))
+                            attempts = int(item["attempts"]); token = item["lease_token"]; mid = item["memory_id"]
+                            # Only the worker still holding this exact, unexpired lease/attempt may complete the job and store its vector.
+                            cur = conn.execute("UPDATE stage_memory_jobs SET status='done', last_error='', lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE memory_id=? AND status IN ('pending','retry') AND attempts=? AND lease_token=? AND lease_expires_at IS NOT NULL AND lease_expires_at > ? AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (now, mid, attempts, token, now_epoch, mid))
                             if cur.rowcount != 1:
                                 summary["stale"] += 1; continue
                             blob = pack_vector(emb)
-                            conn.execute("UPDATE stage_memories SET embedding=?, embedding_model=?, embedding_config_id=?, embedding_dimensions=?, embedding_status='done', embedding_error='', embedding_updated_at=?, embedding_attempts=? WHERE id=? AND embedding_status IN ('pending','retry')", (blob, model_tag, str(config_id), len(emb), now, attempts, mid))
+                            conn.execute("UPDATE stage_memories SET embedding=?, embedding_model=?, embedding_config_id=?, embedding_dimensions=?, embedding_status='done', embedding_error='', embedding_updated_at=?, embedding_attempts=? WHERE id=? AND embedding_status IN ('pending','retry') AND embedding_attempts=?", (blob, model_tag, str(config_id), len(emb), now, attempts, mid, attempts))
                             summary["done"] += 1
             except Exception as exc:
                 result = self._fail_jobs(items, f"嵌入失败：{exc}"[:500], permanent=False)
@@ -458,22 +508,33 @@ class StageMemoryService:
         return summary
 
     def _fail_jobs(self, items: list[Any], error: str, *, permanent: bool) -> dict[str, int]:
-        now = now_iso(); retry = failed = skipped = stale = 0
+        now = now_iso(); now_epoch = self._now_epoch(); retry = failed = skipped = stale = 0
         with closing(connect(self.db_path)) as conn:
             with transaction(conn):
                 for it in items:
-                    expected = int(it["attempts"] or 0); attempts = expected + 1; max_attempts = int(it["max_attempts"] or 3); mid = it["memory_id"]
+                    token = it.get("lease_token") if isinstance(it, dict) else None
+                    max_attempts = int(it["max_attempts"] or 3); mid = it["memory_id"]
+                    if token:
+                        expected = int(it["attempts"] or 0); attempts = expected
+                    else:
+                        expected = int(it["attempts"] or 0); attempts = expected + 1
                     if permanent:
                         job_status = "skipped"; mem_status = "skipped"
                     elif attempts >= max_attempts:
                         job_status = "failed"; mem_status = "failed"
                     else:
                         job_status = "retry"; mem_status = "retry"
-                    # A late failure must never overwrite a job or memory that already completed (or moved to another attempt).
-                    cur = conn.execute("UPDATE stage_memory_jobs SET status=?, attempts=?, last_error=?, updated_at=? WHERE memory_id=? AND status IN ('pending','retry') AND attempts=? AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (job_status, attempts, error, now, mid, expected, mid))
+                    # A late failure must never overwrite a newer claim, a completed job, or a reset/re-queued job.
+                    if token:
+                        cur = conn.execute("UPDATE stage_memory_jobs SET status=?, attempts=?, last_error=?, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE memory_id=? AND status IN ('pending','retry') AND attempts=? AND lease_token=? AND lease_expires_at IS NOT NULL AND lease_expires_at > ? AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (job_status, attempts, error, now, mid, attempts, token, now_epoch, mid))
+                    else:
+                        cur = conn.execute("UPDATE stage_memory_jobs SET status=?, attempts=?, last_error=?, updated_at=? WHERE memory_id=? AND status IN ('pending','retry') AND attempts=? AND lease_token IS NULL AND EXISTS (SELECT 1 FROM stage_memories m WHERE m.id=? AND m.embedding_status IN ('pending','retry'))", (job_status, attempts, error, now, mid, expected, mid))
                     if cur.rowcount != 1:
                         stale += 1; continue
-                    conn.execute("UPDATE stage_memories SET embedding_status=?, embedding_error=?, embedding_attempts=?, embedding_updated_at=? WHERE id=? AND embedding_status IN ('pending','retry')", (mem_status, error, attempts, now, mid))
+                    if token:
+                        conn.execute("UPDATE stage_memories SET embedding_status=?, embedding_error=?, embedding_attempts=?, embedding_updated_at=? WHERE id=? AND embedding_status IN ('pending','retry') AND embedding_attempts=?", (mem_status, error, attempts, now, mid, attempts))
+                    else:
+                        conn.execute("UPDATE stage_memories SET embedding_status=?, embedding_error=?, embedding_attempts=?, embedding_updated_at=? WHERE id=? AND embedding_status IN ('pending','retry')", (mem_status, error, attempts, now, mid))
                     if job_status == "skipped": skipped += 1
                     elif job_status == "failed": failed += 1
                     else: retry += 1
@@ -493,7 +554,7 @@ class StageMemoryService:
             with transaction(conn):
                 for mid in ids:
                     conn.execute("UPDATE stage_memories SET embedding=NULL, embedding_model=NULL, embedding_config_id=NULL, embedding_dimensions=NULL, embedding_status='pending', embedding_error='', embedding_attempts=0 WHERE id=?", (mid,))
-                    conn.execute("INSERT INTO stage_memory_jobs(memory_id,session_id,status,attempts,max_attempts,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET status='pending',attempts=0,last_error='',updated_at=excluded.updated_at", (mid, sid, "pending", 0, 3, "", now, now))
+                    conn.execute("INSERT INTO stage_memory_jobs(memory_id,session_id,status,attempts,max_attempts,last_error,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?) ON CONFLICT(memory_id) DO UPDATE SET status='pending',attempts=0,last_error='',lease_token=NULL,lease_expires_at=NULL,updated_at=excluded.updated_at", (mid, sid, "pending", 0, 3, "", now, now))
         return {"reset": len(ids)}
 
     def retry_failed(self, sid: str) -> dict[str, Any]:
@@ -506,7 +567,7 @@ class StageMemoryService:
             rows = conn.execute("SELECT memory_id FROM stage_memory_jobs WHERE session_id=? AND status IN ('failed','retry','skipped')", (sid,)).fetchall()
             with transaction(conn):
                 for r in rows:
-                    conn.execute("UPDATE stage_memory_jobs SET status='pending', attempts=0, last_error='', updated_at=? WHERE memory_id=?", (now, r["memory_id"]))
+                    conn.execute("UPDATE stage_memory_jobs SET status='pending', attempts=0, last_error='', lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE memory_id=?", (now, r["memory_id"]))
                     conn.execute("UPDATE stage_memories SET embedding_status='pending', embedding_error='', embedding_attempts=0 WHERE id=?", (r["memory_id"],))
             return {"reset": len(rows)}
 

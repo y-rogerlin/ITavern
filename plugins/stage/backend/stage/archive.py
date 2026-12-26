@@ -12,10 +12,17 @@ from typing import Any
 
 from ..database.connection import connect, new_id, now_iso, transaction
 from ..database.repo import jdumps
+from ..security import compact_key, is_sensitive_key, redact_export_headers, redact_export_params, redact_urls_in_text, sanitize_url_credentials
 
 ARCHIVE_SCHEMA = "itavern.stage.archive.v1"
 MAX_ARCHIVE_ASSET_BYTES = 32 * 1024 * 1024
 _SECRET_KEYS = {"apikey", "api_key", "authorization", "x-api-key", "proxy-authorization", "cookie", "set-cookie"}
+_SECRET_KEYS_COMPACT = {compact_key(k) for k in _SECRET_KEYS}
+_PARAM_CONTAINERS = {"extraparams", "params", "defaults"}
+_HEADER_CONTAINERS = {"extraheaders", "headers"}
+_ENV_CONTAINERS = {"env", "envvars", "environmentvariables", "envmap"}
+_URL_KEYS = {"baseurl", "proxy", "url", "endpoint", "remoteurl", "uri"}
+_ERROR_KEYS = {"error", "errormessage", "error_message", "lasterror", "last_error"}
 
 
 class ArchiveError(ValueError):
@@ -53,15 +60,28 @@ def _digest(obj: Any) -> str:
 
 
 def _sanitize(obj: Any) -> Any:
-    """Recursively remove credential material from archived configuration/state. Extra header names containing secret tokens are dropped."""
+    """Recursively strip credential material from archived configuration/state.
+
+    Free-form parameter/header/env maps keep only allowlisted scalar parameters; secret-named keys
+    and every other custom value are omitted. URL fields lose userinfo and sensitive query values.
+    """
     if isinstance(obj, dict):
         out = {}
         for k, v in obj.items():
-            kl = str(k).lower()
-            if kl in _SECRET_KEYS:
+            ck = compact_key(k)
+            if ck in _SECRET_KEYS_COMPACT or is_sensitive_key(k):
                 continue
-            if kl in ("extraheaders", "headers") and isinstance(v, dict):
-                out[k] = {hk: hv for hk, hv in v.items() if not any(tok in str(hk).lower() for tok in ("auth", "key", "token", "secret", "cookie", "signature"))}
+            if ck in _PARAM_CONTAINERS and isinstance(v, dict):
+                out[k] = redact_export_params(v, drop=True)
+                continue
+            if ck in _HEADER_CONTAINERS and isinstance(v, dict):
+                out[k] = redact_export_headers(v, drop_sensitive=True, drop=True)
+                continue
+            if ck in _ENV_CONTAINERS and isinstance(v, dict):
+                out[k] = redact_export_params(v, allowlist=frozenset(), drop=True)
+                continue
+            if ck in _URL_KEYS and isinstance(v, str):
+                out[k] = sanitize_url_credentials(v)
                 continue
             out[k] = _sanitize(v)
         return out
@@ -69,6 +89,28 @@ def _sanitize(obj: Any) -> Any:
         return [_sanitize(x) for x in obj]
     if isinstance(obj, str) and obj.startswith("data:") and ";base64," in obj[:100]:
         return obj  # data URLs for appearance/memory images are content, not credentials
+    if isinstance(obj, str):
+        return redact_urls_in_text(obj)
+    return obj
+
+
+def _strip_error_text(obj: Any) -> Any:
+    """Error summaries may echo upstream bodies or proxy URLs; never export their free-form text."""
+    if isinstance(obj, dict):
+        out = {}
+        for k, v in obj.items():
+            if str(k).lower() in _ERROR_KEYS:
+                if isinstance(v, str):
+                    out[k] = ""
+                elif isinstance(v, (dict, list)):
+                    out[k] = "" if v else copy.deepcopy(v)
+                else:
+                    out[k] = v
+                continue
+            out[k] = _strip_error_text(v)
+        return out
+    if isinstance(obj, list):
+        return [_strip_error_text(x) for x in obj]
     return obj
 
 
@@ -149,6 +191,10 @@ def export_archive(store, sid: str) -> dict[str, Any]:
         if not isinstance(state.get("sim"), dict):
             raise ArchiveError("只有世界引擎会话支持导出演出归档")
         events = [store._event_row(r) for r in conn.execute("SELECT * FROM stage_events WHERE session_id=? ORDER BY seq", (sid,)).fetchall()]
+        for ev in events:
+            payload_in = ev.get("payload")
+            if ev.get("type") == "runtime.error" and isinstance(payload_in, dict) and isinstance(payload_in.get("message"), str):
+                payload_in["message"] = ""
         snap = conn.execute("SELECT * FROM stage_world_snapshots WHERE session_id=? ORDER BY state_version DESC LIMIT 1", (sid,)).fetchone()
         world = _loads(snap["state_json"], state["sim"]) if snap else state["sim"]
         mem_rows = conn.execute("SELECT * FROM stage_memories WHERE session_id=? ORDER BY rowid", (sid,)).fetchall()
@@ -162,6 +208,10 @@ def export_archive(store, sid: str) -> dict[str, Any]:
             memories.append(m)
         call_rows = conn.execute("SELECT * FROM stage_model_calls WHERE session_id=? ORDER BY created_at, rowid", (sid,)).fetchall()
         calls = [{k: r[k] for k in r.keys() if k not in ("session_id", "id")} for r in call_rows]
+        for c in calls:
+            c["error"] = ""
+            if c.get("status") not in ("ok", None):
+                c["response_excerpt"] = ""
         ticks = [dict(r) for r in conn.execute("SELECT tick_id,world_tick,base_version,status,commit_seq,created_at,committed_at FROM stage_ticks WHERE session_id=? ORDER BY created_at, rowid", (sid,)).fetchall()]
         media = []
         try:
@@ -171,13 +221,16 @@ def export_archive(store, sid: str) -> dict[str, Any]:
                 if r["data"]: d["dataBase64"] = base64.b64encode(r["data"]).decode("ascii")
                 if r["input_audio"]: d["inputAudioBase64"] = base64.b64encode(r["input_audio"]).decode("ascii")
                 if d["hasData"]: d["sourceAssetId"] = r["id"]
+                if isinstance(d.get("remote_url"), str):
+                    d["remote_url"] = sanitize_url_credentials(d["remote_url"])
                 media.append(d)
         except Exception:
             media = []
     wrapper = {k: copy.deepcopy(v) for k, v in state.items() if k in ("protocol", "status", "usage", "autoBeats", "beatCount", "show", "showCooldowns")}
-    wrapper["status"] = state.get("status"); wrapper["error"] = state.get("error") or ""
+    wrapper["status"] = state.get("status"); wrapper["error"] = ""
     config = _sanitize(_loads(sess["config_json"], {}))
     payload = {"schema": ARCHIVE_SCHEMA, "exportedAt": now_iso(), "source": {"sessionId": sid, "title": sess["title"], "sceneId": sess["scene_id"], "createdAt": sess["created_at"]}, "title": sess["title"], "config": config, "world": world, "events": events, "memories": memories, "calls": calls, "ticks": ticks, "media": media, "state": wrapper}
+    payload = _strip_error_text(payload)
     if _contains_secret(payload):
         raise ArchiveError("归档仍含凭据字段，已拒绝导出")
     return {**payload, "checksum": _digest(payload)}

@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
-"""Build the downloadable official Stage plugin zip (pure stdlib, deterministic output).
+"""Build the downloadable official Stage plugin zip (deterministic output with an Ed25519 signature).
 
 Usage (from the repository root):
+    $env:LIN_TAVERN_PLUGIN_SIGNING_KEY = "$HOME/.itavern-release/official-stage-ed25519.pem"
     python tools/package_stage_plugin.py
     python tools/package_stage_plugin.py --frontend-dir plugins/stage/frontend-dist --output plugin-packages/stage-2.0.1.itavern-plugin.zip
 
-The archive contains plugin.json (manifest with per-file sha256 hashes), backend/stage/** copied
-from plugins/stage/backend/stage, and frontend/** copied from the built frontend directory.
-Core backend code is never included; the frontend build must contain index.html.
+The archive contains plugin.json (manifest with per-file sha256 hashes and a publisher signature
+over the normalized manifest), backend/stage/** copied from plugins/stage/backend/stage, and
+frontend/** copied from the built frontend directory. Core backend code is never included; the
+frontend build must contain index.html. Packaging fails without LIN_TAVERN_PLUGIN_SIGNING_KEY;
+--unsigned-dev explicitly produces an unsigned development archive that release trust rejects.
 """
 from __future__ import annotations
 
@@ -23,6 +26,10 @@ import zipfile
 from typing import Any
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
+
+from tools.sign_plugin_package import SIGNING_KEY_ENV, SigningError, resolve_signing_key, sign_plugin_manifest
 DEFAULT_SOURCE_DIR = ROOT / "plugins" / "stage"
 DEFAULT_FRONTEND_DIR = DEFAULT_SOURCE_DIR / "frontend-dist"
 PLUGIN_ID = "stage"
@@ -104,9 +111,22 @@ def _write_zip(entries: dict[str, bytes]) -> bytes:
 
 
 def build_stage_package_bytes(source_dir: str | pathlib.Path = DEFAULT_SOURCE_DIR,
-                              frontend_dir: str | pathlib.Path = DEFAULT_FRONTEND_DIR) -> tuple[bytes, dict[str, Any]]:
+                              frontend_dir: str | pathlib.Path = DEFAULT_FRONTEND_DIR, *,
+                              signing_key: Any = None,
+                              allow_unsigned: bool = False) -> tuple[bytes, dict[str, Any]]:
+    key_path: Any = signing_key if signing_key is not None else (os.environ.get(SIGNING_KEY_ENV, "").strip() or None)
+    key: Any = None
+    if key_path is not None:
+        try:
+            key = resolve_signing_key(key_path)
+        except SigningError as exc:
+            raise PackageError(str(exc)) from exc
+    elif not allow_unsigned:
+        raise PackageError(f"{SIGNING_KEY_ENV} is not set; refusing to build an unsigned release package (use --unsigned-dev for an explicitly unsigned development build)")
     files = collect_stage_files(source_dir, frontend_dir)
     manifest = build_manifest(files)
+    if key is not None:
+        manifest = sign_plugin_manifest(manifest, key)
     manifest_bytes = (json.dumps(manifest, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
     entries = dict(files)
     entries["plugin.json"] = manifest_bytes
@@ -118,8 +138,10 @@ build_package_bytes = build_stage_package_bytes
 
 def package_stage_plugin(output: str | pathlib.Path = DEFAULT_OUTPUT,
                          source_dir: str | pathlib.Path = DEFAULT_SOURCE_DIR,
-                         frontend_dir: str | pathlib.Path = DEFAULT_FRONTEND_DIR) -> dict[str, Any]:
-    raw, manifest = build_stage_package_bytes(source_dir, frontend_dir)
+                         frontend_dir: str | pathlib.Path = DEFAULT_FRONTEND_DIR, *,
+                         signing_key: Any = None,
+                         allow_unsigned: bool = False) -> dict[str, Any]:
+    raw, manifest = build_stage_package_bytes(source_dir, frontend_dir, signing_key=signing_key, allow_unsigned=allow_unsigned)
     target = pathlib.Path(output).expanduser().resolve()
     target.parent.mkdir(parents=True, exist_ok=True)
     tmp = target.parent / f".{target.name}.{uuid.uuid4().hex}.tmp"
@@ -139,17 +161,19 @@ def package_stage_plugin(output: str | pathlib.Path = DEFAULT_OUTPUT,
         "size": len(raw),
         "sha256": hashlib.sha256(raw).hexdigest(),
         "files": len(manifest["files"]) + 1,
+        "signed": "signature" in manifest,
     }
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="Build the official Stage plugin zip (signed-hash manifest + backend + built frontend).")
+    parser = argparse.ArgumentParser(description="Build the official Stage plugin zip (Ed25519-signed manifest + backend + built frontend).")
     parser.add_argument("--output", default=str(DEFAULT_OUTPUT), help="output zip path (default: plugin-packages/stage-2.0.1.itavern-plugin.zip)")
     parser.add_argument("--source-dir", default=str(DEFAULT_SOURCE_DIR), help="plugin source root containing backend/stage (default: plugins/stage)")
     parser.add_argument("--frontend-dir", default=str(DEFAULT_FRONTEND_DIR), help="built frontend directory containing index.html (default: plugins/stage/frontend-dist)")
+    parser.add_argument("--unsigned-dev", action="store_true", help="explicitly allow an unsigned development archive (release installs reject it)")
     args = parser.parse_args(argv)
     try:
-        info = package_stage_plugin(output=args.output, source_dir=args.source_dir, frontend_dir=args.frontend_dir)
+        info = package_stage_plugin(output=args.output, source_dir=args.source_dir, frontend_dir=args.frontend_dir, allow_unsigned=args.unsigned_dev)
     except (PackageError, OSError) as exc:
         sys.stderr.write(f"package_stage_plugin: {exc}\n")
         return 2

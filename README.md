@@ -12,6 +12,8 @@
 >
 > **v2.0.0 插件化**：核心新装默认无剧情入口且 `/api/stage/*` 返回 `404 plugin_not_installed`；顶栏「插件」页提供官方包下载、上传 zip 或一键安装、启用/停用、两步卸载；停用/卸载保留SQLite业务数据。安装会校验归档路径、清单、哈希；后端代码以本机应用权限运行，只安装可信官方包。插件以同源 iframe `/plugin-assets/stage/index.html` 运行独立Vue构建；核心dist不含舞台组件。验证：security 17/17、plugins 14/14、core合计55/55、插件后端全量80/80、typecheck(host+plugin)、host/plugin build、真实浏览器插件生命周期烟测11/11、iframe卡片全流程11/11、群聊观察台10/10；插件后端全量 **80/80 OK**（同一进程串行，约211s）；已修正过时的全演员/预算/自动连拍断言。期间发现并修复真实缺陷：`maxAutoBeats` 在自动循环未生效；已重建并热部署插件包（新哈希见上），重装后线上 `show.py` SHA-256 `367a8fc6…`。并发运行两份测试会互相抢占 mock/临时资源，验收须串行。
 >
+> **原生插件发布者签名（2026-12-26，审计 S-01）**：所有新装、重装、升级的原生插件包现在必须带 `plugin.json.signature`，即对规范化清单（含全部文件 SHA-256/大小）的 Ed25519 分离签名，并由内置 `backend/plugin-trust.json` 的官方公钥或 `LIN_TAVERN_PLUGIN_TRUSTED_KEYS` 指定的固定公钥验证。未签名、自签、签名后改清单或文件均拒绝；缺失/损坏的信任配置对新安装失败关闭。**已安装的未签名 v2.0.1 不受影响，仍可启动、停用、启用**，但不能被新策略重装；仓库内的官方 ZIP 已用仓库外发布私钥重建为带签名包，最终源码若有变更或对外分发前须重新构建并更新校验和。发布工具默认拒绝无密钥打包，`--unsigned-dev` 仅用于明确标记的无签名开发包。密钥格式、签名字节、轮换与发布命令见 [docs/PLUGIN-SIGNING.md](docs/PLUGIN-SIGNING.md)。此为发布者来源校验，不替代认证/CSRF 或插件沙箱。
+>
 > 历史部署（2026-12-25 21:07 CST）：v1.7.0 已上线，健康返回 `1.7.0 / auth required`；停服备份 `<TAVERN_HOME>-backups/20261225-210701-v170-pre/` 校验通过，仅替换运行代码/构建/文档，未动数据目录。
 >
 > 当前状态（2026-12-25，v1.7.0）：**关系网 + 记忆向量图谱 + 真实向量优先混合检索**。后台「角色状态」默认显示可交互有向关系网：角色/玩家为节点，好感/信任/紧张/尊重为独立颜色与线宽的有向边，可按维度过滤、缩放，点击节点才展开位置、神情、状态、目标、忙碌、近期变化和关系数值。后台「记忆」默认显示向量图谱：配置真实 embedding 且有完成向量时按余弦相似度连边并投影坐标，缺失真实向量的节点单独标明且不伪造语义边；完全无可用真实向量时退回关键词共现图并明确标记「非向量图」。节点点击看记忆内容、来源、确认与向量状态。检索改为语义向量为主、关键词精确召回为辅的混合排序，可选重排保留；ACL可见性优先不变，无有效向量时降级关键词。后台嵌入队列自动补算活跃且未撤回的历史记忆（不阻塞正文、失败保留待重试），支持手动重建与暂停/继续；暂停不终止已在途调用但不消费后续任务、结果不落库。新增 `GET .../memory-graph` 与 `POST .../memories/embedding`。测试新增 `tools/group-chat-observation.mjs`：真实应用+临时SQLite+本地mock完成3轮群聊（2/2/3人部分选角），逐角色独立模型回复，生成离线可筛选回放的 `screenshots/group-chat-observation.html`。未配置真实嵌入模型的线上剧情只展示关键词辅助图，不自动产生真实模型调用费用。
@@ -281,6 +283,7 @@ dist/                          npm run build 产物（由后端静态服务）
 
 ## 已知边界与安全提醒
 
+- **原生插件签名不等于沙箱**：新装/升级验证固定发布公钥的 Ed25519 签名（见 [docs/PLUGIN-SIGNING.md](docs/PLUGIN-SIGNING.md)），但已安装的旧未签名包为兼容迁移仍可启动/启停，且不能追溯证明其来源。需要严格只运行签名包时，应卸载旧包（保留业务数据）后从可信源安装已签名版本。插件后端与同源 iframe 前端在启用后仍拥有应用同权限，签名只证明发布者来源，不限制代码能力，也不修复 S-01 的认证默认值/CSRF。
 - **公网部署记录（2026-12-24）**：经用户确认发布，现役版本 **v0.9.0**。  
   1. 16:42 CST 从旧单行状态后端切换到 v0.7：发布 `<TAVERN_HOME>`，数据 `<TAVERN_HOME>/data`（目录 700、DB 600，WAL），systemd 单元 `lin-tavern-v07.service`（active/enabled，`<LISTEN_ADDR>`，沿用 `<DEPLOYMENT_ROOT>/auth.json` 与旧 `login.html`）。旧 `<DEPLOYMENT_ROOT>` 原样保留、`lin-tavern-preview.service` inactive/disabled；初始冻结备份 `<TAVERN_HOME>-backups/20261224-164244/lin-tavern-old.tar.gz`。迁移自旧单行状态：6 角色 / 5 世界书 / 46 条目 / 1 预设 / 27 提示词 / 4 会话 / 8 消息 / 1 提供商 / 7 上传文件 / 35 归档脚本。  
   2. 17:27 CST 原地升级到 **v0.7.1**：停服期间完整备份线上 v0.7 数据与发布代码到 `<TAVERN_HOME>-backups/20261224-172729-v071-pre/`（`data.tar.gz`、`release-v070.tar.gz`、旧 unit、`SHA256SUMS`），仅替换 `backend/`、`dist/` 与文档，**线上数据目录未重置**；升级后核对经典计数仍为 6 角色 / 5 世界书 / 1 预设 / 4 会话 / 8 消息 / 1 提供商 / 7 文件，提供商 `DeepSeek · deepseek-chat`、预设 `Eva_DeepSeek_v1` 原样保留；服务 active/enabled，公网外部健康返回 `{"ok":true,"app":"itavern","version":"0.7.1","auth":"required"}`，`/login` 200、未登录 `/api/bootstrap` 401。升级前线上已手动开启演出模式（旧路由带 model/temperature/maxTokens/timeout 覆写、无 presetId）；新前端首次加载会由 `ensureStagePresetBindings()` 绑定默认预设并保存新结构，旧会话数据兼容保留。  

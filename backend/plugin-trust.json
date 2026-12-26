@@ -1,0 +1,10 @@
+{
+  "version": 1,
+  "keys": [
+    {
+      "id": "official-2026-12",
+      "algorithm": "Ed25519",
+      "publicKey": "MCowBQYDK2VwAyEAEykaYbw6hH7PoPFBiUk0xmDKJZOl9ytd0CDalaon7mo="
+    }
+  ]
+}

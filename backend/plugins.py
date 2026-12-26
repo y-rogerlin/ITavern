@@ -1,9 +1,13 @@
 """Plugin manager for optional ITavern plugins.
 
-The core distribution ships no stage runtime. Official stage packages are self-contained signed-hash
-zip archives installed under ``<plugins_dir>/<id>/<version>``; the stage backend is imported from
-there only while the plugin is installed and enabled. Core data (including stage SQLite tables) is
-never deleted by uninstall.
+The core distribution ships no stage runtime. Official stage packages are self-contained
+Ed25519-signed zip archives installed under ``<plugins_dir>/<id>/<version>``; the stage backend is
+imported from there only while the plugin is installed and enabled. Core data (including stage
+SQLite tables) is never deleted by uninstall.
+
+New installs and upgrades require a publisher signature from a pinned trusted public key. Already
+installed packages are activated from their recorded per-file hashes, so upgrading the core does not
+brick a legacy unsigned installation.
 """
 from __future__ import annotations
 
@@ -40,6 +44,13 @@ MAX_PACKAGE_ENTRIES = 500
 MAX_UNCOMPRESSED_BYTES = 160 * 1024 * 1024
 MAX_SINGLE_FILE_BYTES = 100 * 1024 * 1024
 MAX_MANIFEST_BYTES = 256 * 1024
+PLUGIN_SIGNATURE_SCHEME = "Ed25519"
+PLUGIN_SIGNATURE_BYTES = 64
+PLUGIN_SIGNATURE_CONTEXT = b"itavern-plugin-manifest-v1\n"
+PLUGIN_TRUST_VERSION = 1
+MAX_TRUSTED_KEYS = 32
+TRUSTED_KEYS_ENV = "LIN_TAVERN_PLUGIN_TRUSTED_KEYS"
+OFFICIAL_PLUGIN_TRUST_FILE = ROOT / "backend" / "plugin-trust.json"
 
 _ID_RE = re.compile(r"^[a-z][a-z0-9-]{0,39}$")
 _VERSION_RE = re.compile(r"^[0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?$")
@@ -173,6 +184,18 @@ def _validate_manifest(value: Any) -> dict[str, Any]:
     api_version = value.get("apiVersion")
     if isinstance(api_version, bool) or api_version != PLUGIN_API_VERSION:
         raise PluginError(f"unsupported plugin apiVersion (expected {PLUGIN_API_VERSION})", 400, "unsupported_api_version")
+    signature: str | None = None
+    if "signature" in value:
+        raw_signature = value["signature"]
+        if not isinstance(raw_signature, str) or len(raw_signature) > 128:
+            raise PluginError("plugin.json signature must be a base64 Ed25519 signature", 400, "invalid_signature")
+        try:
+            signature_bytes = base64.b64decode(raw_signature, validate=True)
+        except (binascii.Error, ValueError):
+            raise PluginError("plugin.json signature must be a base64 Ed25519 signature", 400, "invalid_signature")
+        if len(signature_bytes) != PLUGIN_SIGNATURE_BYTES or base64.b64encode(signature_bytes).decode("ascii") != raw_signature:
+            raise PluginError("plugin.json signature must be a base64 Ed25519 signature", 400, "invalid_signature")
+        signature = raw_signature
     raw_caps = value.get("capabilities", ["stage"] if pid == STAGE_PLUGIN_ID else [])
     if not isinstance(raw_caps, list) or len(raw_caps) > 20:
         raise PluginError("plugin.json capabilities is invalid", 400, "invalid_manifest")
@@ -219,11 +242,127 @@ def _validate_manifest(value: Any) -> dict[str, Any]:
         for rel in required:
             if rel.casefold() not in listed:
                 raise PluginError(f"manifest files are missing required entry: {rel}", 400, "invalid_manifest")
-    return {
+    manifest: dict[str, Any] = {
         "id": pid, "name": name, "description": description, "version": version,
         "apiVersion": PLUGIN_API_VERSION, "capabilities": capabilities,
         "backend": backend, "frontend": frontend, "files": files,
     }
+    if signature is not None:
+        manifest["signature"] = signature
+    return manifest
+
+
+def normalize_plugin_manifest(value: Any) -> dict[str, Any]:
+    """Validate a manifest and return the normalized fields covered by its signature."""
+    return _validate_manifest(value)
+
+
+def plugin_manifest_signature_payload(manifest: dict[str, Any]) -> bytes:
+    """Return the domain-separated canonical bytes signed by the publisher.
+
+    The signature covers every normalized manifest field (including all per-file SHA-256 hashes)
+    except ``signature`` itself. Raw JSON whitespace, key order and ignored extension fields are
+    not covered; runtime behavior only depends on the normalized fields.
+    """
+    unsigned = {key: item for key, item in manifest.items() if key != "signature"}
+    normalized = _validate_manifest(unsigned)
+    canonical = json.dumps(normalized, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False).encode("utf-8")
+    return PLUGIN_SIGNATURE_CONTEXT + canonical
+
+
+def _ed25519_types():
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except Exception as exc:
+        raise PluginError("Ed25519 plugin signature verification is unavailable; install the cryptography package", 500, "plugin_trust_unavailable") from exc
+    return InvalidSignature, serialization, Ed25519PublicKey
+
+
+def load_trusted_plugin_keys(source: str | os.PathLike[str] | None = None) -> tuple[Any, ...]:
+    """Load pinned Ed25519 public keys from a trust bundle.
+
+    ``source`` defaults to the LIN_TAVERN_PLUGIN_TRUSTED_KEYS file when that variable is non-empty,
+    otherwise to the built-in official trust bundle. Configuration errors fail closed.
+    """
+    if source is None:
+        configured = os.environ.get(TRUSTED_KEYS_ENV, "").strip()
+        path = pathlib.Path(configured).expanduser() if configured else OFFICIAL_PLUGIN_TRUST_FILE
+    else:
+        path = pathlib.Path(source).expanduser()
+    _invalid_sig, serialization, Ed25519PublicKey = _ed25519_types()
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise PluginError(f"trusted plugin signing keys are unavailable: {path}", 500, "plugin_trust_unavailable") from exc
+    except (ValueError, UnicodeError) as exc:
+        raise PluginError("trusted plugin signing key bundle is not valid JSON", 500, "invalid_plugin_trust_config") from exc
+    if not isinstance(payload, dict) or payload.get("version") != PLUGIN_TRUST_VERSION:
+        raise PluginError("trusted plugin signing key bundle has an unsupported format", 500, "invalid_plugin_trust_config")
+    raw_keys = payload.get("keys")
+    if not isinstance(raw_keys, list) or not raw_keys or len(raw_keys) > MAX_TRUSTED_KEYS:
+        raise PluginError("trusted plugin signing key bundle must contain 1 to 32 keys", 500, "invalid_plugin_trust_config")
+    keys: list[Any] = []
+    seen: set[str] = set()
+    for item in raw_keys:
+        if not isinstance(item, dict):
+            raise PluginError("trusted plugin signing key entry is invalid", 500, "invalid_plugin_trust_config")
+        key_id, algorithm, encoded = item.get("id"), item.get("algorithm"), item.get("publicKey")
+        if not isinstance(key_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,63}", key_id) or key_id in seen:
+            raise PluginError("trusted plugin signing key id is invalid or duplicated", 500, "invalid_plugin_trust_config")
+        if not isinstance(algorithm, str) or algorithm.casefold() != PLUGIN_SIGNATURE_SCHEME.casefold():
+            raise PluginError(f"trusted plugin key {key_id} must use {PLUGIN_SIGNATURE_SCHEME}", 500, "invalid_plugin_trust_config")
+        if not isinstance(encoded, str) or len(encoded) > 256:
+            raise PluginError(f"trusted plugin key {key_id} has an invalid publicKey", 500, "invalid_plugin_trust_config")
+        try:
+            der = base64.b64decode(encoded, validate=True)
+            public_key = serialization.load_der_public_key(der)
+        except Exception as exc:
+            raise PluginError(f"trusted plugin key {key_id} is not a valid public key", 500, "invalid_plugin_trust_config") from exc
+        if not isinstance(public_key, Ed25519PublicKey):
+            raise PluginError(f"trusted plugin key {key_id} is not an Ed25519 public key", 500, "invalid_plugin_trust_config")
+        seen.add(key_id)
+        keys.append(public_key)
+    return tuple(keys)
+
+
+def _resolve_trusted_plugin_keys(trusted_keys: Any) -> tuple[Any, ...]:
+    if trusted_keys is None:
+        return load_trusted_plugin_keys()
+    if isinstance(trusted_keys, (str, os.PathLike)):
+        return load_trusted_plugin_keys(trusted_keys)
+    _invalid_sig, _serialization, Ed25519PublicKey = _ed25519_types()
+    try:
+        keys = tuple(trusted_keys)
+    except TypeError as exc:
+        raise PluginError("trusted plugin keys must be a bundle path or Ed25519 public keys", 500, "invalid_plugin_trust_config") from exc
+    if not keys or any(not isinstance(key, Ed25519PublicKey) for key in keys):
+        raise PluginError("trusted plugin keys must be non-empty Ed25519 public keys", 500, "invalid_plugin_trust_config")
+    return keys
+
+
+def verify_manifest_signature(manifest: dict[str, Any], trusted_keys: Any = None) -> None:
+    """Require a valid publisher signature from the supplied or configured trusted keys."""
+    normalized = _validate_manifest(manifest)
+    encoded = normalized.get("signature")
+    if encoded is None:
+        raise PluginError("plugin package is unsigned; a trusted publisher signature is required", 400, "signature_required")
+    try:
+        signature = base64.b64decode(encoded, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise PluginError("plugin package has an invalid publisher signature encoding", 400, "invalid_signature") from exc
+    if len(signature) != PLUGIN_SIGNATURE_BYTES:
+        raise PluginError("plugin package has an invalid publisher signature length", 400, "invalid_signature")
+    payload = plugin_manifest_signature_payload(normalized)
+    InvalidSignature, _serialization, _Ed25519PublicKey = _ed25519_types()
+    for public_key in _resolve_trusted_plugin_keys(trusted_keys):
+        try:
+            public_key.verify(signature, payload)
+            return
+        except InvalidSignature:
+            continue
+    raise PluginError("plugin package signature is invalid or not from a trusted publisher key", 400, "untrusted_signature")
 
 
 def _read_zip_member(zf: zipfile.ZipFile, info: zipfile.ZipInfo, limit: int) -> bytes:
@@ -262,8 +401,13 @@ class Package:
     files: dict[str, bytes]
 
 
-def validate_package(raw: bytes) -> Package:
-    """Validate a signed-hash plugin zip completely in memory before anything touches disk."""
+def validate_package(raw: bytes, *, trusted_keys: Any = None) -> Package:
+    """Validate a publisher-signed plugin zip completely in memory before anything touches disk.
+
+    ``trusted_keys`` may be a trust-bundle path or an iterable of loaded Ed25519 public keys. When
+    omitted, the LIN_TAVERN_PLUGIN_TRUSTED_KEYS file or built-in official trust bundle is used.
+    Per-file integrity hashes are checked and the signature must verify against a trusted key.
+    """
     if not isinstance(raw, (bytes, bytearray)):
         raise PluginError("package must be bytes", 400, "invalid_package")
     raw = bytes(raw)
@@ -307,6 +451,7 @@ def validate_package(raw: bytes) -> Package:
             if "plugin.json" not in file_infos:
                 raise PluginError("package is missing plugin.json at its root", 400, "invalid_manifest")
             manifest, manifest_bytes = _read_zip_manifest(zf)
+            verify_manifest_signature(manifest, trusted_keys)
             manifest_paths = {entry["path"] for entry in manifest["files"]}
             archive_paths = set(file_infos) - {"plugin.json"}
             missing = sorted(archive_paths - manifest_paths)
@@ -383,8 +528,9 @@ def _version_key(version: str) -> tuple[Any, ...]:
 class PluginManager:
     def __init__(self, *, data_dir: str | pathlib.Path | None = None, plugins_dir: str | pathlib.Path | None = None,
                  package_dir: str | pathlib.Path | None = None, main_module: Any = None, server: Any = None, repo: Any = None,
-                 start_maintenance: bool = True):
+                 start_maintenance: bool = True, trusted_keys: Any = None):
         self._lock = threading.RLock()
+        self._trusted_keys = trusted_keys
         self.start_maintenance = bool(start_maintenance)
         if plugins_dir is None:
             env_plugins = os.environ.get("LIN_TAVERN_PLUGINS_DIR")
@@ -786,7 +932,7 @@ class PluginManager:
 
     # ---------- mutations ----------
     def install_package(self, raw: bytes) -> dict[str, Any]:
-        package = validate_package(raw)
+        package = validate_package(raw, trusted_keys=self._trusted_keys)
         manifest = package.manifest
         pid, version = manifest["id"], manifest["version"]
         with self._lock:
@@ -983,7 +1129,7 @@ def _cli(argv: list[str] | None = None) -> int:
         target.add_argument("--plugins-dir", default=os.environ.get("LIN_TAVERN_PLUGINS_DIR") or None, help="override the installed plugins directory")
         target.add_argument("--package-dir", default=os.environ.get("LIN_TAVERN_PLUGIN_PACKAGE_DIR") or None, help="override the catalog directory (default ./plugin-packages)")
 
-    p_install = sub.add_parser("install", help="validate, install and enable a plugin package; accepts a zip path or a catalog plugin id")
+    p_install = sub.add_parser("install", help="verify the publisher signature, then install and enable a plugin package; accepts a zip path or a catalog plugin id")
     p_install.add_argument("package")
     add_common(p_install)
     p_status = sub.add_parser("status", help="print installed plugins and available catalog packages")

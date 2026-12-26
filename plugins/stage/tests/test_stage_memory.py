@@ -9,9 +9,11 @@ import time
 import unittest
 from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from unittest.mock import patch
 
 from backend.database.repo import Repo
-from backend.database.connection import connect
+from backend.database.connection import connect, transaction
+from backend.services import model_runtime as mr
 from backend.stage.contracts import normalize_stage_config
 from backend.stage.engine import SimulationEngine
 from backend.stage.memory import StageMemoryService, unpack_vector
@@ -261,6 +263,116 @@ class MemorySubsystemTests(unittest.TestCase):
         traces = self.service.list_memories(sid)["traces"]; self.assertTrue(any(t["actorId"] == "a" for t in traces) and any(t["actorId"] == "b" for t in traces)); self.assertTrue(all(t["trace"].get("accessible", 0) >= 0 for t in traces))
         # all automatic canonical memories exist as fact, narration prose was not stored as hallucinated fact
         items = self.service.list_memories(sid)["items"]; auto = [m for m in items if m["originMemoryId"] == m["id"] and m["tick"] >= 0 and m["kind"] != "manual"]; self.assertTrue(any(" kämpfte" not in m["content"] for m in auto)); self.assertFalse(any("低语与雨声" in m["content"] for m in auto), "narrator prose must not be canonical memory source")
+
+    # ---------- cross-process outbox leases (two workers, separate connections, deterministic clock) ----------
+    def _lease_job(self, mid):
+        with closing(connect(self.store.db_path)) as conn:
+            return dict(conn.execute("SELECT status, attempts, lease_token, lease_expires_at, last_error FROM stage_memory_jobs WHERE memory_id=?", (mid,)).fetchone())
+
+    def _lease_vector(self, mid):
+        with closing(connect(self.store.db_path)) as conn:
+            row = conn.execute("SELECT embedding FROM stage_memories WHERE id=?", (mid,)).fetchone()
+        return unpack_vector(row["embedding"], 4) if row and row["embedding"] else None
+
+    def _run_two_workers(self, sid, mem, *, old_fails):
+        clock = {"now": 1000.0}
+        old_worker = StageMemoryService(self.store, self.repo, lease_seconds=30.0, clock=lambda: clock["now"])
+        new_worker = StageMemoryService(self.store, self.repo, lease_seconds=30.0, clock=lambda: clock["now"])
+        old_entered = threading.Event(); old_release = threading.Event(); new_entered = threading.Event(); new_release = threading.Event()
+        upstream = []
+
+        def fake_invoke(repo, config_id, kind, payload):
+            name = threading.current_thread().name
+            upstream.append((name, list(payload["input"])))
+            if name == "lease-old":
+                old_entered.set()
+                if not old_release.wait(5): raise RuntimeError("old worker release timed out")
+                if old_fails: raise RuntimeError("old upstream failure")
+                return {"ok": True, "model": "mock-embed", "vectors": [{"embedding": [1.0, 0.0, 0.0, 0.0]} for _ in payload["input"]]}
+            if name == "lease-new":
+                new_entered.set()
+                if not new_release.wait(5): raise RuntimeError("new worker release timed out")
+                return {"ok": True, "model": "mock-embed", "vectors": [{"embedding": [0.0, 1.0, 0.0, 0.0]} for _ in payload["input"]]}
+            raise AssertionError(f"unexpected worker thread {name}")
+
+        old_out = {}; new_out = {}; errors = []
+
+        def run(target, out):
+            try: out.update(target())
+            except BaseException as exc: errors.append(exc)
+
+        new_thread = None
+        with patch.object(mr, "invoke_model", side_effect=fake_invoke), patch.object(mr, "resolve_config_by_id", side_effect=lambda repo, cid: {"configId": cid, "model": "mock-embed"}):
+            old_thread = threading.Thread(target=run, args=(lambda: old_worker.process_pending(sid), old_out), name="lease-old", daemon=True)
+            old_thread.start()
+            try:
+                self.assertTrue(old_entered.wait(3), "old worker never claimed/called upstream")
+                claimed = self._lease_job(mem["id"])
+                token_a = claimed["lease_token"]
+                self.assertEqual((claimed["status"], claimed["attempts"], claimed["lease_expires_at"]), ("pending", 1, 1030.0))
+                self.assertTrue(token_a)
+                # Live lease: a second worker on a fresh connection (separate service instance, bypassing only the in-process lock that another OS process would not share) must not claim it.
+                before = new_worker._process_pending_locked(sid)
+                self.assertEqual((before["processed"], before["done"], before["stale"]), (0, 0, 0))
+                self.assertEqual([u[0] for u in upstream], ["lease-old"], "live lease blocks duplicate upstream call")
+                self.assertEqual(self._lease_job(mem["id"])["lease_token"], token_a)
+                clock["now"] = 1031.0
+                new_thread = threading.Thread(target=run, args=(lambda: new_worker._process_pending_locked(sid), new_out), name="lease-new", daemon=True)
+                new_thread.start()
+                self.assertTrue(new_entered.wait(3), "new worker never reclaimed the expired lease")
+                reclaimed = self._lease_job(mem["id"])
+                token_b = reclaimed["lease_token"]
+                self.assertNotEqual(token_b, token_a, "reclaim must mint a fresh fencing token")
+                self.assertEqual((reclaimed["status"], reclaimed["attempts"], reclaimed["lease_token"], reclaimed["lease_expires_at"]), ("pending", 2, token_b, 1061.0))
+                rec = self.memory.get_memory(sid, mem["id"]); self.assertEqual((rec["embeddingStatus"], rec["embeddingAttempts"], rec["hasEmbedding"]), ("pending", 2, False))
+                # The old owner returns while the newer claim is still in flight: neither success nor failure may overwrite it.
+                old_release.set(); old_thread.join(5)
+                self.assertFalse(old_thread.is_alive()); self.assertEqual(errors, [])
+                self.assertEqual((old_out["done"], old_out["stale"], old_out["retry"], old_out["failed"]), (0, 1, 0, 0))
+                still_b = self._lease_job(mem["id"]); self.assertEqual((still_b["status"], still_b["attempts"], still_b["lease_token"], still_b["last_error"]), ("pending", 2, token_b, ""))
+                rec = self.memory.get_memory(sid, mem["id"]); self.assertEqual((rec["embeddingStatus"], rec["embeddingAttempts"], rec["hasEmbedding"], rec["embeddingError"]), ("pending", 2, False, ""))
+                self.assertIsNone(self._lease_vector(mem["id"]))
+                new_release.set(); new_thread.join(5)
+                self.assertFalse(new_thread.is_alive()); self.assertEqual(errors, [])
+                self.assertEqual((new_out["done"], new_out["stale"], new_out["retry"], new_out["failed"]), (1, 0, 0, 0))
+            finally:
+                old_release.set(); new_release.set()
+                if old_thread.is_alive(): old_thread.join(5)
+                if new_thread is not None and new_thread.is_alive(): new_thread.join(5)
+        final = self._lease_job(mem["id"])
+        self.assertEqual((final["status"], final["attempts"], final["lease_token"], final["lease_expires_at"], final["last_error"]), ("done", 2, None, None, ""))
+        rec = self.memory.get_memory(sid, mem["id"]); self.assertEqual((rec["embeddingStatus"], rec["embeddingAttempts"], rec["hasEmbedding"]), ("done", 2, True))
+        self.assertEqual(self._lease_vector(mem["id"]), [0.0, 1.0, 0.0, 0.0], "only the newer lease owner's vector may be stored")
+        self.assertEqual([u[0] for u in upstream], ["lease-old", "lease-new"])
+        self.assertEqual(self.memory.list_memories(sid)["stats"]["jobs"], {"done": 1})
+
+    def test_08_expired_lease_reclaim_fences_stale_success(self):
+        sid = "stage-mem8"; self.new_session(sid, memory_cfg={"embeddingConfigId": self.embed_cfg["id"]})
+        mem = self.memory.add_memory(sid, {"memoryType": "fact", "content": "密道钥匙藏在钟楼地砖下", "visibility": "public"})
+        self._run_two_workers(sid, mem, old_fails=False)
+
+    def test_09_expired_lease_reclaim_fences_stale_failure(self):
+        sid = "stage-mem9"; self.new_session(sid, memory_cfg={"embeddingConfigId": self.embed_cfg["id"]})
+        mem = self.memory.add_memory(sid, {"memoryType": "fact", "content": "厨房的炉火一直没有熄灭", "visibility": "public"})
+        self._run_two_workers(sid, mem, old_fails=True)
+
+    def test_10_expired_lease_at_attempt_limit_retires_failed_without_redispatch(self):
+        sid = "stage-mem10"; self.new_session(sid, memory_cfg={"embeddingConfigId": self.embed_cfg["id"]})
+        mem = self.memory.add_memory(sid, {"memoryType": "fact", "content": "钟楼的旧钟已经停摆", "visibility": "public"})
+        with closing(connect(self.store.db_path)) as conn:
+            with transaction(conn):
+                # Simulate a worker that crashed while holding the final allowed attempt.
+                conn.execute("UPDATE stage_memory_jobs SET status='retry', attempts=3, lease_token='dead-worker', lease_expires_at=1000.0 WHERE memory_id=?", (mem["id"],))
+                conn.execute("UPDATE stage_memories SET embedding_status='retry', embedding_attempts=3 WHERE id=?", (mem["id"],))
+        worker = StageMemoryService(self.store, self.repo, lease_seconds=30.0, clock=lambda: 1031.0)
+        calls = []
+        with patch.object(mr, "invoke_model", side_effect=lambda *a, **k: calls.append(a) or {"ok": True, "vectors": []}):
+            summary = worker._process_pending_locked(sid)
+        self.assertEqual((summary["processed"], summary["failed"], summary["done"], summary["stale"]), (1, 1, 0, 0))
+        self.assertEqual(calls, [], "exhausted expired lease is retired, not sent upstream again")
+        job = self._lease_job(mem["id"]); self.assertEqual((job["status"], job["attempts"], job["lease_token"], job["lease_expires_at"]), ("failed", 3, None, None)); self.assertIn("租约过期", job["last_error"])
+        rec = self.memory.get_memory(sid, mem["id"]); self.assertEqual((rec["embeddingStatus"], rec["embeddingAttempts"], rec["hasEmbedding"]), ("failed", 3, False)); self.assertIn("租约过期", rec["embeddingError"])
+        self.assertEqual(worker._process_pending_locked(sid)["processed"], 0, "retired job is not reclaimed")
 
 
 if __name__ == "__main__":
