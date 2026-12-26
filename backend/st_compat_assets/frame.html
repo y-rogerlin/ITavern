@@ -11,21 +11,54 @@
     body { background: #15161a; color: #e6e7eb; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
     #st-compat-scaffold { min-height: 100vh; display: flex; flex-direction: column; }
     #st-compat-header { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid #2a2c33; background: #1c1e24; }
-    #st-compat-header .st-compat-badge { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: #9aa0ad; border: 1px solid #343743; border-radius: 999px; padding: 1px 6px; }
+    #st-compat-header .st-compat-badge { font-size: 10px; letter-spacing: .06em; text-transform: uppercase; color: #9aa0ad; border: 1px solid #343743; border-radius: 999px; padding: 1px 6px; white-space: nowrap; }
     #st-compat-header .st-compat-title { font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
     #st-compat-mount { padding: 10px 12px; }
     #st-compat-legacy-slots { display: flex; flex-direction: column; gap: 8px; padding: 0 12px 12px; }
     .st-compat-legacy-slot:empty { display: none; }
     .st-compat-legacy-slot { border-top: 1px solid #2a2c33; padding-top: 8px; }
+
+    /* Minimal ST-shaped DOM subset: frame-local placeholders, not SillyTavern's stylesheet, theme variables or icon fonts. */
+    .displayNone { display: none !important; }
+    #st-compat-st-dom { margin: 0 12px 12px; padding: 8px 10px 10px; border: 1px dashed #3a3e4a; border-radius: 12px; background: #181a20; }
+    .st-compat-st-dom-note { margin: 0 0 7px; color: #8991a0; font-size: 10.5px; line-height: 1.55; }
+    .st-compat-st-dom-note code { color: #b8c1d1; font: 10px/1.5 "Cascadia Code", Consolas, monospace; }
+    #sheld { display: flex; flex-direction: column; gap: 6px; }
+    #chat { display: flex; flex-direction: column; gap: 4px; max-height: 120px; overflow: auto; padding: 6px; border: 1px solid #2a2c33; border-radius: 8px; background: #15161a; }
+    #chat:empty { display: none; }
+    #send_form { display: flex; align-items: flex-end; gap: 6px; padding: 6px; border: 1px solid #343743; border-radius: 10px; background: #20232a; }
+    #leftSendForm, #rightSendForm { display: flex; align-items: center; gap: 4px; flex: none; }
+    #send_textarea { flex: 1 1 auto; min-width: 0; min-height: 32px; max-height: 108px; resize: none; padding: 7px 9px; border: 1px solid #3b4050; border-radius: 8px; outline: none; background: #15161a; color: #e6e7eb; font: inherit; line-height: 1.45; }
+    #send_textarea::placeholder { color: #757d8c; }
+    #send_textarea:focus { border-color: #8b6a43; box-shadow: 0 0 0 2px rgba(224, 138, 78, .18); }
+    #rightSendForm > *, #leftSendForm > * { display: inline-flex; align-items: center; justify-content: center; flex: none; min-width: 32px; min-height: 32px; padding: 0 8px; border: 1px solid #3b4050; border-radius: 8px; background: #2a2e37; color: #e6e7eb; cursor: pointer; user-select: none; }
+    #rightSendForm > *:hover, #leftSendForm > *:hover { background: #353b47; }
+    /* Fallback glyph for empty ST icon buttons; real SillyTavern loads Font Awesome, this subset does not. */
+    #rightSendForm > .interactable:empty::before, #leftSendForm > .interactable:empty::before { content: "\263A"; font-size: 17px; line-height: 1; }
+    #extensionsMenu { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
+    #extensionsMenu:empty { display: none; }
 </style>
 </head>
 <body>
 <div id="st-compat-scaffold">
     <header id="st-compat-header">
         <span class="st-compat-title">__DISPLAY_NAME__</span>
-        <span class="st-compat-badge">ST compat</span>
+        <span class="st-compat-badge" title="Minimal SillyTavern-shaped DOM subset inside this sandbox; not the full SillyTavern DOM or CSS.">ST compat · minimal DOM</span>
     </header>
     <main id="st-compat-mount"></main>
+    <!-- Inert, frame-local SillyTavern-shaped look-alikes so simple UI extensions can attach controls. This is a minimal subset: no SillyTavern host DOM, stylesheet, theme variables or icon font is implied. It is parsed before the bridge module and the extension entry load. -->
+    <section id="st-compat-st-dom" data-st-compat-dom="minimal-subset" aria-label="Minimal SillyTavern-compatible DOM scaffold">
+        <p class="st-compat-st-dom-note" id="st-compat-st-dom-note">ST DOM 脚手架（最小子集）：仅在本沙箱内提供 <code>#send_textarea</code>、<code>#rightSendForm</code> 等少量 ST 形状的容器；不等同于完整 SillyTavern DOM，也不保证 SillyTavern CSS、主题变量或图标字体。</p>
+        <div id="sheld">
+            <div id="chat"></div>
+            <div id="send_form">
+                <div id="leftSendForm"></div>
+                <textarea id="send_textarea" rows="1" placeholder="输入消息…（ST 兼容沙箱文本域）" aria-label="SillyTavern-compatible message textarea"></textarea>
+                <div id="rightSendForm"></div>
+            </div>
+        </div>
+        <div id="extensionsMenu"></div>
+    </section>
     <div id="st-compat-legacy-slots">
         <div id="extensions_settings" class="st-compat-legacy-slot"></div>
         <div id="extensions_settings2" class="st-compat-legacy-slot"></div>

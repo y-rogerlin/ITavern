@@ -1,0 +1,12 @@
+{
+    "display_name": "Emoji Dock（ST 形状夹具）",
+    "loading_order": 1,
+    "requires": [],
+    "optional": [],
+    "js": "dist/index.js",
+    "css": "dist/style.css",
+    "author": "ITavern Test",
+    "version": "1.0.0",
+    "homePage": "https://github.com/itavern-demo/emoji-dock",
+    "description": "Deterministic local fixture modeled on SillyTavern/Extension-EmojiPicker DOM usage. Not the official EmojiPicker and contains no third-party code."
+}

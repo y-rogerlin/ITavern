@@ -3,6 +3,140 @@ const EXTENSION_ID = __EXTENSION_ID__;
 const ENTRY_URL = __ENTRY_URL__;
 const STYLE_URL = __STYLE_URL__;
 const SOURCE = 'itavern-st-compat';
+// Informational only: the scaffold is parsed in frame.html before this module and the extension entry load.
+const DOM_SCAFFOLD = Object.freeze({
+    id: 'minimal-subset',
+    note: 'Frame-local, inert SillyTavern-shaped DOM subset only; not the full SillyTavern DOM and no SillyTavern stylesheet, theme variables or icon font is implied.',
+    ids: Object.freeze(['sheld', 'chat', 'send_form', 'send_textarea', 'rightSendForm', 'leftSendForm', 'extensionsMenu', 'extensions_settings', 'extensions_settings2']),
+});
+// Opaque-origin frames cannot touch real Web Storage, so provide frame-local, bounded, ephemeral Storage objects instead.
+const STORAGE_LIMITS = Object.freeze({
+    maxKeys: 256,
+    maxKeyChars: 512,
+    maxValueChars: 512 * 1024,
+    maxTotalChars: 2 * 1024 * 1024,
+});
+
+function storageQuotaError(message) {
+    if (typeof DOMException === 'function') return new DOMException(message, 'QuotaExceededError');
+    const error = new Error(message);
+    error.name = 'QuotaExceededError';
+    return error;
+}
+
+function createEphemeralStorage(label) {
+    const entries = new Map();
+    let totalChars = 0;
+
+    function normalizeKey(key) {
+        const text = String(key);
+        if (text.length > STORAGE_LIMITS.maxKeyChars) throw storageQuotaError(label + ' key exceeds ' + STORAGE_LIMITS.maxKeyChars + ' characters');
+        return text;
+    }
+
+    function setItem(key, value) {
+        const name = normalizeKey(key);
+        const text = String(value);
+        if (text.length > STORAGE_LIMITS.maxValueChars) throw storageQuotaError(label + ' value exceeds ' + STORAGE_LIMITS.maxValueChars + ' characters');
+        const previous = entries.get(name);
+        if (previous === undefined && entries.size >= STORAGE_LIMITS.maxKeys) throw storageQuotaError(label + ' exceeds ' + STORAGE_LIMITS.maxKeys + ' keys');
+        const nextTotal = totalChars - (previous === undefined ? 0 : previous.length) + text.length;
+        if (nextTotal > STORAGE_LIMITS.maxTotalChars) throw storageQuotaError(label + ' exceeds ' + STORAGE_LIMITS.maxTotalChars + ' total characters');
+        entries.set(name, text);
+        totalChars = nextTotal;
+    }
+
+    function removeItem(key) {
+        const name = String(key);
+        const previous = entries.get(name);
+        if (previous === undefined) return;
+        totalChars -= previous.length;
+        entries.delete(name);
+    }
+
+    const methods = Object.freeze({
+        getItem(key) {
+            const name = String(key);
+            return entries.has(name) ? entries.get(name) : null;
+        },
+        setItem,
+        removeItem,
+        clear() {
+            entries.clear();
+            totalChars = 0;
+        },
+        key(index) {
+            const position = Math.trunc(Number(index));
+            if (!Number.isFinite(position) || position < 0 || position >= entries.size) return null;
+            let current = 0;
+            for (const name of entries.keys()) {
+                if (current === position) return name;
+                current += 1;
+            }
+            return null;
+        },
+    });
+
+    // Named-property access (storage.foo / storage['foo']) mirrors real Storage and is used by bundled libraries such as emoji-mart.
+    return new Proxy(Object.create(null), {
+        get(_target, property) {
+            if (property === 'length') return entries.size;
+            if (typeof property !== 'string') return undefined;
+            if (Object.prototype.hasOwnProperty.call(methods, property)) return methods[property];
+            return entries.has(property) ? entries.get(property) : undefined;
+        },
+        set(_target, property, value) {
+            if (typeof property !== 'string' || property === 'length' || Object.prototype.hasOwnProperty.call(methods, property)) return false;
+            setItem(property, value);
+            return true;
+        },
+        has(_target, property) {
+            return typeof property === 'string' && (entries.has(property) || property === 'length' || Object.prototype.hasOwnProperty.call(methods, property));
+        },
+        deleteProperty(_target, property) {
+            if (typeof property === 'string') removeItem(property);
+            return true;
+        },
+        ownKeys() {
+            return Array.from(entries.keys());
+        },
+        getOwnPropertyDescriptor(_target, property) {
+            if (typeof property !== 'string' || !entries.has(property)) return undefined;
+            return { value: entries.get(property), writable: true, enumerable: true, configurable: true };
+        },
+        defineProperty(_target, property, descriptor) {
+            if (typeof property !== 'string' || !('value' in descriptor)) return false;
+            setItem(property, descriptor.value);
+            return true;
+        },
+    });
+}
+
+function installOpaqueStorageFallback() {
+    const installed = [];
+    for (const name of ['localStorage', 'sessionStorage']) {
+        let native = null;
+        try { native = window[name]; } catch { native = null; }
+        if (native) continue;
+        try {
+            const storage = createEphemeralStorage(name);
+            Object.defineProperty(window, name, { configurable: true, enumerable: true, get() { return storage; } });
+            installed.push(name);
+        } catch {
+            // If Window cannot be extended, leave native behavior untouched.
+        }
+    }
+    return installed;
+}
+
+const ephemeralStorageNames = installOpaqueStorageFallback();
+const storageInfo = Object.freeze({
+    mode: ephemeralStorageNames.length ? 'ephemeral-memory' : 'native',
+    fallbackFor: Object.freeze(ephemeralStorageNames.slice()),
+    persistent: ephemeralStorageNames.length === 0,
+    limits: STORAGE_LIMITS,
+});
+
 const nonce = new URL(location.href).searchParams.get('nonce') || '';
 const parentWindow = window.parent;
 const hasParent = parentWindow && parentWindow !== window;
@@ -269,7 +403,14 @@ function exposeGlobals() {
         eventSource,
         event_types: eventTypes,
     };
-    window.__ITA_ST_COMPAT__ = Object.freeze({ apiLevel: 1, extensionId: EXTENSION_ID });
+    window.__ITA_ST_COMPAT__ = Object.freeze({
+        apiLevel: 1,
+        extensionId: EXTENSION_ID,
+        domScaffold: DOM_SCAFFOLD.id,
+        domScaffoldNote: DOM_SCAFFOLD.note,
+        domScaffoldIds: DOM_SCAFFOLD.ids,
+        storage: storageInfo,
+    });
 }
 
 exposeGlobals();

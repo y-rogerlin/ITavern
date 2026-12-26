@@ -24,7 +24,7 @@ from backend.database.repo import Repo
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
 from backend.plugins import MAX_INSTALL_JSON_BYTES, MAX_PACKAGE_BYTES, PluginError, PluginManager, decode_base64_package
-from backend.st_compat import STCompatError, STCompatManager
+from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, STCompatError, STCompatManager
 
 REPO = Repo(os.environ.get("LIN_TAVERN_DATA_DIR") or None)
 STAGE = None
@@ -191,12 +191,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def _serve_st_compat_asset(self, path: str):
         manager = self._st_compat()
-        rest = path[len(ST_COMPAT_ASSET_PREFIX):]
-        raw_id, _, raw_rel = rest.partition("/")
         from urllib.parse import unquote
-        item_id = unquote(raw_id)
-        rel = unquote(raw_rel)
-        data, ctype = manager.read_asset(item_id, rel)
+        if path.startswith(ST_THIRD_PARTY_ASSET_PREFIX):
+            data, ctype = manager.read_third_party_asset(unquote(path[len(ST_THIRD_PARTY_ASSET_PREFIX):]))
+        else:
+            rest = path[len(ST_COMPAT_ASSET_PREFIX):]
+            raw_id, _, raw_rel = rest.partition("/")
+            item_id = unquote(raw_id)
+            rel = unquote(raw_rel)
+            data, ctype = manager.read_asset(item_id, rel)
         self._send(200, data, ctype, {
             "Access-Control-Allow-Origin": "*",
             "Content-Security-Policy": "sandbox allow-scripts; frame-ancestors 'self'",
@@ -287,9 +290,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.2.3", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.2.3", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -318,7 +321,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.2.3"
+                data["version"] = "2.3.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -498,7 +501,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(404, "api not found"); return
             if path.startswith("/plugin-assets/"):
                 self._serve_plugin_asset(path); return
-            if path.startswith(ST_COMPAT_ASSET_PREFIX):
+            if path.startswith(ST_COMPAT_ASSET_PREFIX) or path.startswith(ST_THIRD_PARTY_ASSET_PREFIX):
                 self._serve_st_compat_asset(path); return
             self._serve_static(path)
         except PluginError as exc:

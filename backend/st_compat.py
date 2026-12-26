@@ -30,6 +30,7 @@ from typing import Any
 
 API_LEVEL = 1
 REGISTRY_VERSION = 1
+ST_THIRD_PARTY_ASSET_PREFIX = "/scripts/extensions/third-party/"
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 1200
 MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -63,8 +64,13 @@ _CSP = "sandbox allow-scripts; frame-ancestors 'self'"
 _ASSET_HEADERS = {"Access-Control-Allow-Origin": "*", "Content-Security-Policy": _CSP, "Cache-Control": "no-store"}
 _RUNTIME_NOTE = (
     "Experimental SillyTavern plain-extension compatibility. Extensions run in a sandboxed opaque-origin iframe "
-    "without host DOM access; only a small subset of the SillyTavern extension API is bridged. Installation "
-    "never runs git hooks, submodules, npm, package scripts, or extension code."
+    "without host DOM access; only a small subset of the SillyTavern extension API is bridged. The frame exposes "
+    "only a minimal, inert SillyTavern-shaped DOM scaffold (#send_textarea, #rightSendForm and similar containers); "
+    "it is not the full SillyTavern DOM and does not reproduce SillyTavern CSS, theme variables or icon fonts. "
+    "In the opaque-origin frame, localStorage and sessionStorage are bounded, frame-local in-memory Storage fallbacks "
+    "that are discarded on reload and never reach host storage. Hardcoded /scripts/extensions/third-party/<repo>/ paths "
+    "are resolved only to that same installed extension's verified files. "
+    "Installation never runs git hooks, submodules, npm, package scripts, or extension code."
 )
 
 
@@ -371,8 +377,11 @@ def _decode_js_string(raw: str) -> str:
     return "".join(out)
 
 
-def _js_module_specifiers(source: str) -> list[str]:
-    """Tokenize enough JavaScript to reliably extract literal import/export specifiers."""
+def _js_module_specifiers(source: str, *, with_tokens: bool = False) -> list[str] | tuple[list[str], list[tuple[str, str]]]:
+    """Tokenize enough JavaScript to reliably extract literal import/export specifiers.
+
+    with_tokens also returns the token stream so compatibility warnings can ignore comments.
+    """
     tokens: list[tuple[str, str]] = []
     n = len(source)
     i = 0
@@ -534,6 +543,8 @@ def _js_module_specifiers(source: str) -> list[str]:
                 break
         if found:
             continue
+    if with_tokens:
+        return specifiers, tokens
     return specifiers
 
 
@@ -578,7 +589,18 @@ def scan_extension(root: pathlib.Path, entry: str, files: set[str]) -> dict:
         except (UnicodeDecodeError, OSError):
             add_issue("unreadable-module", "Module could not be decoded as UTF-8 text.", current)
             continue
-        for specifier in _js_module_specifiers(source):
+        specifiers, tokens = _js_module_specifiers(source, with_tokens=True)
+        # Runtime hazards the static import graph cannot see; warnings never block installation.
+        # Token-kind checks keep comments from producing false warnings.
+        if any(kind == "id" and value == "localStorage" for kind, value in tokens):
+            add_warning("opaque-origin-localstorage",
+                        "References localStorage; in the sandbox it resolves to a bounded, non-persistent in-memory fallback, not the browser's real Web Storage, so stored values are lost on reload and are not shared with SillyTavern.",
+                        current)
+        if any(kind == "str" and "/scripts/extensions/" in value for kind, value in tokens):
+            add_warning("st-absolute-asset-path",
+                        "Hard-codes an absolute SillyTavern /scripts/extensions/ asset path; compatibility mode only resolves /scripts/extensions/third-party/<source repo>/<file> to the same installed extension (other files are served under /st-extensions/<id>/), so other absolute ST assets remain unavailable.",
+                        current)
+        for specifier in specifiers:
             if re.match(r"^https?://", specifier, re.IGNORECASE):
                 add_warning("external-module", f"External module import is not scanned or bundled: {specifier}", current)
                 continue
@@ -1222,3 +1244,25 @@ class STCompatManager:
                 raise STCompatError("asset failed integrity verification", 409, "compat_integrity_failed")
             ctype = _MIME.get(posixpath.splitext(safe)[1].lower(), "application/octet-stream")
             return data, ctype
+
+    def read_third_party_asset(self, rest: str) -> tuple[bytes, str]:
+        """Resolve SillyTavern's absolute third-party asset path to the same installed, verified extension.
+
+        ``rest`` is ``<repo>/<relative file>`` from ``/scripts/extensions/third-party/``. The first segment must
+        uniquely match the GitHub source repo recorded at install time; files are then served through read_asset's
+        enabled check, allow-list, path confinement and integrity verification. No other host path is mapped.
+        """
+        if not isinstance(rest, str) or not rest or "\x00" in rest or "\\" in rest:
+            raise STCompatError("asset not found", 404, "compat_asset_not_found")
+        folder, separator, rel = rest.partition("/")
+        if not separator or not folder or not rel or folder in (".", "..") or rel == "__compat__" or rel.startswith("__compat__/"):
+            raise STCompatError("asset not found", 404, "compat_asset_not_found")
+        with self._lock:
+            self._ensure_loaded()
+            matches = [
+                item_id for item_id, record in self._records.items()
+                if str((record.get("source") or {}).get("repo") or "").casefold() == folder.casefold()
+            ]
+        if len(matches) != 1:
+            raise STCompatError("asset not found", 404, "compat_asset_not_found")
+        return self.read_asset(matches[0], rel)

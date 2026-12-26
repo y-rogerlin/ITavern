@@ -15,6 +15,7 @@ import shutil
 import tarfile
 import tempfile
 import threading
+import time
 import unittest
 from unittest import mock
 
@@ -389,6 +390,131 @@ class ManagerInstallTests(unittest.TestCase):
             if marker == "extensionTypes":
                 continue
             self.assertIn(marker, script)
+
+    def test_frame_exposes_documented_minimal_st_dom_scaffold_before_bridge(self):
+        self.publish()
+        record = self.manager.install_github(URL)
+        self.assertEqual(record["compatibility"]["level"], "ready")
+        frame, mime = self.manager.read_asset(ID, "__compat__/frame.html")
+        text = frame.decode("utf-8")
+        self.assertTrue(mime.startswith("text/html"))
+        for marker in (
+            'id="st-compat-st-dom"', 'data-st-compat-dom="minimal-subset"',
+            'id="sheld"', 'id="chat"', 'id="send_form"', 'id="leftSendForm"', 'id="rightSendForm"',
+            'id="extensionsMenu"', 'id="extensions_settings"', 'id="extensions_settings2"',
+        ):
+            self.assertIn(marker, text)
+        self.assertIn('<textarea id="send_textarea"', text)
+        self.assertRegex(text, r'<textarea id="send_textarea"[^>]*></textarea>')
+        self.assertIn('.displayNone { display: none !important; }', text)
+        # The scaffold is static markup parsed before the only script (the bridge module).
+        self.assertLess(text.index('id="st-compat-st-dom"'), text.index('<script type="module"'))
+        self.assertEqual(text.count("<script"), 1)
+        self.assertNotIn('src="/script.js"', text)
+        self.assertNotIn('href="/style.css"', text)
+        for disclaimer in ("最小子集", "不等同于完整 SillyTavern DOM", "不保证 SillyTavern CSS", "主题变量或图标字体"):
+            self.assertIn(disclaimer, text)
+
+        bridge, _ = self.manager.read_asset(ID, "__compat__/bridge.js")
+        script = bridge.decode("utf-8")
+        self.assertIn("id: 'minimal-subset'", script)
+        self.assertIn("domScaffold: DOM_SCAFFOLD.id", script)
+        self.assertIn("domScaffoldIds: DOM_SCAFFOLD.ids", script)
+        self.assertIn("not the full SillyTavern DOM", script)
+        self.assertIn("no SillyTavern stylesheet", script)
+        for scaffold_id in ("sheld", "chat", "send_form", "send_textarea", "rightSendForm", "leftSendForm", "extensionsMenu"):
+            self.assertIn(f"'{scaffold_id}'", script)
+        # Opaque-origin storage fallback is installed before init and the extension import.
+        self.assertIn("function installOpaqueStorageFallback()", script)
+        self.assertIn("for (const name of ['localStorage', 'sessionStorage'])", script)
+        self.assertIn("const ephemeralStorageNames = installOpaqueStorageFallback();", script)
+        self.assertIn("storage: storageInfo", script)
+        self.assertIn("persistent: ephemeralStorageNames.length === 0", script)
+        self.assertIn("'QuotaExceededError'", script)
+        self.assertLess(script.index("installOpaqueStorageFallback();"), script.index("import(entryUrl)"))
+        self.assertLess(script.index("storage: storageInfo"), script.index("function handleInit"))
+
+        note = self.manager.state()["runtime"]["note"]
+        self.assertIn("minimal, inert SillyTavern-shaped DOM scaffold", note)
+        self.assertIn("not the full SillyTavern DOM", note)
+        self.assertIn("does not reproduce SillyTavern CSS", note)
+        self.assertIn("bounded, frame-local in-memory Storage fallbacks", note)
+        self.assertIn("never reach host storage", note)
+
+    def test_runtime_hazard_warnings_are_non_blocking_and_ignore_comments_and_strings(self):
+        clean = make_archive(manifest={"css": None}, files={
+            "index.js": (
+                "// localStorage.getItem('language');\n"
+                "/* window.localStorage['emoji-mart.x'] */\n"
+                "const label = 'localStorage'; // a string, not an access\n"
+                "export const clean = label;\n"
+            ),
+        })
+        self.publish(clean)
+        record = self.manager.install_github(URL)
+        self.assertEqual(record["compatibility"]["level"], "ready")
+        self.assertEqual(record["compatibility"]["warnings"], [])
+
+        hazard_archive = make_archive(repo="HazardRepo", commit=COMMIT_B, manifest={"css": None}, files={
+            "index.js": (
+                "const publicPath = '/scripts/extensions/third-party/Extension-EmojiPicker/dist/';\n"
+                "const language = localStorage.getItem('language');\n"
+                "export { publicPath, language };\n"
+            ),
+        })
+        hazard_url = self.publish(hazard_archive, repo="HazardRepo", commit=COMMIT_B)
+        hazard = self.manager.install_github(hazard_url)
+        self.assertEqual(hazard["compatibility"]["level"], "ready")
+        self.assertTrue(hazard["enabled"])
+        warnings = {item["code"]: item for item in hazard["compatibility"]["warnings"]}
+        self.assertEqual(set(warnings), {"opaque-origin-localstorage", "st-absolute-asset-path"})
+        for item in warnings.values():
+            self.assertEqual(item["file"], "index.js")
+        self.assertIn("non-persistent in-memory fallback", warnings["opaque-origin-localstorage"]["message"])
+        self.assertIn("lost on reload", warnings["opaque-origin-localstorage"]["message"])
+        self.assertIn("/st-extensions/<id>/", warnings["st-absolute-asset-path"]["message"])
+        self.assertIn("only resolves /scripts/extensions/third-party/<source repo>/<file> to the same installed extension", warnings["st-absolute-asset-path"]["message"])
+
+    def test_third_party_absolute_assets_only_resolve_to_same_verified_extension(self):
+        chunk = "globalThis.__demoChunk = 714;\n"
+        archive = make_archive(manifest={"css": "style.css"}, files={
+            "index.js": SIMPLE_JS, "helper.js": "export const helper = 1;\n", "style.css": SIMPLE_CSS,
+            "dist/714.index.js": chunk, "dist/style.css": SIMPLE_CSS, "__compat__/shadow.js": "not served\n",
+        })
+        self.publish(archive)
+        self.manager.install_github(URL)
+        data, mime = self.manager.read_third_party_asset("DemoRepo/dist/714.index.js")
+        self.assertEqual(data, chunk.encode())
+        self.assertTrue(mime.startswith("text/javascript"))
+        # GitHub repo names are case-insensitive; the same extension still has to match.
+        self.assertEqual(self.manager.read_third_party_asset("demorepo/dist/714.index.js"), (data, mime))
+        # Absolute ST paths never expose the generated compat shims or arbitrary files.
+        for rest in ("", "DemoRepo", "DemoRepo/", "/dist/714.index.js", "OtherRepo/dist/714.index.js", "Owner/DemoRepo/dist/714.index.js",
+                     "DemoRepo/dist/missing.js", "DemoRepo/dist", "DemoRepo/__compat__/bridge.js", "DemoRepo/__compat__/frame.html",
+                     "DemoRepo/__compat__/shadow.js", "DemoRepo/../st-compat.json", "DemoRepo/dist/../../st-compat.json",
+                     "DemoRepo/dist\\714.index.js", "DemoRepo/dist/714.index.js\x00", "..", None):
+            with self.subTest(rest=rest):
+                assert_error(self, "compat_asset_not_found", 404, self.manager.read_third_party_asset, rest)
+        # Disabled extensions serve nothing through the absolute path either.
+        self.manager.disable(ID)
+        assert_error(self, "compat_disabled", 403, self.manager.read_third_party_asset, "DemoRepo/dist/714.index.js")
+        self.manager.enable(ID)
+        # Bytes are checked against the installed manifest hash before serving.
+        target = self.tmp / "data" / "st-extensions" / ID / "dist" / "714.index.js"
+        target.write_bytes(b"globalThis.__demoChunk = 999;\n")
+        assert_error(self, "compat_integrity_failed", 409, self.manager.read_third_party_asset, "DemoRepo/dist/714.index.js")
+
+    def test_third_party_absolute_assets_fail_closed_when_repo_folder_is_ambiguous(self):
+        first = make_archive(repo="DemoRepo", commit=COMMIT_A)
+        second = make_archive(repo="DemoRepo", commit=COMMIT_B)
+        url_a = self.publish(first, owner="Owner", repo="DemoRepo", commit=COMMIT_A)
+        url_b = self.publish(second, owner="Other", repo="DemoRepo", commit=COMMIT_B)
+        self.manager.install_github(url_a)
+        self.manager.install_github(url_b)
+        self.assertEqual(len(self.manager.state()["items"]), 2)
+        assert_error(self, "compat_asset_not_found", 404, self.manager.read_third_party_asset, "DemoRepo/index.js")
+        # Owner-qualified paths are not part of SillyTavern's absolute layout and are not guessed.
+        assert_error(self, "compat_asset_not_found", 404, self.manager.read_third_party_asset, "Owner/DemoRepo/index.js")
 
     def test_explicit_ref_and_fragment_are_passed_to_client(self):
         first = make_archive(manifest={"version": "1.0.0"})
@@ -906,6 +1032,7 @@ class StCompatHttpTests(unittest.TestCase):
         cls.client = FakeArchiveClient()
         cls.archive = make_archive(manifest={"display_name": "HTTP Demo"}, files={
             "index.js": SIMPLE_JS, "helper.js": "export const helper = 1;\n", "style.css": SIMPLE_CSS, "logo.svg": "<svg xmlns=\"http://www.w3.org/2000/svg\"></svg>",
+            "dist/714.index.js": "globalThis.__httpChunk = 714;\n",
         })
         cls.client.publish("Owner", "DemoRepo", cls.archive, commit=COMMIT_A)
         cls.server = backend_main.create_server("127.0.0.1", 0, site_dir=str(ROOT / "dist"), data_dir=str(cls.tmp / "data"), auth_enabled=False,
@@ -925,20 +1052,27 @@ class StCompatHttpTests(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def request(self, method: str, path: str, body=None, headers=None):
-        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
         hdrs = dict(headers or {})
         payload = None
         if body is not None:
             payload = json.dumps(body, ensure_ascii=False).encode("utf-8")
             hdrs.setdefault("Content-Type", "application/json")
-        try:
-            conn.request(method, path, body=payload, headers=hdrs)
-            response = conn.getresponse()
-            raw = response.read()
-            status = response.status
-            response_headers = {k.lower(): v for k, v in response.getheaders()}
-        finally:
-            conn.close()
+        # The HTTP/1.0 server may close a rejected request before draining its body; Windows can surface that as a reset.
+        for attempt in range(3):
+            conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=10)
+            try:
+                conn.request(method, path, body=payload, headers=hdrs)
+                response = conn.getresponse()
+                raw = response.read()
+                status = response.status
+                response_headers = {k.lower(): v for k, v in response.getheaders()}
+                break
+            except (ConnectionResetError, ConnectionAbortedError, BrokenPipeError):
+                if attempt == 2:
+                    raise
+                time.sleep(0.05)
+            finally:
+                conn.close()
         try:
             parsed = json.loads(raw.decode("utf-8")) if raw else None
         except Exception:
@@ -1021,6 +1155,35 @@ class StCompatHttpTests(unittest.TestCase):
         self.assertEqual(status, 404)
         self.assertEqual(payload["code"], "compat_asset_not_found")
 
+        # A bundled extension's hardcoded ST absolute chunk URL resolves only to its own verified file,
+        # with the same sandbox/CORS/no-store headers as the compat asset route.
+        for third_party_path in ("/scripts/extensions/third-party/DemoRepo/dist/714.index.js",
+                                 "/scripts/extensions/third-party/demorepo/dist/714.index.js"):
+            with self.subTest(third_party_path=third_party_path):
+                status, headers, raw, _ = self.request("GET", third_party_path)
+                self.assertEqual(status, 200, raw)
+                self.assertEqual(raw, b"globalThis.__httpChunk = 714;\n")
+                self.assertTrue(headers.get("content-type", "").startswith("text/javascript"))
+                self.assertEqual(headers.get("access-control-allow-origin"), "*")
+                self.assertEqual(headers.get("content-security-policy"), "sandbox allow-scripts; frame-ancestors 'self'")
+                self.assertIn("no-store", headers.get("cache-control", ""))
+                self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+        for path in ("/scripts/extensions/third-party/", "/scripts/extensions/third-party/DemoRepo/",
+                     "/scripts/extensions/third-party/OtherRepo/dist/714.index.js",
+                     "/scripts/extensions/third-party/Owner/DemoRepo/dist/714.index.js",
+                     "/scripts/extensions/third-party/DemoRepo/dist/missing.js",
+                     "/scripts/extensions/third-party/DemoRepo/__compat__/bridge.js",
+                     "/scripts/extensions/third-party/DemoRepo/__compat__/frame.html",
+                     "/scripts/extensions/third-party/DemoRepo/../st-compat.json",
+                     "/scripts/extensions/third-party/DemoRepo/%2e%2e/%2e%2e/st-compat.json",
+                     "/scripts/extensions/third-party/DemoRepo/..%2f..%2fst-compat.json",
+                     "/scripts/extensions/third-party/DemoRepo/dist%5c..%5c..%5cst-compat.json",
+                     "/scripts/extensions/third-party/DemoRepo/dist/714.index.js%00"):
+            with self.subTest(path=path):
+                status, _, raw, payload = self.request("GET", path)
+                self.assertEqual(status, 404, (path, raw[:200]))
+                self.assertEqual(payload["code"], "compat_asset_not_found")
+
         # Encoded traversal never escapes the extension asset root.
         for path in (f"/st-extensions/{ID}/%2e%2e/%2e%2e/st-compat.json", f"/st-extensions/{ID}/..%2f..%2fst-compat.json",
                      f"/st-extensions/{ID}/%2e%2e%5cst-compat.json", f"/st-extensions/{ID}/__compat__/evil.js"):
@@ -1071,11 +1234,17 @@ class StCompatHttpTests(unittest.TestCase):
         status, _, _, payload = self.request("GET", f"/st-extensions/{ID}/index.js")
         self.assertEqual(status, 403)
         self.assertEqual(payload["code"], "compat_disabled")
+        status, _, _, payload = self.request("GET", "/scripts/extensions/third-party/DemoRepo/dist/714.index.js")
+        self.assertEqual(status, 403)
+        self.assertEqual(payload["code"], "compat_disabled")
         status, _, _, payload = self.request("POST", f"/api/st-compat/extensions/{ID}/enable", {})
         self.assertEqual(status, 200)
         self.assertTrue(payload["enabled"])
         status, _, _, payload = self.request("GET", f"/st-extensions/{ID}/index.js")
         self.assertEqual(status, 200)
+        status, _, raw, _ = self.request("GET", "/scripts/extensions/third-party/DemoRepo/dist/714.index.js")
+        self.assertEqual(status, 200)
+        self.assertEqual(raw, b"globalThis.__httpChunk = 714;\n")
 
         # A statically blocked package installs disabled and enable returns the full issues list.
         bad_archive = make_archive(repo="BlockedDemo", commit=COMMIT_B, manifest={"display_name": "Blocked Demo", "css": None}, files={"index.js": "import '../../../../script.js';\nimport 'react';\n"})
@@ -1118,6 +1287,9 @@ class StCompatHttpTests(unittest.TestCase):
         status, _, _, payload = self.request("GET", f"/st-extensions/{ID}/index.js")
         self.assertEqual(status, 404)
         self.assertEqual(payload["code"], "compat_not_found")
+        status, _, _, payload = self.request("GET", "/scripts/extensions/third-party/DemoRepo/dist/714.index.js")
+        self.assertEqual(status, 404)
+        self.assertEqual(payload["code"], "compat_asset_not_found")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,7 @@
+{
+  "name": "itavern-emoji-dock-fixture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Authored, deterministic local fixture shaped like a bundled SillyTavern emoji-picker extension."
+}

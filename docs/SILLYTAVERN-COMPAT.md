@@ -95,3 +95,13 @@ SillyTavern 的 UI 扩展不是一套稳定的跨宿主插件 ABI，而是**直�
 - 此兼容层不是完整 SillyTavern 运行时，也不是对第三方扩展安全性的背书；沙箱限制可访问的宿主权限，但扩展仍可在自己的 iframe 内运行任意 JS、消耗 CPU/内存或访问其自身网络可达服务。只安装可信来源。
 - 依赖打包器自带运行时的自包含 UI 扩展最可能工作；纯文档 `getContext`/事件/设置扩展可逐步扩展适配。通用层不提供 jQuery/Popper 全局或完整 ST 模板引擎。
 - 没有真实浏览器证据前不会将某个具体第三方仓库标记为“已验证兼容”。
+
+## 8. v2.3.0：首个真实官方扩展实测
+
+- 目标固定为 `SillyTavern/Extension-EmojiPicker@eee15e1598520747bd1ab382036f76910e043d1c`；官方代码仅在测试临时目录下载/解压，计算 tarball/文件哈希，结束后删除，不提交到仓库。
+- 在**不注入测试 localStorage/import 替身**的真实应用 Edge 159 沙箱中实测通过 8/8：官方 bundle 挂载 `#addEmojiButton`；按钮位于帧内 `#rightSendForm`；打开官方 shadow DOM 的 `em-emoji-picker`（352×435、190 个按钮、搜索聚焦）；点击笑脸后 `Hi ` 变为 `Hi 😀` 且仅派发一次 input；刷新后重新初始化；页面错误 0、控制台错误 0。
+- 为使官方 bundle 工作，兼容层增加两项受控设施：
+  1. 不透明源 `localStorage`/`sessionStorage` 改用每帧有界内存实现。它不读写宿主存储、不持久化；需要持久化的扩展仍必须使用桥的 `extensionSettings`，不能依赖浏览器本地存储跨刷新保留。
+  2. `/scripts/extensions/third-party/<repo>/<rel>` 仅映射至安装记录中来源仓库唯一匹配且已启用、逐文件校验通过的同一个扩展；不能映射宿主任意路径，不提供代理。
+- 帧内提供的 ST 形状 DOM 仍是最小子集（`#sheld/#chat/#send_form/#send_textarea/#rightSendForm/#leftSendForm/#extensionsMenu` 与两个设置槽），不是完整 ST DOM/CSS/主题承诺；依赖深层 `script.js` 导入、未打包 NPM 模块、slash command、生成拦截器或后端私有端点的扩展仍需专门适配。
+- 可复现命令：`node tools/st-compat-official-emoji-test.mjs`（离线复用可传 `ST_EMOJI_OFFICIAL_TARBALL`）。本地 authored fixture `node tools/st-compat-real-extension-test.mjs` 与原有 `node tools/st-compat-test.mjs` 同时通过。

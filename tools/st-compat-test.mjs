@@ -199,8 +199,8 @@ async function readFrameState(frame) {
 }
 
 function assertIsolation(state, label) {
-  assert.equal(state.text.storage, 'opaque-origin-no-storage', `${label}: extension reports localStorage denied in opaque origin`);
-  assert.equal(state.attrs.storageProbe, 'opaque-origin-no-storage', `${label}: storage probe marker`);
+  assert.equal(state.text.storage, 'localStorage-accessible', `${label}: extension accepts set/remove on the bounded in-memory Storage fallback`);
+  assert.equal(state.attrs.storageProbe, 'localStorage-accessible', `${label}: storage probe marker`);
   assert.equal(state.text.parent, 'parent-blocked', `${label}: extension reports parent.document blocked`);
   assert.equal(state.attrs.parentProbe, 'parent-blocked', `${label}: parent probe marker`);
   assert.equal(state.attrs.parentBlocked, 'SecurityError', `${label}: [data-parent-blocked] records the SecurityError`);
@@ -475,16 +475,35 @@ async function run() {
     const browserProbe = await compatFrame.evaluate(() => {
       let storageError = '';
       let parentError = '';
-      try { void window.localStorage; } catch (error) { storageError = error.name; }
+      let roundtrip = null;
+      let sessionRoundtrip = null;
+      try {
+        window.localStorage.setItem('__itavern_frame_probe__', 'frame-only');
+        window.localStorage.__itavern_named_probe__ = 'named';
+        window.sessionStorage.setItem('__itavern_session_probe__', 'session-only');
+        roundtrip = { item: window.localStorage.getItem('__itavern_frame_probe__'), named: window.localStorage.__itavern_named_probe__, length: window.localStorage.length, session: window.sessionStorage.getItem('__itavern_session_probe__') };
+      } catch (error) { storageError = error.name + ': ' + error.message; }
       try { void window.parent.document; } catch (error) { parentError = error.name; }
-      return { storageError, parentError, origin: window.origin, parentIsSelf: window.parent === window };
+      return { storageError, parentError, roundtrip, origin: window.origin, parentIsSelf: window.parent === window, storage: window.__ITA_ST_COMPAT__ ? window.__ITA_ST_COMPAT__.storage : null };
     });
     trace.independentProbe = browserProbe;
-    assert.equal(browserProbe.storageError, 'SecurityError', 'independent probe: localStorage throws SecurityError in the frame');
+    assert.equal(browserProbe.storageError, '', 'independent probe: localStorage/sessionStorage are usable through the in-memory fallback');
+    assert.deepEqual(browserProbe.roundtrip, { item: 'frame-only', named: 'named', length: 2, session: 'session-only' }, 'independent probe: get/set, named-property access and length round-trip');
     assert.equal(browserProbe.parentError, 'SecurityError', 'independent probe: parent.document throws SecurityError in the frame');
     assert.equal(browserProbe.origin, 'null', 'independent probe: frame origin is opaque');
     assert.equal(browserProbe.parentIsSelf, false, 'frame really is embedded in a host parent, yet cannot read it');
-    console.log(`    frame sandbox="${sandbox}" · origin=${firstState.origin} · context="${firstState.text.context}" · localStorage=${firstState.text.storage} · parent=${firstState.text.parent} · event=${firstState.text.event}`);
+    assert.equal(browserProbe.storage.mode, 'ephemeral-memory', 'bridge reports ephemeral-memory storage mode');
+    assert.deepEqual(browserProbe.storage.fallbackFor, ['localStorage', 'sessionStorage'], 'both opaque-origin Storage APIs use the fallback');
+    assert.equal(browserProbe.storage.persistent, false, 'fallback is explicitly non-persistent');
+    for (const field of ['maxKeys', 'maxKeyChars', 'maxValueChars', 'maxTotalChars']) {
+      assert.equal(typeof browserProbe.storage.limits[field], 'number', `storage limit ${field} is declared`);
+      assert.ok(browserProbe.storage.limits[field] > 0, `storage limit ${field} is positive`);
+    }
+    const hostStorageLeak = await page.evaluate(() => {
+      try { return { frameKey: window.localStorage.getItem('__itavern_frame_probe__'), named: window.localStorage.getItem('__itavern_named_probe__') }; } catch (error) { return { error: error.name }; }
+    });
+    assert.deepEqual(hostStorageLeak, { frameKey: null, named: null }, 'frame memory storage never reaches the host origin\'s real localStorage');
+    console.log(`    frame sandbox="${sandbox}" · origin=${firstState.origin} · context="${firstState.text.context}" · storage=${browserProbe.storage.mode} (ephemeral) · parent=${firstState.text.parent} · event=${firstState.text.event}`);
   });
   if (failures.length) return;
 
@@ -559,6 +578,10 @@ async function run() {
     assert.equal(reloadedState.frameSearch, secondSrc.search, 'new frame URL carries rotated nonce');
     assertIsolation(reloadedState, 'after reload');
     assertSandboxedCss(reloadedState, 'after reload');
+    const storageAfterReload = await compatFrame.evaluate(() => {
+      try { return { local: window.localStorage.getItem('__itavern_frame_probe__'), named: window.localStorage.getItem('__itavern_named_probe__'), session: window.sessionStorage.getItem('__itavern_session_probe__'), length: window.localStorage.length }; } catch (error) { return { error: error.name + ': ' + error.message }; }
+    });
+    assert.deepEqual(storageAfterReload, { local: null, named: null, session: null, length: 0 }, 'frame-local memory storage is discarded on reload (non-persistent)');
     assert.equal(await page.locator('.v-st-runtime-error').count(), 0, 'no runtime error after reload');
     assert.equal(await page.locator('#demo-panel').count(), 0, 'still no extension DOM leaked into host after reload');
     const persisted = await api(`/api/st-compat/extensions/${READY_ID}/settings`);
