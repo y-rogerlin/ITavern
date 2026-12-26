@@ -298,9 +298,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "3.1.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "3.1.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "3.1.1", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "3.1.2", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -333,7 +333,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "3.1.1"
+                data["version"] = "3.1.2"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -598,6 +598,8 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._route_st_compat_post(path):
             return
+        if path == "/api/auth/change-password":
+            AUTH.handle_change_password(self); return
         if path == "/api/import":
             data = self._json_body(32 * 1024 * 1024)
             self._json(200, REPO.import_state(data)); return

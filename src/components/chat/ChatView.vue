@@ -172,7 +172,7 @@ async function removeSession() {
           <button v-if="!chat.fullscreen" class="v-text-btn v-mobile-convs-btn" type="button" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
           <div class="v-thread-title-group">
             <strong class="thread-title">{{ char?.name || '未知角色' }}<span v-if="char?.version" class="version">{{ char.version }}</span><span v-if="chat.fullscreen" class="v-chat-live-state" :class="{ live: chat.isStreaming, idle: !settings.connected }" data-testid="chat-live-state"><i></i>{{ chat.isStreaming ? '生成中' : settings.connected ? '就绪' : '未连接' }}</span></strong>
-            <span class="v-thread-sub">{{ active.title }}</span>
+            <span class="v-thread-sub">{{ active.title === char?.name ? (active.preview || '还没有消息') : active.title }}</span>
           </div>
           <div class="v-thread-actions">
             <select class="select v-preset-select" aria-label="本会话配置" data-chat-config-select :value="active.configId || settings.activeChatConfig?.id || ''" @change="onConfigChange">

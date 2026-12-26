@@ -822,3 +822,6 @@ body.glass-on #app .v-provider-picker {
   .v-chat-layout.is-fullscreen .v-thread-actions .btn { padding-left: 7px; padding-right: 7px; }
   .v-chat-live-state { display: none; }
 }
+
+/* Topbar brand uses a text monogram, never a character illustration. */
+.brand-glyph { display: flex; align-items: center; justify-content: center; color: var(--accent-hover); background: linear-gradient(145deg, rgba(218,112,44,.22), rgba(218,112,44,.055)); font: 700 10px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: .04em; text-transform: uppercase; }

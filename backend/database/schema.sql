@@ -102,6 +102,7 @@ CREATE TABLE IF NOT EXISTS sessions (
   id TEXT PRIMARY KEY,
   character_id TEXT NOT NULL REFERENCES characters(id) ON DELETE CASCADE,
   title TEXT NOT NULL DEFAULT '新会话',
+  title_locked INTEGER NOT NULL DEFAULT 0,
   preview TEXT NOT NULL DEFAULT '',
   pinned INTEGER NOT NULL DEFAULT 0,
   preset_id TEXT,

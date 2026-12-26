@@ -435,7 +435,7 @@ async function main() {
     await page.waitForFunction(() => window.__itavern.settings.prefs.theme === 'ink-copper' && window.__itavern.settings.prefs.uiBg.kind === 'none');
     await page.waitForFunction(() => document.getElementById('ui-bg')?.style.display === 'none');
     // conversation scope
-    await page.locator('.v-appearance-sidebar .appearance-scope-item', { hasText: '新会话' }).first().click();
+    await page.locator('.v-appearance-sidebar .appearance-scope-item', { hasText: '测试角色·临' }).first().click();
     await page.waitForFunction(() => window.__itavern.settings.appearanceScope.scope === 'conversation' && !!window.__itavern.settings.appearanceScope.convId);
     const convId = await page.evaluate(() => window.__itavern.settings.appearanceScope.convId);
     await page.locator('.v-appearance-main .bg-option', { hasText: '信笺' }).click();
@@ -556,7 +556,7 @@ async function main() {
   await step('配置工作区：设置不再保留模型界面；六类模型添加界面顶部横向切换、各自高级参数、自定义参数与请求头', async () => {
     await page.locator('.topbar .icon-btn[title="设置"]').click(); await page.waitForSelector('.v-settings-drawer');
     assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'data');
-    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份']);
+    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份', '账号安全']);
     const drawerText = await page.locator('.v-settings-drawer').innerText();
     assert.equal(drawerText.includes('默认采样参数') || drawerText.includes('模型提供商 · ') || drawerText.includes('还没有模型提供商'), false, 'settings drawer keeps no model management UI');
     assert.ok(drawerText.includes('数据与备份'));
@@ -773,7 +773,7 @@ async function main() {
     const restoredProvider = await page.evaluate((id) => window.__itavern.settings.providers.find((p) => p.id === id), chatModel.id); assert.ok(restoredProvider); assert.equal(restoredProvider.model, 'mock-model'); assert.equal(restoredProvider.defaults.temperature, 0.34); assert.deepEqual(restoredProvider.extraParams, { top_k: 40, shared: 'model', model_only: 'yes' });
     await page.locator('.topbar .icon-btn[title="设置"]').click(); await page.waitForSelector('.v-settings-drawer');
     assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'data');
-    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份']);
+    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份', '账号安全']);
     await page.locator('.v-settings-drawer .settings-tab', { hasText: '数据备份' }).click(); await sleep(120);
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('规范化表'));
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('6 配置'));

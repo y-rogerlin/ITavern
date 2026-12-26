@@ -16,6 +16,7 @@ import math
 import os
 import secrets
 import ssl
+import tempfile
 import threading
 import time
 from http.cookies import SimpleCookie
@@ -246,7 +247,9 @@ class AuthGate:
         username = fields.get("username", [""])[0]
         password = fields.get("password", [""])[0]
         next_path = _safe_next(fields.get("next", ["/"])[0])
-        if self._verify(username, password):
+        with self.lock:
+            verified = self._verify(username, password)
+        if verified:
             with self.lock:
                 self.attempts.pop(ip, None)
                 token = secrets.token_urlsafe(32)
@@ -274,6 +277,100 @@ class AuthGate:
         if locked_now:
             msg += f" 尝试次数过多，请 {LOCK_SECONDS} 秒后再试。"
         self.send_login(handler, next_path, msg, 429 if locked_now else 401)
+
+    def _write_auth_config(self, cfg: dict) -> None:
+        directory = os.path.dirname(os.path.abspath(self.auth_file)) or "."
+        fd, tmp = tempfile.mkstemp(prefix=".auth-change-", dir=directory)
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8", newline="\n") as out:
+                json.dump(cfg, out, ensure_ascii=False, indent=2)
+                out.write("\n")
+                out.flush()
+                os.fsync(out.fileno())
+            try:
+                os.chmod(tmp, 0o600)
+            except OSError:
+                pass
+            os.replace(tmp, self.auth_file)
+        except Exception:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+            raise
+
+    def handle_change_password(self, handler) -> None:
+        if not self.enabled:
+            handler._json(400, {"ok": False, "error": "当前未启用登录门，无需修改密码"})
+            return
+        ip = handler.client_address[0]
+        try:
+            length = int(handler.headers.get("Content-Length", "0") or "0")
+            if length <= 0 or length > 8192:
+                raise ValueError("invalid body length")
+            body = json.loads(handler.rfile.read(length).decode("utf-8"))
+            if not isinstance(body, dict):
+                raise ValueError("invalid body")
+            current = body.get("currentPassword")
+            new = body.get("newPassword")
+            if not isinstance(current, str) or not isinstance(new, str) or not current or len(current) > 256:
+                raise ValueError("请输入当前密码和新密码")
+        except Exception:
+            handler._json(400, {"ok": False, "error": "提交内容无效，请重新填写"})
+            return
+        if len(new) < 8:
+            handler._json(400, {"ok": False, "error": "新密码至少需要 8 个字符"})
+            return
+        if len(new) > 128 or len(new.encode("utf-8")) > 256:
+            handler._json(400, {"ok": False, "error": "新密码过长，最多 128 个字符"})
+            return
+        if new == current:
+            handler._json(400, {"ok": False, "error": "新密码不能与当前密码相同"})
+            return
+        if new != new.strip():
+            handler._json(400, {"ok": False, "error": "新密码首尾不能包含空白字符"})
+            return
+        now = time.time()
+        with self.lock:
+            state = self.attempts.get(ip)
+            if state and state.get("blocked_until", 0) > now:
+                wait = max(1, math.ceil(state["blocked_until"] - now))
+                handler._json(429, {"ok": False, "error": f"尝试次数过多，请在 {wait} 秒后重试"})
+                return
+            if state and state.get("blocked_until", 0):
+                self.attempts.pop(ip, None)
+            try:
+                cfg = self._config()
+            except Exception:
+                handler._json(500, {"ok": False, "error": "认证配置不可读，密码未修改"})
+                return
+            if not self._verify(str(cfg["username"]), current):
+                state = self.attempts.setdefault(ip, {"count": 0, "blocked_until": 0})
+                state["count"] += 1
+                if state["count"] >= MAX_FAILS:
+                    state["blocked_until"] = now + LOCK_SECONDS
+                    state["count"] = 0
+                    handler._json(429, {"ok": False, "error": f"当前密码不正确，尝试次数过多，请 {LOCK_SECONDS} 秒后再试"})
+                else:
+                    left = MAX_FAILS - int(state["count"])
+                    handler._json(403, {"ok": False, "error": f"当前密码不正确，还可尝试 {left} 次"})
+                return
+            # Upgrade to at least 600k PBKDF2-SHA256 iterations; preserve unrelated fields and the username.
+            iterations = max(600_000, int(cfg.get("iterations") or 0))
+            salt = secrets.token_bytes(32)
+            updated = dict(cfg)
+            updated["salt"] = salt.hex()
+            updated["iterations"] = iterations
+            updated["password_hash"] = hashlib.pbkdf2_hmac("sha256", new.encode("utf-8"), salt, iterations).hex()
+            try:
+                self._write_auth_config(updated)
+            except Exception:
+                handler._json(500, {"ok": False, "error": "密码保存失败，原密码仍然有效，请稍后重试"})
+                return
+            # Every existing cookie becomes invalid, including this browser. Old password verifies no further.
+            self.sessions.clear()
+            self.attempts.clear()
+        handler._json(200, {"ok": True, "reloginRequired": True}, {"Set-Cookie": self._cookie("", 0, _request_is_https(handler))})
 
     def handle_logout(self, handler):
         token = self.session_token(handler) if self.enabled else None

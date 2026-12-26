@@ -390,7 +390,8 @@ export const useChatStore = defineStore('chat', () => {
     if (streamingId.value) stopGeneration();
     const settings = useSettingsStore();
     const configId = settings.activeChatConfig?.id || null;
-    const created = await session.createSession({ charId: cid, title: '新会话', configId });
+    const character = catalog.characters.find((c) => c.id === cid);
+    const created = await session.createSession({ charId: cid, title: character?.name || '未命名角色', configId });
     await session.selectSession(created.id);
     contextData.value = null;
     await addGreeting(created.id, cid);

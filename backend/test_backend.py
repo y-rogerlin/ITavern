@@ -1,4 +1,4 @@
-﻿"""Integration tests for the normalized ITavern backend.
+"""Integration tests for the normalized ITavern backend.
 
 Run: python -m unittest backend.test_backend -v
 
@@ -243,7 +243,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(boot["importLog"], [])
         self.assertEqual(boot["stats"]["messages"], 0)
         self.assertIs(boot["authRequired"], False)
-        self.assertEqual(boot["version"], "3.1.1")
+        self.assertEqual(boot["version"], "3.1.2")
         s = boot["settings"]
         self.assertEqual(s["settings"]["msgSize"], 17)
         self.assertEqual(s["settings"]["theme"], "ink-copper")
@@ -666,7 +666,7 @@ class BackendTests(unittest.TestCase):
         s = self.make_session(char["id"])
         self.assertTrue(s["id"].startswith("conv-"))
         self.assertEqual(s["charId"], char["id"])
-        self.assertEqual(s["title"], "新会话")
+        self.assertEqual(s["title"], "会话角色")  # new classic chats default to the character card name
         self.assertEqual(s["preview"], "")
         self.assertIs(s["pinned"], False)
         self.assertIsNone(s["presetId"])
@@ -721,7 +721,7 @@ class BackendTests(unittest.TestCase):
         self.assertIs(first["stopped"], False)
         self.assertEqual(first["meta"], {})
         self.assertTrue(first["createdAt"] and first["updatedAt"])
-        self.assertEqual(self.get_session(sid)["title"], "你好世界")  # auto title from first user message
+        self.assertEqual(self.get_session(sid)["title"], "分页角色")  # first user message never overwrites the character-name title
         for i in range(2, 13):
             role = "assistant" if i % 2 == 0 else "user"
             m = self.add_message(sid, {"role": role, "candidates": [f"消息{i:02d}"], "activeSwipe": 0})

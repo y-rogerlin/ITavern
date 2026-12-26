@@ -329,6 +329,32 @@ class Repo:
                 self._scrub_after_migration(conn)
             with transaction(conn):
                 self._ensure_model_catalog(conn)
+                self._migrate_session_titles(conn)
+
+    def _migrate_session_titles(self, conn):
+        """One-time: old auto titles came from placeholders/first user text; default them to character names."""
+        columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+        if "title_locked" in columns:
+            return
+        conn.execute("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0")
+        rows = conn.execute("SELECT s.id, s.title, c.name AS character_name FROM sessions s LEFT JOIN characters c ON c.id=s.character_id").fetchall()
+        for row in rows:
+            title = str(row["title"] or "")
+            name = str(row["character_name"] or "").strip()
+            first = conn.execute("SELECT candidates_json, active_swipe FROM messages WHERE session_id=? AND role='user' ORDER BY sequence ASC LIMIT 1", (row["id"],)).fetchone()
+            auto_title = ""
+            if first:
+                candidates = _loads(first["candidates_json"], [""])
+                index = int(first["active_swipe"] or 0)
+                raw = str(candidates[index]) if isinstance(candidates, list) and 0 <= index < len(candidates) else ""
+                auto_title = _preview_line(raw, 9999)
+                if len(auto_title) > 12:
+                    auto_title = auto_title[:11] + "…"
+            auto_generated = title in ("", "新会话") or (bool(auto_title) and title == auto_title)
+            if name and auto_generated:
+                conn.execute("UPDATE sessions SET title=? WHERE id=?", (name, row["id"]))
+            else:
+                conn.execute("UPDATE sessions SET title_locked=1 WHERE id=?", (row["id"],))
 
     def _ensure_model_catalog(self, conn):
         """Idempotent v0.8 migration: create default configs for used model+preset pairs and convert stage routes."""
@@ -1521,10 +1547,13 @@ class Repo:
             raise ValueError("charId is required")
         now = now_iso()
         sid = str(data.get("id") or new_id("conv"))
-        title = str(data.get("title") or "新会话")
         with self.db() as conn:
-            if not conn.execute("SELECT 1 FROM characters WHERE id=?", (cid,)).fetchone():
+            character = conn.execute("SELECT name FROM characters WHERE id=?", (cid,)).fetchone()
+            if not character:
                 raise KeyError("character not found")
+            requested_title = str(data.get("title") or "").strip()
+            auto_title = requested_title in ("", "新会话") or requested_title == str(character["name"] or "").strip()
+            title = str(character["name"] or "").strip() or "未命名角色" if auto_title else requested_title
             if conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
                 raise ValueError("session already exists")
             with transaction(conn):
@@ -1540,7 +1569,7 @@ class Repo:
                         raise ValueError("经典对话只能选择由「对话」模型与「对话」预设组成的配置")
                     preset_id = cfg["preset_id"]
                 # Legacy explicit preset ids are stored verbatim (build_context falls back if missing); config ids must exist.
-                conn.execute("INSERT INTO sessions(id,character_id,title,preview,pinned,preset_id,config_id,appearance_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?)", (sid, cid, title, "", 1 if data.get("pinned") else 0, preset_id, config_id, jdumps(data.get("appearance")) if data.get("appearance") else None, now, now))
+                conn.execute("INSERT INTO sessions(id,character_id,title,title_locked,preview,pinned,preset_id,config_id,appearance_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (sid, cid, title, 0 if auto_title else 1, "", 1 if data.get("pinned") else 0, preset_id, config_id, jdumps(data.get("appearance")) if data.get("appearance") else None, now, now))
             return self._session_from_row(conn, conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
 
     def update_session(self, sid: str, data: dict) -> dict | None:
@@ -1564,6 +1593,8 @@ class Repo:
                 if k == "presetId" and "configId" in data:
                     continue
                 sets.append(f"{col}=?"); args.append(v)
+                if k == "title":
+                    sets.append("title_locked=?"); args.append(1)
         if "appearance" in data:
             sets.append("appearance_json=?"); args.append(jdumps(data["appearance"]) if data["appearance"] else None)
         sets.append("updated_at=?"); args.append(now_iso())
@@ -1698,11 +1729,6 @@ class Repo:
                         (sid, seq, mid, new_role, jdumps(candidates), active, 1 if data.get("included", True) else 0, usage_json, 1 if data.get("stopped") else 0, meta_json, str(created_at), now),
                     )
                     created_new = True
-                    if appended and new_role == "user" and str(session["title"] or "") in ("", "新会话"):
-                        text = _preview_line(candidates[active], 9999)
-                        if text:
-                            title = text if len(text) <= 12 else text[:11] + "…"
-                            conn.execute("UPDATE sessions SET title=? WHERE id=?", (title, sid))
                 self._refresh_preview(conn, sid, touch=True)
             row = conn.execute("SELECT * FROM messages WHERE session_id=? AND id=?", (sid, mid)).fetchone()
             return self._message_from_row(row)
