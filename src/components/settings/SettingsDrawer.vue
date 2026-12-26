@@ -7,7 +7,7 @@ import { useSessionStore } from '../../stores/session';
 import { useImportStore } from '../../stores/import';
 import { useToastStore } from '../../stores/toast';
 import { usePluginsStore } from '../../stores/plugins';
-import { get, post, redirectIfUnauthorized } from '../../services/api';
+import { csrfHeaders, get, post, redirectIfUnauthorized } from '../../services/api';
 import { clearChatCache } from '../../composables/useChatPersistence';
 
 const app = useAppStore();
@@ -46,7 +46,7 @@ const includeSecrets = ref(false); const importing = ref(false); const importInp
 async function importState(e: Event) {
   const file = (e.target as HTMLInputElement).files?.[0]; (e.target as HTMLInputElement).value = ''; if (!file || importing.value) return; importing.value = true;
   try {
-    const data = JSON.parse(await file.text()); const resp = await fetch('/api/import', { method: 'POST', headers: { 'Content-Type': 'application/json' }, credentials: 'same-origin', body: JSON.stringify(data) });
+    const data = JSON.parse(await file.text()); const resp = await fetch('/api/import', { method: 'POST', headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') }, credentials: 'same-origin', body: JSON.stringify(data) });
     if (redirectIfUnauthorized(resp)) return;
     const res = await resp.json(); if (!resp.ok) throw new Error(res.error || `HTTP ${resp.status}`); await app.refresh(); await clearChatCache();
     toast.notify(`已导入 ${file.name}：脱敏占位保留本机凭据，新明文已在后台加密`); includeSecrets.value = false;

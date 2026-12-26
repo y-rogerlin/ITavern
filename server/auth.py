@@ -23,6 +23,7 @@ from http.cookies import SimpleCookie
 from urllib.parse import parse_qs, quote, unquote, urlsplit
 
 COOKIE_NAME = "lin_session"
+CSRF_COOKIE = "lin_csrf"
 MAX_FAILS = 5
 LOCK_SECONDS = 60
 
@@ -133,6 +134,33 @@ class AuthGate:
             value += "; Secure"
         return value
 
+    @staticmethod
+    def _cookie_value(handler, name: str) -> str:
+        raw = getattr(handler, "headers", {}).get("Cookie")
+        if not raw:
+            return ""
+        c = SimpleCookie()
+        try:
+            c.load(raw)
+        except Exception:
+            return ""
+        morsel = c.get(name)
+        value = morsel.value if morsel else ""
+        return value if isinstance(value, str) and 20 <= len(value) <= 128 and value.isascii() else ""
+
+    def _csrf_cookie(self, token: str, max_age: int, secure: bool = False) -> str:
+        # Readable by the same-origin app for the double-submit header; never carries session authority itself.
+        value = f"{CSRF_COOKIE}={token}; Path=/; Max-Age={int(max_age)}; SameSite=Lax"
+        if secure:
+            value += "; Secure"
+        return value
+
+    @classmethod
+    def _csrf_ok(cls, handler) -> bool:
+        cookie = cls._cookie_value(handler, CSRF_COOKIE)
+        supplied = str(getattr(handler, "headers", {}).get("X-CSRF-Token") or "").strip()
+        return bool(cookie and supplied and hmac.compare_digest(cookie, supplied))
+
     def session_token(self, handler):
         raw = handler.headers.get("Cookie")
         if not raw:
@@ -161,30 +189,30 @@ class AuthGate:
             return True
         return self.session_token(handler) is not None
 
-    @staticmethod
-    def _allowed_origins() -> set[str]:
-        raw = os.environ.get("LIN_TAVERN_ALLOWED_ORIGINS", "")
-        return {part.strip().rstrip("/").lower() for part in raw.split(",") if part.strip()}
-
     @classmethod
     def _same_origin(cls, handler) -> bool:
-        """Reject browser cross-site writes; honor explicit canonical origins behind a proxy/NAT."""
+        """Host-independent write check: canonical same-origin metadata OR a cookie-bound CSRF token.
+
+        The token fallback keeps login/API writes working behind proxies or NATs that rewrite Host, without a
+        deployment-specific hostname list in the product.
+        """
         if getattr(handler, "command", "GET") in ("GET", "HEAD", "OPTIONS"):
             return True
         fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
         origin = (handler.headers.get("Origin") or "").strip()
-        if origin and origin.rstrip("/").lower() in cls._allowed_origins():
+        if not origin and fetch_site not in ("cross-site", "same-site"):
             return True
-        if fetch_site in ("cross-site", "same-site"):
+        if origin and fetch_site not in ("cross-site", "same-site"):
+            try:
+                o = urlsplit(origin)
+                host = (handler.headers.get("Host") or "").strip().lower()
+                if o.scheme in ("http", "https") and bool(o.netloc) and o.netloc.lower() == host:
+                    return True
+            except Exception:
+                pass
+        if fetch_site == "cross-site":
             return False
-        if not origin:
-            return True
-        try:
-            o = urlsplit(origin)
-            host = (handler.headers.get("Host") or "").strip().lower()
-            return o.scheme in ("http", "https") and bool(o.netloc) and o.netloc.lower() == host
-        except Exception:
-            return False
+        return cls._csrf_ok(handler)
 
     def guard(self, handler, is_api: bool = False) -> bool:
         """Return True when request may proceed; otherwise send a response and False."""
@@ -220,8 +248,17 @@ class AuthGate:
             handler._send(503, "登录入口暂不可用。", "text/plain; charset=utf-8")
             return
         error_html = f'<div class="login-error" role="alert">{html.escape(error)}</div>' if error else ""
-        page = page.replace("{{ERROR_HTML}}", error_html).replace("{{NEXT}}", html.escape(_safe_next(next_path), quote=True))
-        handler._send(status, page, "text/html; charset=utf-8", {"Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'"})
+        token = self._cookie_value(handler, CSRF_COOKIE) or secrets.token_urlsafe(32)
+        page = page.replace("{{ERROR_HTML}}", error_html).replace("{{NEXT}}", html.escape(_safe_next(next_path), quote=True)).replace("{{CSRF_TOKEN}}", token)
+        field = f'<input type="hidden" name="csrf_token" value="{token}">'
+        if "{{CSRF_FIELD}}" in page:
+            page = page.replace("{{CSRF_FIELD}}", field)
+        elif 'name="csrf_token"' not in page:
+            page = page.replace("</form>", field + "</form>", 1)
+        handler._send(status, page, "text/html; charset=utf-8", {
+            "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src data:; form-action 'self'; base-uri 'none'",
+            "Set-Cookie": self._csrf_cookie(token, self.session_ttl, _request_is_https(handler)),
+        })
 
     def handle_login_get(self, handler):
         if not self.enabled:
@@ -236,9 +273,7 @@ class AuthGate:
         if not self.enabled:
             handler._error_json(404, "当前未启用登录门")
             return
-        if not self._same_origin(handler):
-            handler._error_json(403, "跨站请求已拒绝")
-            return
+        write_ok = self._same_origin(handler)
         ip = handler.client_address[0]
         now = time.time()
         wait = 0
@@ -259,6 +294,14 @@ class AuthGate:
             self.send_login(handler, "/", "提交内容无效，请重试。", 400)
             return
         fields = parse_qs(handler.rfile.read(length).decode("utf-8", "replace"), keep_blank_values=True)
+        if not write_ok:
+            cookie = self._cookie_value(handler, CSRF_COOKIE)
+            form_token = fields.get("csrf_token", [""])[0]
+            cross_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower() == "cross-site"
+            if cross_site or not cookie or not form_token or not hmac.compare_digest(cookie, form_token):
+                _log(f"origin rejected: path={urlsplit(handler.path).path[:100]} host={(handler.headers.get('Host') or '')[:80]} origin={(handler.headers.get('Origin') or '')[:100]} sec-fetch-site={(handler.headers.get('Sec-Fetch-Site') or '')[:20]} csrf=missing_or_mismatch")
+                handler._error_json(403, "跨站请求已拒绝")
+                return
         username = fields.get("username", [""])[0]
         password = fields.get("password", [""])[0]
         next_path = _safe_next(fields.get("next", ["/"])[0])
@@ -286,6 +329,7 @@ class AuthGate:
             secure = _request_is_https(handler)
             handler.send_response(303)
             handler.send_header("Set-Cookie", self._cookie(token, self.session_ttl, secure))
+            handler.send_header("Set-Cookie", self._csrf_cookie(secrets.token_urlsafe(32), self.session_ttl, secure))
             handler.send_header("Location", next_path)
             handler.send_header("Cache-Control", "no-store, max-age=0")
             handler.send_header("Content-Length", "0")
@@ -397,6 +441,7 @@ class AuthGate:
                 self.sessions.pop(token, None)
         handler.send_response(303)
         handler.send_header("Set-Cookie", self._cookie("", 0))
+        handler.send_header("Set-Cookie", self._csrf_cookie("", 0))
         handler.send_header("Location", "/login")
         handler.send_header("Cache-Control", "no-store, max-age=0")
         handler.send_header("Content-Length", "0")

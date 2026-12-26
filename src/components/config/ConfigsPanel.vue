@@ -6,7 +6,7 @@ import { useSettingsStore } from '../../stores/settings';
 import { useCatalogStore } from '../../stores/catalog';
 import { useToastStore } from '../../stores/toast';
 import { MODEL_KINDS, MODEL_KIND_META } from '../../constants/models';
-import { redirectIfUnauthorized } from '../../services/api';
+import { csrfHeaders, redirectIfUnauthorized } from '../../services/api';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -77,7 +77,7 @@ async function runInvoke() {
   try {
     const kind = c.kind;
     if (kind === 'chat') {
-      const res = await fetch('/api/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ configId: c.id, messages: [{ role: 'user', content: inv.input.trim() }] }) });
+      const res = await fetch('/api/chat/completions', { method: 'POST', headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') }, body: JSON.stringify({ configId: c.id, messages: [{ role: 'user', content: inv.input.trim() }] }) });
       if (redirectIfUnauthorized(res)) return;
       if (!res.ok) { let msg = `HTTP ${res.status}`; try { const e = await res.json(); msg = e.error || msg; } catch { /* */ } throw new Error(msg); }
       const raw = await res.text(); let text = ''; let errMsg = '';
@@ -90,7 +90,7 @@ async function runInvoke() {
       else if (kind === 'rerank') { payload.query = inv.query.trim(); payload.documents = inv.docs.split(/\n/).map((x: string) => x.trim()).filter(Boolean); }
       else if (kind === 'stt') { if (!audioPayload) throw new Error('请先选择音频文件'); payload.audioBase64 = audioPayload.b64; payload.filename = audioPayload.name; payload.mimeType = audioPayload.mime; if (inv.language.trim()) payload.language = inv.language.trim(); }
       else if (kind === 'tts') payload.input = inv.input.trim();
-      const res = await fetch(`/api/models/${kind}/invoke`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
+      const res = await fetch(`/api/models/${kind}/invoke`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') }, body: JSON.stringify(payload) });
       if (redirectIfUnauthorized(res)) return;
       const obj = await res.json();
       if (!res.ok) throw new Error(obj.error || `HTTP ${res.status}`);

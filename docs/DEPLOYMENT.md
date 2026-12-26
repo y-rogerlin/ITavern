@@ -173,7 +173,7 @@ LIN_TAVERN_TLS_CERT=/etc/itavern/tls/fullchain.pem
 LIN_TAVERN_TLS_KEY=/etc/itavern/tls/privkey.pem
 ```
 
-If a reverse proxy or NAT rewrites the upstream `Host` header, list the exact browser-facing canonical origins in `LIN_TAVERN_ALLOWED_ORIGINS` (comma-separated, scheme + host + non-default port). For example `LIN_TAVERN_ALLOWED_ORIGINS=http://tavern.example:8000`. These entries are explicitly trusted for state-changing browser requests; other origins, same-site unlisted subdomains and `null` are still rejected. Prefer preserving `Host`/`X-Forwarded-Host` over widening this allowlist.
+State-changing browser requests are protected by a host-independent CSRF design: canonical Origin/Host checks where available, plus an HttpOnly login session and a random double-submit token (`lin_csrf` cookie bound to a login-form field or `X-CSRF-Token` API header). The bundled UI attaches the header automatically. Reverse proxies/NATs may rewrite `Host`; no per-deployment origin list is needed in software or environment configuration. Do not strip the CSRF cookie/header. Non-browser clients must first GET `/login` and submit the rendered field, then send the rotated cookie value as `X-CSRF-Token` for unsafe API methods. Cross-site metadata is always rejected.
 
 The certificate and key must be readable by the service account; systemd's own ability to read the environment file does not grant the Python process access to the key. For direct LAN TLS, also change `--host 127.0.0.1` in the unit's `ExecStart` to the LAN address or `0.0.0.0`. This serves HTTPS on port 8765 unless another port is chosen. Keep the login gate enabled. Do not set `LIN_TAVERN_TLS_*` when a reverse proxy terminates TLS for a loopback backend.
 

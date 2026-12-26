@@ -53,6 +53,7 @@
       {{ERROR_HTML}}
       <form id="login-form" action="/login" method="post" autocomplete="on">
         <input type="hidden" name="next" value="{{NEXT}}">
+      <input type="hidden" name="csrf_token" value="{{CSRF_TOKEN}}">
         <label><span>账号</span><input id="login-username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required autofocus></label>
         <label><span>密码</span><input id="login-password" name="password" type="password" autocomplete="current-password" required></label>
         <button type="submit">登录</button>

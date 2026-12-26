@@ -32,8 +32,14 @@ async function parseJson(res: Response): Promise<any> {
   return data;
 }
 
+export function csrfHeaders(method = 'GET'): Record<string, string> {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(method.toUpperCase()) || typeof document === 'undefined') return {};
+  const match = document.cookie.split('; ').find((part) => part.startsWith('lin_csrf='));
+  return match ? { 'X-CSRF-Token': decodeURIComponent(match.slice('lin_csrf='.length)) } : {};
+}
+
 export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
-  const opts: RequestInit = { method, headers: {} };
+  const opts: RequestInit = { method, headers: csrfHeaders(method) };
   if (body !== undefined) {
     (opts.headers as Record<string, string>)['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -54,7 +60,7 @@ export async function uploadFiles(files: File[]): Promise<{ ok: boolean; rows: a
   const form = new FormData();
   files.forEach((f) => form.append('files', f, f.name));
   let res: Response;
-  try { res = await fetch('/api/import/preview', { method: 'POST', body: form }); } catch (err) {
+  try { res = await fetch('/api/import/preview', { method: 'POST', headers: csrfHeaders('POST'), body: form }); } catch (err) {
     throw new ApiError('上传失败：' + (err instanceof Error ? err.message : String(err)), 0);
   }
   return parseJson(res);
@@ -71,7 +77,7 @@ export async function streamChat(payload: unknown, handlers: SSEHandlers, signal
   let res: Response;
   try {
     res = await fetch('/api/chat/completions', {
-      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload), signal,
+      method: 'POST', headers: { 'Content-Type': 'application/json', ...csrfHeaders('POST') }, body: JSON.stringify(payload), signal,
     });
   } catch (err) {
     if (err instanceof DOMException && err.name === 'AbortError') throw err;

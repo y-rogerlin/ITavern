@@ -6,7 +6,7 @@ import hashlib
 import http.client
 import io
 import json
-import os
+import secrets
 import tempfile
 import threading
 import time
@@ -231,6 +231,11 @@ class _AuthHandler:
     def end_headers(self):
         pass
 
+    def _send(self, status, body, ctype="text/plain", extra=None):
+        self.status = status
+        self.raw = body
+        self.response_headers = list((extra or {}).items())
+
 
 def _auth_cfg(password="OldPass!234", iterations=1000):
     salt = bytes(range(32))
@@ -273,9 +278,9 @@ class AuthHardeningTests(unittest.TestCase):
         self.auth_file.write_text(json.dumps(_auth_cfg()), encoding="utf-8")
         self.gate = server_auth.AuthGate(enabled=True, auth_file=str(self.auth_file), login_page="unused")
 
-    def login(self, headers=None, password="OldPass!234", gate=None):
+    def login(self, headers=None, password="OldPass!234", gate=None, fields=None):
         gate = gate or self.gate
-        body = urlencode({"username": "admin", "password": password, "next": "/chat"}).encode("utf-8")
+        body = urlencode({"username": "admin", "password": password, "next": "/chat", **(fields or {})}).encode("utf-8")
         handler = _AuthHandler(body, headers=headers)
         with mock.patch.object(gate, "_verify", return_value=True) as verify:
             gate.handle_login_post(handler)
@@ -295,21 +300,46 @@ class AuthHardeningTests(unittest.TestCase):
                 verify.assert_not_called()
                 self.assertEqual(self.gate.sessions, {})
 
-    def test_explicit_trusted_origins_cover_proxy_host_rewrite_but_never_wildcard(self):
-        allowed = "http://www.tavern.example:8000, http://tavern.example:8000/"
-        with mock.patch.dict(os.environ, {"LIN_TAVERN_ALLOWED_ORIGINS": allowed}):
-            for origin in ("http://www.tavern.example:8000", "http://tavern.example:8000"):
+    def test_host_independent_csrf_allows_any_rewritten_origin_only_with_cookie_bound_form_token(self):
+        csrf = secrets.token_urlsafe(32)
+        # Works for arbitrary browser-facing domains even when upstream NAT rewrites Host. No origin list exists.
+        for origin in ("http://www.arbitrary.example:8000", "http://192.0.2.10:8000", "https://chat.other.test"):
+            with self.subTest(origin=origin):
                 self.gate.sessions.clear()
-                handler, verify = self.login({"Host": "10.0.0.5:8000", "Origin": origin, "Sec-Fetch-Site": "same-site"})
+                headers = {"Host": "10.0.0.5:8000", "Origin": origin, "Sec-Fetch-Site": "same-site", "Cookie": f"lin_csrf={csrf}"}
+                handler, verify = self.login(headers, fields={"csrf_token": csrf})
                 verify.assert_called_once(); self.assertEqual(handler.status, 303); self.assertEqual(len(self.gate.sessions), 1)
-            for headers in (
-                {"Host": "10.0.0.5:8000", "Origin": "http://evil.example:8000", "Sec-Fetch-Site": "same-site"},
-                {"Host": "10.0.0.5:8000", "Origin": "null"},
-                {"Host": "10.0.0.5:8000", "Origin": "http://www.tavern.example:8000.evil.example"},
-            ):
-                self.gate.sessions.clear(); handler, verify = self.login(headers); verify.assert_not_called(); self.assertEqual(handler.status, 403)
-        with mock.patch.dict(os.environ, {"LIN_TAVERN_ALLOWED_ORIGINS": ""}):
-            self.gate.sessions.clear(); handler, verify = self.login({"Host": "10.0.0.5:8000", "Origin": "http://www.tavern.example:8000", "Sec-Fetch-Site": "same-site"}); verify.assert_not_called(); self.assertEqual(handler.status, 403)
+        for headers, fields in (
+            ({"Host": "10.0.0.5:8000", "Origin": "http://www.arbitrary.example:8000", "Sec-Fetch-Site": "same-site"}, {}),
+            ({"Host": "10.0.0.5:8000", "Origin": "http://www.arbitrary.example:8000", "Sec-Fetch-Site": "same-site", "Cookie": f"lin_csrf={csrf}"}, {"csrf_token": secrets.token_urlsafe(32)}),
+            ({"Host": "10.0.0.5:8000", "Origin": "http://evil.example:8000", "Sec-Fetch-Site": "same-site", "Cookie": f"lin_csrf={csrf}"}, {"csrf_token": "attacker-guessed-cookie-value-1234567890"}),
+            ({"Host": "10.0.0.5:8000", "Origin": "null", "Sec-Fetch-Site": "cross-site", "Cookie": f"lin_csrf={csrf}"}, {"csrf_token": csrf}),
+        ):
+            self.gate.sessions.clear(); handler, verify = self.login(headers, fields=fields); verify.assert_not_called(); self.assertEqual(handler.status, 403)
+
+    def test_api_write_accepts_csrf_pair_when_host_rewritten_and_rejects_before_auth_state(self):
+        csrf = secrets.token_urlsafe(32)
+        def probe(headers):
+            h = _AuthHandler(headers={"Host": "10.0.0.5:8000", "Origin": "http://www.arbitrary.example:8000", "Sec-Fetch-Site": "same-site", **headers})
+            h.command = "POST"
+            return self.gate._same_origin(h)
+        self.assertTrue(probe({"Cookie": f"lin_csrf={csrf}", "X-CSRF-Token": csrf}))
+        self.assertFalse(probe({}))
+        self.assertFalse(probe({"Cookie": f"lin_csrf={csrf}", "X-CSRF-Token": "wrong"}))
+        self.assertFalse(probe({"Cookie": "lin_csrf=attacker-value-123456789012345678", "X-CSRF-Token": "attacker-value-123456789012345678", "Origin": "http://evil.example", "Sec-Fetch-Site": "cross-site"}))
+
+    def test_real_login_form_renders_hidden_token_and_sets_readable_csrf_cookie(self):
+        import re
+        self.gate.login_page = str(Path(__file__).resolve().parents[1] / "deploy" / "login.html")
+        h = _AuthHandler(headers={"Host": "10.0.0.5:8000"})
+        h.command = "GET"; h.path = "/login"
+        self.gate.handle_login_get(h)
+        self.assertEqual(h.status, 200)
+        cookie = next(v for k, v in h.response_headers if k.lower() == "set-cookie")
+        self.assertIn("lin_csrf=", cookie); self.assertNotIn("HttpOnly", cookie); self.assertIn("SameSite=Lax", cookie)
+        token = cookie.split(";", 1)[0].split("=", 1)[1]
+        self.assertIn(f'name="csrf_token" value="{token}"', h.raw)
+        self.assertNotIn("{{CSRF_TOKEN}}", h.raw)
 
     def test_same_origin_and_no_metadata_form_clients_still_log_in(self):
         for headers in (
