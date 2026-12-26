@@ -1,4 +1,4 @@
-"""Regression tests for v2.2.2 backend audit findings F2 (memory outbox race), F3 (stale media recovery), F4 (negative_prompt alias)."""
+"""Regression tests for v2.2.3 backend audit findings F2 (memory outbox race), F3 (stale media recovery), F4 (negative_prompt alias)."""
 from __future__ import annotations
 
 import base64
@@ -26,6 +26,13 @@ PNG = b"\x89PNG\r\n\x1a\n" + b"audit-f3-recovered-image" * 2
 
 class AuditStageRegressionTests(unittest.TestCase):
     def setUp(self):
+        # Plugin runtime shutdown deliberately removes all backend.stage import roots; re-register source tree for this isolated unit test.
+        import backend as backend_pkg
+        import importlib
+        from plugins.stage.tests import PLUGIN_BACKEND
+        if PLUGIN_BACKEND not in backend_pkg.__path__:
+            backend_pkg.__path__.append(PLUGIN_BACKEND)
+        importlib.invalidate_caches()
         self._td = tempfile.TemporaryDirectory(ignore_cleanup_errors=True)
         self.repo = Repo(self._td.name); self.repo.init()
         self.store = StageStore(self.repo.db_path); self.store.init()

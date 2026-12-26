@@ -629,7 +629,7 @@ class PluginHttpTests(unittest.TestCase):
         broken_raw = make_stage_package(source_dir=source)
         with running_server(self.tmp) as (api, server, data, plugins, catalog):
             status, _, _, payload = call(api, "POST", "/api/plugins/install", raw=broken_raw, headers={"Content-Type": "application/zip"})
-            self.assertEqual(status, 500)
+            self.assertEqual(status, 500, payload)
             self.assertEqual(payload["code"], "plugin_activation_failed")
             self.assertIsNone(backend_main.STAGE)
             self.assertIsNone(server.stage)

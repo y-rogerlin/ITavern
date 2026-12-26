@@ -681,7 +681,8 @@ class PluginManager:
                 pass
 
     def _purge_stage_modules(self) -> None:
-        for name in [n for n in list(sys.modules) if n == "backend.stage" or n.startswith("backend.stage.")]:
+        # Some ST-era helpers and tests imported the plugin under top-level `stage.*`; drop both namespaces.
+        for name in [n for n in list(sys.modules) if n in ("stage", "backend.stage") or n.startswith(("stage.", "backend.stage."))]:
             sys.modules.pop(name, None)
         backend_pkg = sys.modules.get("backend")
         if backend_pkg is not None and hasattr(backend_pkg, "stage"):
@@ -727,8 +728,11 @@ class PluginManager:
         self._deactivate_stage_locked()
         import backend as backend_pkg
         backend_root_text = str(backend_root)
-        if backend_root_text not in backend_pkg.__path__:
-            backend_pkg.__path__.append(backend_root_text)
+        core_backend = os.path.normcase(os.path.realpath(str(pathlib.Path(__file__).resolve().parent)))
+        # Drop any stale runtime roots left by prior managers before resolving plugin modules; otherwise Python may
+        # import an older stage.service from a temp install instead of the verified candidate being activated.
+        backend_pkg.__path__[:] = [entry for entry in backend_pkg.__path__ if os.path.normcase(os.path.realpath(str(entry))) == core_backend]
+        backend_pkg.__path__.insert(0, backend_root_text)
         self._active_backend_path = backend_root_text
         service = None
         try:
