@@ -18,45 +18,21 @@ jobs:
         run: |
           set -euo pipefail
           api="${GITHUB_API_URL:-https://api.github.com}/repos/${GITHUB_REPOSITORY}"
-          curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw+json" \
-            "${api}/contents/package.json?ref=${GITHUB_REF_NAME}" -o /tmp/itavern-package.json
+          fetch() {
+            curl -fsSL -H "Authorization: Bearer ${GH_TOKEN}" -H "Accept: application/vnd.github.raw+json" \
+              "${api}/contents/$1?ref=${GITHUB_REF_NAME}" -o "$2"
+          }
+          fetch package.json /tmp/itavern-package.json
+          fetch "docs/releases/${GITHUB_REF_NAME}.md" /tmp/itavern-release-notes.md
           version="$(python3 -c 'import json; print(json.load(open("/tmp/itavern-package.json"))["version"])')"
           test "v${version}" = "${GITHUB_REF_NAME}"
+          test -s /tmp/itavern-release-notes.md
           if gh release view "${GITHUB_REF_NAME}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
             echo "Release ${GITHUB_REF_NAME} already exists."
             exit 0
           fi
-          notes="$(cat <<'EOF'
-          # ITavern 1.0.0
-
-          **首个正式版本：本地优先的 AI 角色对话与写作工作台。**
-
-          ## 主要能力
-
-          - 角色卡、世界书、预设提示词、长期记忆与规范化资料管理。
-          - 满屏经典聊天、流式回复、候选/编辑/分支/重新生成、真实模型调用后台与上下文预算。
-          - 六类模型配置（对话／嵌入／生图／重排／STT／TTS）；AES-256-GCM 凭据静态加密、默认脱敏配置导出。
-          - 消息内嵌媒体：`/画` 生图、输入框内置语音转写、按助手消息朗读；可选受限规划、自动配图/朗读、语音自动发送。
-          - 可选签名剧情插件：单窗口多模型、导演选角、逐刻调度、记忆与媒体；核心默认不包含剧情界面。
-          - 实验性 SillyTavern 兼容：GitHub 固定提交安装、不透明源沙箱；实测官方 EmojiPicker、TypingIndicator。
-
-          ## 1.0 发布加固
-
-          - 修复非聊天模型跨源重定向携带凭据、慢聊天媒体任务过期丢结果、登录改密竞态、登录 CSRF。
-          - 同源麦克风 Permissions-Policy 修复；360px 安卓/760px 平板 Chromium 响应式与触控回归。
-          - 跨平台 Python Launcher、Linux systemd 模板；构建关键资源与签名官方 Stage 包纳入仓库。
-          - 重写 README/ARCHITECTURE/部署与审计文档，清理过时工具、死代码和重复旧版本地产物。
-
-          ## 验证与边界
-
-          - 后端串行回归 149/149；真实 Edge：经典 20/20、媒体 13/13、插件抽屉 5/5、ST 9/9、移动 5/5。
-          - 公网/局域网使用必须开启登录门并配置 HTTPS/可信反向代理。
-          - 配置 JSON 导出不是整库备份，主密钥需单独离线备份。
-          - ST 兼容仅受控子集；自动媒体高并发预算与实体 Android 真机验证列为已知限制。详见仓库 v1.0.0 审计报告。
-          EOF
-          )"
           gh release create "${GITHUB_REF_NAME}" \
             --repo "${GITHUB_REPOSITORY}" \
             --verify-tag \
             --title "ITavern ${GITHUB_REF_NAME}" \
-            --notes "${notes}"
+            --notes-file /tmp/itavern-release-notes.md

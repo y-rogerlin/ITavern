@@ -27,6 +27,10 @@ MAX_FAILS = 5
 LOCK_SECONDS = 60
 
 
+def _log(message: str) -> None:
+    print(f"[itavern-auth] {message}", flush=True)
+
+
 def _unsafe_next(value: str) -> bool:
     if not value.startswith("/") or value.startswith("//") or "\\" in value:
         return True
@@ -158,14 +162,21 @@ class AuthGate:
         return self.session_token(handler) is not None
 
     @staticmethod
-    def _same_origin(handler) -> bool:
-        """Reject browser cross-site state changes; non-browser CLI requests have no Origin/Fetch metadata."""
+    def _allowed_origins() -> set[str]:
+        raw = os.environ.get("LIN_TAVERN_ALLOWED_ORIGINS", "")
+        return {part.strip().rstrip("/").lower() for part in raw.split(",") if part.strip()}
+
+    @classmethod
+    def _same_origin(cls, handler) -> bool:
+        """Reject browser cross-site writes; honor explicit canonical origins behind a proxy/NAT."""
         if getattr(handler, "command", "GET") in ("GET", "HEAD", "OPTIONS"):
             return True
         fetch_site = (handler.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        origin = (handler.headers.get("Origin") or "").strip()
+        if origin and origin.rstrip("/").lower() in cls._allowed_origins():
+            return True
         if fetch_site in ("cross-site", "same-site"):
             return False
-        origin = (handler.headers.get("Origin") or "").strip()
         if not origin:
             return True
         try:
@@ -181,6 +192,7 @@ class AuthGate:
             handler._error_json(403, "未启用登录时仅允许通过本机回环地址访问")
             return False
         if not self._same_origin(handler):
+            _log(f"origin rejected: path={urlsplit(handler.path).path[:100]} host={(handler.headers.get('Host') or '')[:80]} origin={(handler.headers.get('Origin') or '')[:100]} sec-fetch-site={(handler.headers.get('Sec-Fetch-Site') or '')[:20]}")
             handler._error_json(403, "跨站请求已拒绝")
             return False
         if not self.enabled or self.is_authenticated(handler):

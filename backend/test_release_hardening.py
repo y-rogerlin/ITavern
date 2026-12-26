@@ -6,6 +6,7 @@ import hashlib
 import http.client
 import io
 import json
+import os
 import tempfile
 import threading
 import time
@@ -293,6 +294,22 @@ class AuthHardeningTests(unittest.TestCase):
                 self.assertEqual(handler.status, 403)
                 verify.assert_not_called()
                 self.assertEqual(self.gate.sessions, {})
+
+    def test_explicit_trusted_origins_cover_proxy_host_rewrite_but_never_wildcard(self):
+        allowed = "http://www.tavern.example:8000, http://tavern.example:8000/"
+        with mock.patch.dict(os.environ, {"LIN_TAVERN_ALLOWED_ORIGINS": allowed}):
+            for origin in ("http://www.tavern.example:8000", "http://tavern.example:8000"):
+                self.gate.sessions.clear()
+                handler, verify = self.login({"Host": "10.0.0.5:8000", "Origin": origin, "Sec-Fetch-Site": "same-site"})
+                verify.assert_called_once(); self.assertEqual(handler.status, 303); self.assertEqual(len(self.gate.sessions), 1)
+            for headers in (
+                {"Host": "10.0.0.5:8000", "Origin": "http://evil.example:8000", "Sec-Fetch-Site": "same-site"},
+                {"Host": "10.0.0.5:8000", "Origin": "null"},
+                {"Host": "10.0.0.5:8000", "Origin": "http://www.tavern.example:8000.evil.example"},
+            ):
+                self.gate.sessions.clear(); handler, verify = self.login(headers); verify.assert_not_called(); self.assertEqual(handler.status, 403)
+        with mock.patch.dict(os.environ, {"LIN_TAVERN_ALLOWED_ORIGINS": ""}):
+            self.gate.sessions.clear(); handler, verify = self.login({"Host": "10.0.0.5:8000", "Origin": "http://www.tavern.example:8000", "Sec-Fetch-Site": "same-site"}); verify.assert_not_called(); self.assertEqual(handler.status, 403)
 
     def test_same_origin_and_no_metadata_form_clients_still_log_in(self):
         for headers in (
