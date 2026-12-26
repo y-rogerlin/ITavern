@@ -346,9 +346,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.1.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.1.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.1.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.1.1", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -381,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.1.0"
+                data["version"] = "1.1.1"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -1363,6 +1363,8 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | Non
     STAGE = manager.stage_service
     ST_COMPAT_MANAGER = STCompatManager(data_dir=REPO.data_dir)
     server.st_compat_manager = ST_COMPAT_MANAGER  # type: ignore[attr-defined]
+    if SUMMARY_ADAPTER is not None:
+        SUMMARY_ADAPTER.set_attachment_check(lambda: any(item.get("enabled") and (item.get("compatibility", {}).get("adapter") or {}).get("mode") == "experimental-ui-only" for item in ST_COMPAT_MANAGER.state().get("items", [])))
     return server
 
 

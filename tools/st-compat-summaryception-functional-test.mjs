@@ -267,7 +267,7 @@ async function run() {
     assert.equal(installed.compatibility.adapter.mode, 'experimental-ui-only');
     const defaultState = await adapterState(session.id);
     assert.deepEqual(defaultState.settings, { enabled: false, configId: null, maxChars: 1200, maxInputChars: 16000, maxOutputTokens: 320, timeoutSeconds: 30 }, 'ITavern-owned memory adapter is explicitly OFF by default');
-    assert.deepEqual(defaultState.effective, { enabled: false, hasSummary: false, promptContributionActive: false });
+    assert.deepEqual(defaultState.effective, { attached: true, enabled: false, hasSummary: false, promptContributionActive: false });
     assert.deepEqual(new Set(defaultState.configs.map((cfg) => cfg.id)), new Set([chatConfig.id, summaryConfig.id]), 'only safe chat/text config choices exposed');
     assert.equal(JSON.stringify(defaultState).includes(CHAT_SECRET) || JSON.stringify(defaultState).includes(SUMMARY_SECRET), false, 'adapter state never exposes provider secrets');
     trace.defaultState = defaultState.settings;
@@ -449,7 +449,20 @@ async function run() {
   });
   if (failures.length) return;
 
-  await step('6. 显式关闭适配器后第四次真实聊天请求不再包含摘要；clear 删除自有摘要，不影响任何宿主消息', async () => {
+  await step('6. 显式关闭适配器后第四次真实聊天请求不再包含摘要；扩展停用立即撤销注入而重新启用恢复保留摘要；clear 删除自有摘要，不影响任何宿主消息', async () => {
+    // The extension lifecycle gates the native adapter even though its saved preference remains enabled.
+    await post(`/api/st-compat/extensions/${EXT_ID}/disable`, {});
+    const detached = await adapterState(sid);
+    assert.equal(detached.settings.enabled, true, 'detaching the extension keeps the saved adapter preference');
+    assert.equal(detached.effective.attached, false); assert.equal(detached.effective.enabled, false); assert.equal(detached.effective.promptContributionActive, false, 'disabled extension cannot keep injecting memory');
+    const ctxDetached = await post(`/api/sessions/${sid}/context`, {});
+    assert.equal(JSON.stringify(ctxDetached.messages).includes(FRAME_HEADER) || JSON.stringify(ctxDetached.messages).includes(SUMMARY_MARKER), false, 'detached extension context has no summary');
+    assert.equal(ctxDetached.summaryception, undefined);
+    await post(`/api/st-compat/extensions/${EXT_ID}/enable`, {});
+    const reattached = await adapterState(sid);
+    assert.equal(reattached.effective.attached, true); assert.equal(reattached.effective.enabled, true); assert.equal(reattached.effective.promptContributionActive, true, 're-enabled pinned extension restores retained summary contribution');
+    const ctxReattached = await post(`/api/sessions/${sid}/context`, {});
+    assert.equal(JSON.stringify(ctxReattached.messages).includes(SUMMARY_MARKER), true, 'reattached extension resumes framed summary injection');
     const disabled = await post(`${API}/settings`, { enabled: false, sessionId: sid });
     assert.equal(disabled.settings.enabled, false);
     assert.equal(disabled.effective.promptContributionActive, false, 'disabling removes prompt contribution immediately');

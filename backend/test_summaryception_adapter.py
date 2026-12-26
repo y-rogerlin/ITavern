@@ -64,7 +64,7 @@ class SummaryceptionAdapterTests(unittest.TestCase):
         self.assertEqual(state["settings"], DEFAULT_SETTINGS)
         self.assertFalse(state["settings"]["enabled"])
         self.assertIsNone(state["settings"]["configId"])
-        self.assertEqual(state["effective"], {"enabled": False, "hasSummary": False, "promptContributionActive": False})
+        self.assertEqual(state["effective"], {"attached": True, "enabled": False, "hasSummary": False, "promptContributionActive": False})
         self.assertEqual({cfg["id"] for cfg in state["configs"]}, {self.config["id"], self.chat_config["id"]})
         self.assertNotIn(SECRET, json.dumps(state))
         self.assertNotIn("apiKey", json.dumps(state["configs"]))

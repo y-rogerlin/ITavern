@@ -137,7 +137,19 @@ class SummaryceptionAdapter:
         self.path = os.path.join(self.data_dir, "summaryception-adapter.json")
         self._lock = threading.RLock()
         self._inflight: set[str] = set()
+        self._attachment_check = None
         self._data = self._load()
+
+    def set_attachment_check(self, predicate) -> None:
+        self._attachment_check = predicate
+
+    def _attached(self) -> bool:
+        if self._attachment_check is None:
+            return True
+        try:
+            return bool(self._attachment_check())
+        except Exception:
+            return False
 
     # ---- storage ----
     def _load(self) -> dict:
@@ -242,7 +254,7 @@ class SummaryceptionAdapter:
             "upstream": dict(UPSTREAM_PIN),
             "settings": settings,
             "configs": self._safe_configs(),
-            "effective": {"enabled": bool(settings.get("enabled")), "hasSummary": bool(summary), "promptContributionActive": bool(settings.get("enabled") and summary)},
+            "effective": {"attached": self._attached(), "enabled": bool(settings.get("enabled") and self._attached()), "hasSummary": bool(summary), "promptContributionActive": bool(settings.get("enabled") and self._attached() and summary)},
             "session": ({
                 "id": str(session_id),
                 "hasSummary": bool(summary),
@@ -307,7 +319,7 @@ class SummaryceptionAdapter:
             settings = copy.deepcopy(self._data["settings"])
             entry = copy.deepcopy(self._data["sessions"].get(sid, {}))
         summary = str(entry.get("summary") or "").strip()
-        if not settings.get("enabled") or not summary:
+        if not settings.get("enabled") or not summary or not self._attached():
             return context
         max_chars = int(settings.get("maxChars") or DEFAULT_SETTINGS["maxChars"])
         if len(summary) > max_chars:
@@ -349,6 +361,8 @@ class SummaryceptionAdapter:
             settings = copy.deepcopy(self._data["settings"])
             if not settings.get("enabled"):
                 raise STCompatError("Summaryception host memory is disabled", 409, "summary_adapter_disabled")
+            if not self._attached():
+                raise STCompatError("disable or uninstall detached the pinned Summaryception extension; host memory is inactive", 409, "summary_adapter_detached")
             if not settings.get("configId"):
                 raise STCompatError("no summary text config is bound", 409, "summary_config_required")
             if session_id in self._inflight:
@@ -449,7 +463,7 @@ class SummaryceptionAdapter:
                 return False
             with self._lock:
                 settings = self._data["settings"]
-                if not settings.get("enabled") or not settings.get("configId") or session_id in self._inflight:
+                if not settings.get("enabled") or not settings.get("configId") or session_id in self._inflight or not self._attached():
                     return False
             trigger = "auto:" + str(message.get("id") or "")
 

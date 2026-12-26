@@ -168,3 +168,8 @@ SillyTavern 的 UI 扩展不是一套稳定的跨宿主插件 ABI，而是**直�
 - 官方真实设置面板在沙箱可打开，但全部 functional controls禁用，无宿主要求的 secret/generation/injection bridge。
 - 可用功能是 **ITavern host-owned single-pass summary**：由原生面板选择单独的有效文字模型、限额，显式开启后对已提交消息生成摘要，持久于 `summaryception-adapter.json`，以不可信历史数据框定进入后续 `/context` 与聊天出站消息。关闭立即撤销，clear只删适配器记忆；上游失败保留旧摘要且不影响正文；模型调用走既有账本，使用独立配置凭据且不下发浏览器。
 - 与官方差异：不运行官方递归层级/去重摘要器、Profile/Ollama连接UI、regex记忆重写、slash命令或自动消息隐藏；原生摘要面板为必需入口。
+
+
+### 生命周期（v1.1.1）
+
+主机摘要的 effective.enabled 同时要求保存偏好 enabled=true 与已安装固定提交扩展当前 enabled=true（effective.attached）。停用或卸载扩展立即停止注入与新摘要自动生成；重新启用扩展恢复已保留摘要。配置仍保留以便用户做决定；彻底不调用可同时关闭摘要开关。原生面板只在活动扩展工作区出现。
