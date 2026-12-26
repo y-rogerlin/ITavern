@@ -290,14 +290,18 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.1", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
             if path == "/logout":
                 AUTH.handle_logout(self); return
+            # Opaque-origin iframe modules cannot send the host session cookie or a same-origin header. These routes
+            # serve only integrity-verified static files from an enabled installed extension; settings/API stay gated.
+            if path.startswith(ST_COMPAT_ASSET_PREFIX) or path.startswith(ST_THIRD_PARTY_ASSET_PREFIX):
+                self._serve_st_compat_asset(path); return
             if not AUTH.guard(self, is_api=path.startswith("/api/")):
                 return
             if path == "/api/export":
@@ -321,7 +325,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.3.0"
+                data["version"] = "2.3.1"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
