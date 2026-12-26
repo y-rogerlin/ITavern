@@ -36,7 +36,8 @@ export const useChatStore = defineStore('chat', () => {
   const contextData = ref<ContextData | null>(null);
   const contextLoading = ref(false);
   const inspectorOpen = ref(true);
-  const fullscreen = ref(false);
+  const fullscreen = ref(true);
+  const backstageOpen = ref(false);
   const mobileConvsOpen = ref(false);
   const isStreaming = computed(() => !!streamingId.value);
   const lastAssistant = computed(() => {
@@ -124,7 +125,7 @@ export const useChatStore = defineStore('chat', () => {
     let stopped = false;
     try {
       // Send only the config reference at request time: model advanced defaults + preset overrides resolve live on the backend.
-      await streamChat({ configId: ctx.configId, messages: ctx.messages }, {
+      await streamChat({ configId: ctx.configId, messages: ctx.messages, sessionId: origin.sid, messageId: target.id, mode }, {
         onDelta: (delta) => appendCandidateDelta(target, delta),
         onUsage: (usage) => { target.usage = usage; },
         onReasoning: () => { /* reasoning can be surfaced later; display stays token-isolated */ },
@@ -370,5 +371,5 @@ export const useChatStore = defineStore('chat', () => {
     const next = updater({ ...(s.appearance || {}) });
     await session.updateSession(s.id, { appearance: next });
   }
-  return { composer, streamingId, error, authorNoteOn, authorNote, contextData, contextLoading, inspectorOpen, fullscreen, mobileConvsOpen, isStreaming, lastAssistant, lastUsage, refreshContext, setBusy, sendMessage, regenerateMessage, continueMessage, stopGeneration, swipeMessage, editMessage, toggleInclude, deleteMessage, branchMessage, switchConversation, createConversation, startChatForCharacter, deleteConversation, updateSessionAppearance };
+  return { composer, streamingId, error, authorNoteOn, authorNote, contextData, contextLoading, inspectorOpen, fullscreen, backstageOpen, mobileConvsOpen, isStreaming, lastAssistant, lastUsage, refreshContext, setBusy, sendMessage, regenerateMessage, continueMessage, stopGeneration, swipeMessage, editMessage, toggleInclude, deleteMessage, branchMessage, switchConversation, createConversation, startChatForCharacter, deleteConversation, updateSessionAppearance };
 });

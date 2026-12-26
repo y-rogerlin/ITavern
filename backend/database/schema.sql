@@ -229,6 +229,34 @@ CREATE TABLE IF NOT EXISTS pending_imports (
   created_at TEXT NOT NULL
 );
 
+CREATE TABLE IF NOT EXISTS chat_model_calls (
+  id TEXT PRIMARY KEY,
+  session_id TEXT REFERENCES sessions(id) ON DELETE CASCADE,
+  message_id TEXT,
+  mode TEXT NOT NULL DEFAULT 'chat',
+  config_id TEXT,
+  config_name TEXT NOT NULL DEFAULT '',
+  model TEXT NOT NULL DEFAULT '',
+  provider_id TEXT,
+  provider_name TEXT NOT NULL DEFAULT '',
+  preset_id TEXT,
+  preset_name TEXT NOT NULL DEFAULT '',
+  stream INTEGER NOT NULL DEFAULT 1,
+  status TEXT NOT NULL DEFAULT 'running',
+  prompt_tokens INTEGER NOT NULL DEFAULT 0,
+  completion_tokens INTEGER NOT NULL DEFAULT 0,
+  total_tokens INTEGER NOT NULL DEFAULT 0,
+  cached_tokens INTEGER NOT NULL DEFAULT 0,
+  first_token_ms INTEGER,
+  latency_ms INTEGER,
+  output_chars INTEGER NOT NULL DEFAULT 0,
+  error_message TEXT NOT NULL DEFAULT '',
+  started_at TEXT NOT NULL,
+  finished_at TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_chat_calls_session_started ON chat_model_calls(session_id, started_at DESC);
+CREATE INDEX IF NOT EXISTS idx_chat_calls_session_status ON chat_model_calls(session_id, status);
+
 CREATE TABLE IF NOT EXISTS archive_items (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,

@@ -2711,6 +2711,72 @@ class Repo:
                     conn.execute("UPDATE providers SET connected=1 WHERE id=?", (pid,))
             return self._read_settings(conn)
 
+    # ---------------- classic chat model-call ledger / backstage ----------------
+    def begin_chat_call(self, *, session_id=None, message_id=None, mode="chat", config_id=None, config_name="", model="",
+                        provider_id=None, provider_name="", preset_id=None, preset_name="", stream=True) -> str:
+        call_id = new_id("chatcall")
+        with self.db() as conn:
+            with transaction(conn):
+                if session_id and conn.execute("SELECT 1 FROM sessions WHERE id=?", (str(session_id),)).fetchone() is None:
+                    session_id = None
+                conn.execute(
+                    "INSERT INTO chat_model_calls(id,session_id,message_id,mode,config_id,config_name,model,provider_id,provider_name,preset_id,preset_name,stream,status,started_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (call_id, str(session_id) if session_id else None, str(message_id)[:160] if message_id else None, str(mode or "chat")[:32], config_id, str(config_name or "")[:200], str(model or "")[:200], provider_id, str(provider_name or "")[:200], preset_id, str(preset_name or "")[:200], 1 if stream else 0, "running", now_iso()),
+                )
+        return call_id
+
+    @staticmethod
+    def _chat_call_from_row(row) -> dict:
+        return {
+            "id": row["id"], "sessionId": row["session_id"], "messageId": row["message_id"], "mode": row["mode"],
+            "configId": row["config_id"], "configName": row["config_name"], "model": row["model"], "providerId": row["provider_id"], "providerName": row["provider_name"],
+            "presetId": row["preset_id"], "presetName": row["preset_name"], "stream": bool(row["stream"]), "status": row["status"],
+            "promptTokens": int(row["prompt_tokens"] or 0), "completionTokens": int(row["completion_tokens"] or 0), "totalTokens": int(row["total_tokens"] or 0), "cachedTokens": int(row["cached_tokens"] or 0),
+            "firstTokenMs": row["first_token_ms"], "latencyMs": row["latency_ms"], "outputChars": int(row["output_chars"] or 0), "error": row["error_message"], "startedAt": row["started_at"], "finishedAt": row["finished_at"],
+        }
+
+    def finish_chat_call(self, call_id: str, *, status: str, usage=None, first_token_ms=None, latency_ms=None, output_chars=0, error="") -> None:
+        usage = usage if isinstance(usage, dict) else {}
+        prompt = int(usage.get("prompt_tokens") or usage.get("input_tokens") or 0)
+        completion = int(usage.get("completion_tokens") or usage.get("output_tokens") or 0)
+        total = int(usage.get("total_tokens") or (prompt + completion))
+        details = usage.get("prompt_tokens_details") if isinstance(usage.get("prompt_tokens_details"), dict) else {}
+        cached = int(usage.get("cached_tokens") or (details or {}).get("cached_tokens") or 0)
+        with self.db() as conn:
+            with transaction(conn):
+                conn.execute(
+                    "UPDATE chat_model_calls SET status=?,prompt_tokens=?,completion_tokens=?,total_tokens=?,cached_tokens=?,first_token_ms=?,latency_ms=?,output_chars=?,error_message=?,finished_at=? WHERE id=? AND status='running'",
+                    (status, max(0, prompt), max(0, completion), max(0, total), max(0, cached), first_token_ms, latency_ms, max(0, int(output_chars or 0)), str(error or "")[:500], now_iso(), call_id),
+                )
+
+    def list_chat_calls(self, session_id: str, limit: int = 100) -> list[dict]:
+        limit = max(1, min(int(limit or 100), 200))
+        with self.db() as conn:
+            rows = conn.execute("SELECT * FROM chat_model_calls WHERE session_id=? ORDER BY started_at DESC, rowid DESC LIMIT ?", (session_id, limit)).fetchall()
+        return [self._chat_call_from_row(r) for r in rows]
+
+    def chat_backstage(self, session_id: str, limit: int = 100) -> dict:
+        with self.db() as conn:
+            sess = conn.execute("SELECT id,title,character_id,config_id,preset_id,updated_at FROM sessions WHERE id=?", (session_id,)).fetchone()
+            if not sess:
+                raise KeyError("session not found")
+            agg = conn.execute(
+                "SELECT COUNT(*) AS calls, COALESCE(SUM(status='ok'),0) AS ok, COALESCE(SUM(status='error'),0) AS error, COALESCE(SUM(status='cancelled'),0) AS cancelled, "
+                "COALESCE(SUM(status='running'),0) AS running, COALESCE(SUM(prompt_tokens),0) AS prompt_tokens, COALESCE(SUM(completion_tokens),0) AS completion_tokens, "
+                "COALESCE(SUM(total_tokens),0) AS total_tokens, COALESCE(SUM(cached_tokens),0) AS cached_tokens, AVG(CASE WHEN latency_ms IS NOT NULL THEN latency_ms END) AS avg_latency_ms, MAX(started_at) AS last_call_at "
+                "FROM chat_model_calls WHERE session_id=?", (session_id,)
+            ).fetchone()
+            msg = conn.execute("SELECT COUNT(*) AS total, COALESCE(SUM(included),0) AS included FROM messages WHERE session_id=?", (session_id,)).fetchone()
+        return {
+            "sessionId": session_id, "session": {"id": sess["id"], "title": sess["title"], "characterId": sess["character_id"], "configId": sess["config_id"], "presetId": sess["preset_id"], "updatedAt": sess["updated_at"]},
+            "messages": {"total": int(msg["total"] or 0), "included": int(msg["included"] or 0)},
+            "stats": {"calls": int(agg["calls"] or 0), "ok": int(agg["ok"] or 0), "error": int(agg["error"] or 0), "cancelled": int(agg["cancelled"] or 0), "running": int(agg["running"] or 0),
+                      "promptTokens": int(agg["prompt_tokens"] or 0), "completionTokens": int(agg["completion_tokens"] or 0), "totalTokens": int(agg["total_tokens"] or 0), "cachedTokens": int(agg["cached_tokens"] or 0),
+                      "avgLatencyMs": round(float(agg["avg_latency_ms"]), 1) if agg["avg_latency_ms"] is not None else None, "lastCallAt": agg["last_call_at"]},
+            "calls": self.list_chat_calls(session_id, limit),
+            "features": {"mediaTasks": False, "automation": False},
+        }
+
     # ---------------- files / import / logs ----------------
     def save_upload(self, file_id: str, filename: str, content: bytes, mime: str = "") -> dict:
         self.uploads_dir.mkdir(parents=True, exist_ok=True)

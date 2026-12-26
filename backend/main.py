@@ -10,6 +10,7 @@ import pathlib
 import re
 import ssl
 import sys
+import time
 import traceback
 from email.parser import BytesParser
 from email.policy import default as email_policy
@@ -23,6 +24,7 @@ from server import auth as legacy_auth, upstream
 from backend.database.repo import Repo
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
+from backend.security import redact_urls_in_text
 from backend.plugins import MAX_INSTALL_JSON_BYTES, MAX_PACKAGE_BYTES, PluginError, PluginManager, decode_base64_package
 from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, ST_VIRTUAL_MODULES, STCompatError, STCompatManager
 
@@ -292,9 +294,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.6.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.7.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.6.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.7.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -327,7 +329,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.6.0"
+                data["version"] = "2.7.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -508,6 +510,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not p: self._error(404, "preset not found")
                 else: self._json(200, p)
                 return
+            if path == "/api/chat/backstage":
+                q = parse_qs(parsed.query)
+                sid = (q.get("sessionId") or [""])[0]
+                if not sid:
+                    self._error(400, "sessionId is required"); return
+                raw_limit = (q.get("limit") or ["100"])[0]
+                limit = int(raw_limit) if str(raw_limit).isdigit() else 100
+                self._json(200, REPO.chat_backstage(sid, limit)); return
             if path.startswith("/api/"):
                 self._error(404, "api not found"); return
             if path.startswith("/plugin-assets/"):
@@ -997,13 +1007,34 @@ class Handler(BaseHTTPRequestHandler):
             STAGE.hub.unsubscribe(sid, q)
 
     # ---------- streaming chat proxy ----------
+    @staticmethod
+    def _ledger_error(message) -> str:
+        text = redact_urls_in_text(str(message or ""))
+        text = re.sub(r"(?i)(bearer\s+|sk-)[A-Za-z0-9._~+/=-]+", r"\1[redacted]", text)
+        return text[:500]
+
+    def _chat_ledger_finish(self, call_id, started, **kwargs):
+        if not call_id:
+            return
+        try:
+            REPO.finish_chat_call(call_id, latency_ms=max(0, int((time.monotonic() - started) * 1000)), **kwargs)
+        except Exception:
+            traceback.print_exc()
+
     def _handle_chat(self):
-        payload = self._json_body(16 * 1024 * 1024)
-        if not isinstance(payload, dict):
+        original = self._json_body(16 * 1024 * 1024)
+        if not isinstance(original, dict):
             raise ValueError("request format invalid")
-        if payload.get("configId"):
+        started = time.monotonic()
+        payload = original
+        resolved = None
+        config_ref = str(original.get("configId") or "") or None
+        call_id = None
+        ledger_meta = {"session_id": original.get("sessionId"), "message_id": original.get("messageId"), "mode": str(original.get("mode") or "chat"),
+                       "config_id": config_ref, "config_name": "", "model": "", "provider_id": None, "provider_name": "", "preset_id": None, "preset_name": "", "stream": True}
+        if config_ref:
             try:
-                resolved = mr.resolve_config_by_id(REPO, str(payload.get("configId")))
+                resolved = mr.resolve_config_by_id(REPO, config_ref)
                 if resolved.get("kind") != "chat":
                     raise mr.ModelRuntimeError("对话接口只能使用类型为「对话」的配置。", 400)
                 params = dict(resolved.get("params") or {})
@@ -1011,15 +1042,33 @@ class Handler(BaseHTTPRequestHandler):
                 params["extraParams"] = resolved.get("extraParams") or {}
                 payload = {
                     "connection": {"baseUrl": resolved["baseUrl"], "apiKey": resolved["apiKey"], "model": resolved["model"], "timeout": resolved["timeout"], "proxy": resolved.get("proxy") or "", "extraHeaders": resolved.get("extraHeaders") or {}},
-                    "params": params, "messages": payload.get("messages"),
+                    "params": params, "messages": original.get("messages"),
                 }
+                ledger_meta.update({"config_name": resolved.get("configName") or "", "model": resolved.get("model") or "", "provider_id": resolved.get("providerId"), "provider_name": resolved.get("providerName") or "", "preset_id": resolved.get("presetId"), "preset_name": resolved.get("presetName") or "", "stream": bool(params["stream"])})
             except mr.ModelRuntimeError as exc:
+                if original.get("sessionId"):
+                    cfg = REPO.get_config(config_ref) or {}
+                    try:
+                        failed_id = REPO.begin_chat_call(session_id=original.get("sessionId"), message_id=original.get("messageId"), mode=str(original.get("mode") or "chat"), config_id=config_ref, config_name=cfg.get("name") or "")
+                        self._chat_ledger_finish(failed_id, started, status="error", error=self._ledger_error(exc.message))
+                    except Exception:
+                        traceback.print_exc()
                 self._error(exc.status if isinstance(exc.status, int) and 400 <= exc.status < 600 else 400, exc.message, detail=exc.detail)
                 return
+        else:
+            raw_params = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+            raw_conn = payload.get("connection") if isinstance(payload.get("connection"), dict) else {}
+            ledger_meta.update({"config_name": "直连上游参数", "model": raw_conn.get("model") or "", "stream": bool(raw_params.get("stream", False))})
+        try:
+            call_id = REPO.begin_chat_call(**ledger_meta)
+        except Exception:
+            traceback.print_exc()
+            call_id = None
         try:
             resp, stream_enabled, body = upstream.open_chat_stream(payload)
         except upstream.UpstreamError as exc:
-            status = exc.status if isinstance(exc.status, int) and 400 <= exc.status < 600 else 502
+            self._chat_ledger_finish(call_id, started, status="error", error=self._ledger_error(getattr(exc, "message", exc)))
+            status = exc.status if isinstance(exc.status, int) and 400 <= exc.status <= 599 else 502
             self._error(status, exc.message, upstreamStatus=exc.status, detail=exc.detail)
             return
         self.send_response(200)
@@ -1028,6 +1077,18 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header("X-Accel-Buffering", "no")
         self.send_header("Connection", "close")
         self.end_headers()
+        status = "ok"
+        ledger_error = ""
+        usage_now: dict = {}
+        output_chars = 0
+        first_token_ms = None
+        def mark(token: str):
+            nonlocal output_chars, first_token_ms
+            if not token:
+                return
+            output_chars += len(token)
+            if first_token_ms is None:
+                first_token_ms = max(0, int((time.monotonic() - started) * 1000))
         try:
             if stream_enabled:
                 for event in upstream.iter_sse_data(resp):
@@ -1036,9 +1097,13 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(event, dict) and event.get("error") and not event.get("choices"):
                         err_obj = event["error"]
                         err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
+                        status = "error"; ledger_error = self._ledger_error(err_msg)
                         self.wfile.write(b"data: " + _json_bytes({"error": f"upstream error: {err_msg}"}) + b"\n\n"); self.wfile.flush()
                         break
                     content, reasoning, usage = upstream.extract_delta(event)
+                    if usage:
+                        usage_now = usage
+                    mark(content); mark(reasoning)
                     if content or reasoning or usage:
                         out = {"delta": content}
                         if reasoning: out["reasoning"] = reasoning
@@ -1050,18 +1115,22 @@ class Handler(BaseHTTPRequestHandler):
                 except Exception: obj = {"error": {"message": raw.decode("utf-8", "replace")[:2000]}}
                 if isinstance(obj, dict) and obj.get("error"):
                     err = obj["error"].get("message") if isinstance(obj["error"], dict) else str(obj["error"])
+                    status = "error"; ledger_error = self._ledger_error(err)
                     self.wfile.write(b"data: " + _json_bytes({"error": f"upstream error: {err}"}) + b"\n\n")
                 else:
                     content, reasoning, usage = upstream.extract_delta(obj)
+                    usage_now = usage or {}
+                    mark(content); mark(reasoning)
                     out = {"delta": content}
                     if reasoning: out["reasoning"] = reasoning
                     if usage: out["usage"] = usage
                     self.wfile.write(b"data: " + _json_bytes(out) + b"\n\n")
             self.wfile.write(b"data: " + _json_bytes({"done": True}) + b"\n\n"); self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
-            pass
+            status = "cancelled"; ledger_error = "客户端中途断开连接，已取消本次生成"
         except Exception as exc:
             traceback.print_exc()
+            status = "error"; ledger_error = self._ledger_error(str(exc))
             try:
                 self.wfile.write(b"data: " + _json_bytes({"error": f"proxy stream error: {exc}"}) + b"\n\n")
                 self.wfile.write(b"data: " + _json_bytes({"done": True}) + b"\n\n"); self.wfile.flush()
@@ -1070,6 +1139,7 @@ class Handler(BaseHTTPRequestHandler):
         finally:
             try: resp.close()
             except Exception: pass
+            self._chat_ledger_finish(call_id, started, status=status, usage=usage_now, first_token_ms=first_token_ms, output_chars=output_chars, error=ledger_error)
 
 
 class PluginHTTPServer(ThreadingHTTPServer):

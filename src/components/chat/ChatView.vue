@@ -12,6 +12,7 @@ import { paletteFromUploadedBackground, paletteNeedsExtraction, paletteSwatches,
 import MessageList from './MessageList.vue';
 import ChatComposer from './ChatComposer.vue';
 import ContextInspector from '../inspector/ContextInspector.vue';
+import ChatBackstage from './ChatBackstage.vue';
 
 const app = useAppStore();
 const catalog = useCatalogStore();
@@ -137,7 +138,8 @@ async function removeSession() {
 
 <template>
   <div class="v-chat-layout" :class="{ 'is-fullscreen': chat.fullscreen, 'is-inspector-open': chat.inspectorOpen && !chat.fullscreen }">
-    <aside v-if="!chat.fullscreen" class="v-conv-sidebar" :class="{ 'mobile-open': chat.mobileConvsOpen }">
+    <button v-if="chat.fullscreen && chat.mobileConvsOpen" class="v-fullscreen-conv-scrim" type="button" aria-label="关闭会话列表" @click="chat.mobileConvsOpen = false"></button>
+    <aside v-if="!chat.fullscreen || chat.mobileConvsOpen" class="v-conv-sidebar" :class="{ 'mobile-open': chat.mobileConvsOpen, 'is-fullscreen-drawer': chat.fullscreen }">
       <div class="v-conv-head">
         <div><strong>会话</strong><span class="foot-note">{{ session.sessions.length }} 个</span></div>
         <button class="icon-btn xs v-mobile-convs-close" type="button" title="关闭会话列表" aria-label="关闭会话列表" @click="chat.mobileConvsOpen = false">×</button>
@@ -162,12 +164,14 @@ async function removeSession() {
       </div>
     </aside>
 
-    <section class="v-thread" :style="paletteStyle" :data-session-palette="bgPalette ? bgPalette.source : 'none'">
+    <section class="v-thread" :class="{ 'has-bg': hasBg }" :style="paletteStyle" :data-session-palette="bgPalette ? bgPalette.source : 'none'">
+      <div v-if="active" class="v-thread-bg" :class="{ 'has-bg': hasBg }" :style="bgStyle" aria-hidden="true"></div>
       <template v-if="active">
         <header class="v-thread-head">
-          <button class="v-text-btn v-mobile-convs-btn" type="button" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
+          <button v-if="chat.fullscreen" class="v-text-btn v-fullscreen-convs-btn" type="button" data-testid="chat-conv-toggle" :aria-expanded="!!chat.mobileConvsOpen" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
+          <button v-if="!chat.fullscreen" class="v-text-btn v-mobile-convs-btn" type="button" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
           <div class="v-thread-title-group">
-            <strong class="thread-title">{{ char?.name || '未知角色' }}<span v-if="char?.version" class="version">{{ char.version }}</span></strong>
+            <strong class="thread-title">{{ char?.name || '未知角色' }}<span v-if="char?.version" class="version">{{ char.version }}</span><span v-if="chat.fullscreen" class="v-chat-live-state" :class="{ live: chat.isStreaming, idle: !settings.connected }" data-testid="chat-live-state"><i></i>{{ chat.isStreaming ? '生成中' : settings.connected ? '就绪' : '未连接' }}</span></strong>
             <span class="v-thread-sub">{{ active.title }}</span>
           </div>
           <div class="v-thread-actions">
@@ -175,13 +179,13 @@ async function removeSession() {
               <option v-if="!settings.chatConfigs.length" value="">未保存配置 · 请到「配置」创建</option>
               <option v-for="c in settings.chatConfigs" :key="c.id" :value="c.id" :disabled="!c.valid">{{ c.name }}{{ c.isDefault ? ' · 默认' : '' }}{{ c.valid ? '' : '（失效）' }}</option>
             </select>
-            <button class="btn btn-secondary btn-sm" type="button" title="本轮上下文 F2" @click="chat.inspectorOpen = !chat.inspectorOpen">上下文</button>
-            <button class="btn btn-secondary btn-sm" type="button" @click="chat.fullscreen = !chat.fullscreen">{{ chat.fullscreen ? '退出全屏' : '全屏' }}</button>
-            <button id="conv-settings-btn" class="btn btn-secondary btn-sm" type="button" @click="openSessionSettings">会话设置</button>
+            <button class="btn btn-secondary btn-sm v-chat-action-secondary" type="button" title="本轮上下文 F2" @click="chat.inspectorOpen = !chat.inspectorOpen">上下文</button>
+            <button class="btn btn-secondary btn-sm v-chat-backstage-btn" :class="{ 'is-active': chat.backstageOpen }" type="button" data-testid="chat-backstage-toggle" :aria-expanded="chat.backstageOpen" @click="chat.backstageOpen = !chat.backstageOpen">后台</button>
+            <button class="btn btn-secondary btn-sm" type="button" data-testid="chat-fullscreen-toggle" @click="chat.fullscreen = !chat.fullscreen">{{ chat.fullscreen ? '退出全屏' : '全屏' }}</button>
+            <button id="conv-settings-btn" class="btn btn-secondary btn-sm v-chat-action-secondary" type="button" @click="openSessionSettings">会话设置</button>
           </div>
         </header>
         <div class="v-thread-body">
-          <div class="v-thread-bg" :class="{ 'has-bg': hasBg }" :style="bgStyle" aria-hidden="true"></div>
           <MessageList />
           <ChatComposer />
         </div>
@@ -197,6 +201,7 @@ async function removeSession() {
     </section>
 
     <ContextInspector v-if="chat.inspectorOpen && !chat.fullscreen && active" />
+    <ChatBackstage :open="chat.backstageOpen && !!active" @close="chat.backstageOpen = false" />
 
     <div v-if="sessionSettingsOpen && active" class="overlay-layer">
       <div class="overlay-scrim" @click="sessionSettingsOpen = false"></div>

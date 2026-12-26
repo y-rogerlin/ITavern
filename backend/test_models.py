@@ -337,5 +337,39 @@ class ModelConfigBackendTests(unittest.TestCase):
         self.assertEqual(ctx["configId"], cfg["id"]); self.assertEqual(ctx["resolvedConfig"]["params"]["temperature"], 0.7); self.assertEqual(ctx["resolvedConfig"]["params"]["max_tokens"], 321); self.assertEqual(ctx["resolvedConfig"]["modelDefaults"]["temperature"], 0.4)
 
 
+    def test_chat_backstage_ledger_tracks_real_calls_without_mutating_history(self):
+        model = self.make_model("账本模型", "chat", model="mock-model", defaults={"stream": True})
+        preset = self.make_preset("账本预设", "chat", params={"max_tokens": 128})
+        config = self.make_config("账本配置", model["id"], preset["id"], activate=True)
+        char = self.ok("POST", "/api/characters", {"id": "ledger-char", "name": "账本角色"})
+        session = self.ok("POST", "/api/sessions", {"charId": char["id"], "title": "账本会话", "configId": config["id"]})
+        sid = session["id"]
+        before = self.ok("GET", f"/api/chat/backstage?sessionId={sid}")
+        self.assertEqual((before["stats"]["calls"], before["calls"], before["features"]), (0, [], {"mediaTasks": False, "automation": False}))
+        status, stream = self.call("POST", "/api/chat/completions", {"configId": config["id"], "sessionId": sid, "messageId": "assistant-msg-1", "mode": "send", "messages": [{"role": "user", "content": "记录这次调用"}]})
+        self.assertEqual(status, 200); self.assertIn("pong", str(stream)); self.assertEqual(MockModelHandler.requests[-1]["body"].get("stream"), True)
+        after = self.ok("GET", f"/api/chat/backstage?sessionId={sid}")
+        self.assertEqual(after["stats"]["calls"], 1); call = after["calls"][0]
+        self.assertEqual((call["sessionId"], call["messageId"], call["mode"], call["configName"], call["configId"]), (sid, "assistant-msg-1", "send", "账本配置", config["id"]))
+        self.assertEqual((call["model"], call["providerName"], call["presetName"], call["stream"]), ("mock-model", "账本模型", "账本预设", True))
+        self.assertEqual((call["status"], call["promptTokens"], call["completionTokens"], call["totalTokens"], call["outputChars"]), ("ok", 3, 2, 5, 4))
+        self.assertIsNotNone(call["firstTokenMs"]); self.assertGreaterEqual(call["latencyMs"], call["firstTokenMs"]); self.assertEqual(call["error"], "")
+        self.assertEqual((after["stats"]["ok"], after["stats"]["error"], after["stats"]["totalTokens"]), (1, 0, 5)); self.assertIsNotNone(after["stats"]["avgLatencyMs"])
+        # Opening the backstage or reading history never creates model calls.
+        self.ok("GET", f"/api/chat/backstage?sessionId={sid}")
+        self.assertEqual(len(self.ok("GET", f"/api/chat/backstage?sessionId={sid}")["calls"]), 1)
+        self.assertEqual(len(MockModelHandler.requests), 1, 'reading backstage must not invoke a model')
+        # Upstream connection failures are real ledger errors and never expose test credentials.
+        self.ok("PATCH", f"/api/providers/{model['id']}", {"baseUrl": "http://127.0.0.1:9/v1", "timeout": 1})
+        status, err = self.call("POST", "/api/chat/completions", {"configId": config["id"], "sessionId": sid, "messageId": "assistant-msg-2", "mode": "regenerate", "messages": [{"role": "user", "content": "失败也要记账"}]})
+        self.assertNotEqual(status, 200)
+        failed = self.ok("GET", f"/api/chat/backstage?sessionId={sid}")
+        self.assertEqual((failed["stats"]["calls"], failed["stats"]["ok"], failed["stats"]["error"]), (2, 1, 1)); bad = failed["calls"][0]
+        self.assertEqual((bad["status"], bad["mode"], bad["messageId"]), ("error", "regenerate", "assistant-msg-2")); self.assertTrue(bad["error"]); self.assertNotIn("sk-test-chat", bad["error"]); self.assertIsNotNone(bad["latencyMs"])
+        self.assertEqual(self.call("GET", "/api/chat/backstage")[0], 400); self.assertEqual(self.call("GET", "/api/chat/backstage?sessionId=missing")[0], 404)
+        # Ledger rows follow session deletion through the real foreign-key cascade.
+        backend_main.REPO.delete_session(sid); self.assertEqual(backend_main.REPO.list_chat_calls(sid), [])
+
+
 if __name__ == "__main__":
     unittest.main()

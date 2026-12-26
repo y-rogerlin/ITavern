@@ -56,6 +56,7 @@ function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (app.commandOpen) { app.commandOpen = false; return; }
     if (app.settingsOpen) { app.settingsOpen = false; return; }
+    if (app.view === 'chat' && chat.backstageOpen) { chat.backstageOpen = false; return; }
     if (chat.fullscreen) { chat.fullscreen = false; return; }
     if (chat.isStreaming && document.activeElement?.closest('.v-composer')) { chat.stopGeneration(); return; }
   }
@@ -79,7 +80,7 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
 
 <template>
   <div id="ui-bg" aria-hidden="true"></div>
-  <div id="app">
+  <div id="app" :class="{ 'is-chat-immersive': app.view === 'chat' && chat.fullscreen, 'is-chat-backstage': app.view === 'chat' && chat.backstageOpen }">
     <header class="topbar">
       <button class="brand" type="button" title="ITavern · 对话工作台" @click="app.setView('chat')">
         <span class="brand-mark"><img src="/brand-yln.png" alt="ITavern" /></span>
