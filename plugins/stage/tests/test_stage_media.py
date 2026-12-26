@@ -160,11 +160,12 @@ class MediaSubsystemTests(unittest.TestCase):
 
     def test_03_auto_media_after_canonical_beat_is_async_nonblocking_and_only_uses_committed_text(self):
         # Enable auto illustration+voice via a config override only for a new session; text commit must wait for zero media latency.
-        MediaMockHandler.state["delay"] = 1.0
+        # Keep a wide margin between the canonical commit budget and the deliberately slow upstream calls.
+        MediaMockHandler.state["delay"] = 2.0
         d = self.service.create_session({"engine": "world", "characterIds": ["ma"], "title": "自动媒体场", "scene": {"title": "雨夜", "location": "档案馆", "timeLabel": "第1日20:00", "description": "铜灯。"}, "configOverrides": {"media": {"autoIllustrate": True, "autoNarrate": True, "voiceMap": {"ma": "alloy"}}}}); sid = d["id"]
         import time as _t; t0 = _t.time(); self.service.submit_command(sid, "advance", {}, "media-auto-adv")
         wait_until(lambda: self.service.get_session(sid) if self.service.get_session(sid)["status"] == "waiting_player" and self.service.get_session(sid)["headSeq"] > 1 else None, 10.0, 0.06, "canonical beat committed");
-        elapsed = _t.time() - t0; self.assertLess(elapsed, 0.95, f"canonical text beat waited on media: {elapsed:.2f}s")
+        elapsed = _t.time() - t0; self.assertLess(elapsed, 1.5, f"canonical text beat waited on media: {elapsed:.2f}s")
         # Immediately pending (async), not ready; canonical narrative already committed with facts.
         wait_until(lambda: len(self.service.list_media(sid)["items"]) >= 2, 2.0, 0.02, "both auto media jobs enqueued"); assets = self.service.list_media(sid)["items"]; self.assertEqual(len(assets), 2, assets); self.assertTrue(all(a["status"] in ("pending", "generating") for a in assets)); self.assertEqual({a["kind"] for a in assets}, {"image", "tts"}); seq = next(e["seq"] for e in self.service.store.get_events(sid, 0, 100)["events"] if e["type"] == "narrative.committed"); self.assertTrue(all(a["eventSeq"] == seq for a in assets))
         # Eventually both complete with committed narration content only (draft chunks joined == committed).

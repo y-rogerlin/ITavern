@@ -11,6 +11,7 @@ import copy
 import hashlib
 import json
 import re
+import time
 from contextlib import closing
 from typing import Any
 
@@ -22,6 +23,8 @@ MEDIA_KINDS = ("image", "tts", "stt")
 MAX_ASSET_BYTES = 32 * 1024 * 1024
 MAX_STT_INPUT_BYTES = 24 * 1024 * 1024
 DEFAULT_MEDIA_CONFIG = {"imageConfigId": None, "ttsConfigId": None, "sttConfigId": None, "autoIllustrate": False, "autoNarrate": False, "voiceMap": {}}
+MEDIA_LEASE_SECONDS = 600.0
+_MEDIA_INTERRUPTED_ERROR = "服务重启中断了媒体任务"
 
 
 def normalize_media_config(raw: Any) -> dict[str, Any]:
@@ -43,10 +46,31 @@ def _sha(obj: Any) -> str:
 
 
 class StageMediaService:
-    def __init__(self, store, repo):
+    def __init__(self, store, repo, *, lease_seconds: float | None = None, clock=None):
         self.store = store
         self.repo = repo
         self.db_path = store.db_path
+        self._lease_seconds = float(MEDIA_LEASE_SECONDS if lease_seconds is None else lease_seconds)
+        if self._lease_seconds <= 0: raise ValueError("lease_seconds must be positive")
+        self._clock = clock or time.time
+        self._ensure_lease_columns()
+
+    def _ensure_lease_columns(self) -> None:
+        """Additive, idempotent lease columns so databases created before media leasing keep working."""
+        with closing(connect(self.db_path)) as conn:
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(stage_media_assets)").fetchall()}
+            if not cols:
+                return
+            for name, decl in (("lease_token", "TEXT"), ("lease_expires_at", "REAL")):
+                if name in cols:
+                    continue
+                try:
+                    conn.execute(f"ALTER TABLE stage_media_assets ADD COLUMN {name} {decl}")
+                except Exception:
+                    present = {r[1] for r in conn.execute("PRAGMA table_info(stage_media_assets)").fetchall()}
+                    if name not in present:
+                        raise
+                    cols = present
 
     # ---------- config / provenance ----------
     def _resolve(self, cfg_id: str, kind: str) -> dict[str, Any]:
@@ -86,6 +110,7 @@ class StageMediaService:
     def _public(self, row) -> dict[str, Any]:
         d = dict(row)
         d.pop("data", None); d.pop("input_audio", None); d.pop("session_id", None)
+        d.pop("lease_token", None); d.pop("lease_expires_at", None)
         d["params"] = json.loads(d.pop("params_json") or "{}")
         d["segments"] = json.loads(d.pop("segments_json") or "[]")
         d["hasData"] = bool(row["data"]); d["bytes"] = int(row["bytes"] or 0)
@@ -190,7 +215,7 @@ class StageMediaService:
             if not row: raise KeyError("media asset not found")
             if row["status"] not in ("failed", "cancelled"): return self._public(row)
             with transaction(conn):
-                conn.execute("UPDATE stage_media_assets SET status='pending', attempts=0, error='', updated_at=? WHERE id=?", (now_iso(), mid))
+                conn.execute("UPDATE stage_media_assets SET status='pending', attempts=0, error='', lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=?", (now_iso(), mid))
                 # A retry is an explicit force request: detach from old cache key so a failed twin cannot shadow it.
             row = conn.execute("SELECT * FROM stage_media_assets WHERE id=?", (mid,)).fetchone()
         return self._public(row)
@@ -213,32 +238,52 @@ class StageMediaService:
         except Exception:
             pass
 
-    def _finish_error(self, sid: str, row, res: dict[str, Any], latency: int) -> tuple[str, str]:
+    def _now_epoch(self) -> float:
+        return float(self._clock())
+
+    def _finish_error(self, sid: str, row, res: dict[str, Any], latency: int) -> tuple[str, str, bool]:
         attempts = int(row["attempts"] or 0); err = str(res.get("error") or "媒体模型调用失败")[:1200]
         status = "pending" if attempts < int(row["max_attempts"] or 2) else "failed"
         with closing(connect(self.db_path)) as conn:
-            with transaction(conn): conn.execute("UPDATE stage_media_assets SET status=?, error=?, updated_at=? WHERE id=?", (status, err, now_iso(), row["id"]))
-        self._ledger(sid, row, res, False, attempts, latency); return status, err
+            with transaction(conn):
+                # Only the worker still holding this exact, unexpired lease/attempt may record the failure.
+                cur = conn.execute("UPDATE stage_media_assets SET status=?, error=?, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE id=? AND status='generating' AND attempts=? AND lease_token=? AND lease_expires_at IS NOT NULL AND lease_expires_at > ?", (status, err, now_iso(), row["id"], attempts, row.get("lease_token"), self._now_epoch()))
+        applied = cur.rowcount == 1
+        if applied:
+            self._ledger(sid, row, res, False, attempts, latency)
+        return status, err, applied
+
+    def _claim_batch(self, sid: str, limit: int) -> list[dict[str, Any]]:
+        """Recover expired leases and atomically claim pending rows in one BEGIN IMMEDIATE transaction."""
+        now = now_iso(); now_epoch = self._now_epoch(); expires_at = now_epoch + self._lease_seconds
+        claims: list[dict[str, Any]] = []
+        with closing(connect(self.db_path)) as conn:
+            with transaction(conn):
+                # Leased rows expire on the injected lease clock; pre-lease rows keep the legacy +08-safe timestamp grace.
+                conn.execute("UPDATE stage_media_assets SET status=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'pending' END, error=CASE WHEN error='' THEN ? ELSE error END, lease_token=NULL, lease_expires_at=NULL, updated_at=? WHERE session_id=? AND status='generating' AND ((lease_token IS NOT NULL AND lease_expires_at IS NOT NULL AND lease_expires_at <= ?) OR ((lease_token IS NULL OR lease_expires_at IS NULL) AND julianday(updated_at) < julianday('now','-10 minutes')))", (_MEDIA_INTERRUPTED_ERROR, now, sid, now_epoch))
+                rows = conn.execute("SELECT id, attempts FROM stage_media_assets WHERE session_id=? AND status='pending' ORDER BY created_at, rowid LIMIT ?", (sid, max(1, int(limit)))).fetchall()
+                for r in rows:
+                    old_attempts = int(r["attempts"] or 0); token = new_id("mlease")
+                    cur = conn.execute("UPDATE stage_media_assets SET status='generating', attempts=attempts+1, lease_token=?, lease_expires_at=?, updated_at=? WHERE id=? AND status='pending' AND attempts=?", (token, expires_at, now, r["id"], old_attempts))
+                    if cur.rowcount != 1:
+                        continue
+                    claims.append({"id": r["id"], "attempts": old_attempts + 1, "lease_token": token, "lease_expires_at": expires_at})
+        return claims
 
     def process_pending(self, sid: str, limit: int = 4) -> dict[str, Any]:
-        summary: dict[str, Any] = {"processed": 0, "ready": 0, "failed": 0, "retrying": 0, "assets": [], "errors": []}
-        with closing(connect(self.db_path)) as conn:
-            # Recover stale "generating" jobs left by a crashed process (attempts already counted).
-            with transaction(conn):
-                conn.execute("UPDATE stage_media_assets SET status=CASE WHEN attempts>=max_attempts THEN 'failed' ELSE 'pending' END, error=CASE WHEN error='' THEN '服务重启中断了媒体任务' ELSE error END, updated_at=? WHERE session_id=? AND status='generating' AND julianday(updated_at) < julianday('now','-10 minutes')", (now_iso(), sid))
-            rows = conn.execute("SELECT id FROM stage_media_assets WHERE session_id=? AND status='pending' ORDER BY created_at, rowid LIMIT ?", (sid, max(1, limit))).fetchall()
-        for r in rows:
-            mid = r["id"]
-            with closing(connect(self.db_path)) as conn:
-                with transaction(conn):
-                    cur = conn.execute("UPDATE stage_media_assets SET status='generating', attempts=attempts+1, updated_at=? WHERE id=? AND status='pending'", (now_iso(), mid))
-                    claimed = cur.rowcount == 1
-            if not claimed: continue
-            row = self.get(sid, mid, raw=True); summary["processed"] += 1
+        summary: dict[str, Any] = {"processed": 0, "ready": 0, "failed": 0, "retrying": 0, "stale": 0, "assets": [], "errors": []}
+        for claim in self._claim_batch(sid, limit):
+            mid = claim["id"]; token = claim["lease_token"]; claimed_attempts = int(claim["attempts"])
+            row = self.get(sid, mid, raw=True)
+            if not row: continue
+            summary["processed"] += 1
             try:
                 resolved = self._resolve(row["config_id"], row["kind"])
             except Exception as exc:
-                status, err = self._finish_error(sid, row, {"error": str(exc)}, 0); summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid)); continue
+                status, err, applied = self._finish_error(sid, row, {"error": str(exc)}, 0)
+                if not applied:
+                    summary["stale"] += 1; continue
+                summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid)); continue
             kind = row["kind"]; params = json.loads(row["params_json"] or "{}"); payload: dict[str, Any] = {}
             if kind == "image":
                 payload = {"prompt": row["prompt"], **params}
@@ -247,12 +292,18 @@ class StageMediaService:
                 if params.get("response_format") in ("pcm",): payload["response_format"] = "pcm"  # raw PCM kept verbatim; caller handles format
             else:
                 if not row.get("input_audio"):
-                    status, err = self._finish_error(sid, row, {"error": "STT 输入音频缺失"}, 0); summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid)); continue
+                    status, err, applied = self._finish_error(sid, row, {"error": "STT 输入音频缺失"}, 0)
+                    if not applied:
+                        summary["stale"] += 1; continue
+                    summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid)); continue
                 payload = {"audioBase64": base64.b64encode(row["input_audio"]).decode("ascii"), "mimeType": row["input_mime"] or params.get("mimeType") or "audio/webm", "filename": params.get("filename") or "audio.webm", "language": params.get("language"), "prompt": params.get("prompt")}
             res = mr.invoke_model(self.repo, row["config_id"], kind, payload)
             latency = int(res.get("latencyMs") or 0)
             if not res.get("ok"):
-                status, err = self._finish_error(sid, row, res, latency); summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid)); continue
+                status, err, applied = self._finish_error(sid, row, res, latency)
+                if not applied:
+                    summary["stale"] += 1; continue
+                summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid)); continue
             try:
                 upd = {"status": "ready", "error": "", "model": str(res.get("model") or row.get("model") or ""), "completed_at": now_iso(), "updated_at": now_iso(), "bytes": 0, "mime": None, "format": None, "data": None, "remote_url": None, "revised_prompt": None, "transcription": None, "segments_json": "[]"}
                 if kind == "image":
@@ -276,10 +327,16 @@ class StageMediaService:
                     upd.update({"transcription": text[:20000], "segments_json": jdumps(res.get("segments") or []), "mime": "text/plain; charset=utf-8", "format": "json", "data": text.encode("utf-8"), "bytes": len(text.encode("utf-8"))})
                 with closing(connect(self.db_path)) as conn:
                     with transaction(conn):
-                        conn.execute("UPDATE stage_media_assets SET status=?, error=?, model=?, mime=?, format=?, data=?, bytes=?, remote_url=?, revised_prompt=?, transcription=?, segments_json=?, completed_at=?, updated_at=? WHERE id=?", (upd["status"], upd["error"], upd["model"], upd["mime"], upd["format"], upd["data"], upd["bytes"], upd["remote_url"], upd["revised_prompt"], upd["transcription"], upd["segments_json"], upd["completed_at"], upd["updated_at"], mid))
-                self._ledger(sid, row, res, True, int(row["attempts"] or 0), latency); summary["ready"] += 1; summary["assets"].append(self.get(sid, mid))
+                        # Only the worker still holding this exact, unexpired lease/attempt may store bytes or mark ready.
+                        cur = conn.execute("UPDATE stage_media_assets SET status=?, error=?, model=?, mime=?, format=?, data=?, bytes=?, remote_url=?, revised_prompt=?, transcription=?, segments_json=?, completed_at=?, updated_at=?, lease_token=NULL, lease_expires_at=NULL WHERE id=? AND status='generating' AND attempts=? AND lease_token=? AND lease_expires_at IS NOT NULL AND lease_expires_at > ?", (upd["status"], upd["error"], upd["model"], upd["mime"], upd["format"], upd["data"], upd["bytes"], upd["remote_url"], upd["revised_prompt"], upd["transcription"], upd["segments_json"], upd["completed_at"], upd["updated_at"], mid, claimed_attempts, token, self._now_epoch()))
+                if cur.rowcount != 1:
+                    summary["stale"] += 1; continue
+                self._ledger(sid, row, res, True, claimed_attempts, latency); summary["ready"] += 1; summary["assets"].append(self.get(sid, mid))
             except Exception as exc:
-                status, err = self._finish_error(sid, row, {"error": str(exc), "model": res.get("model")}, latency); summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid))
+                status, err, applied = self._finish_error(sid, row, {"error": str(exc), "model": res.get("model")}, latency)
+                if not applied:
+                    summary["stale"] += 1; continue
+                summary["failed" if status == "failed" else "retrying"] += 1; summary["errors"].append({"id": mid, "error": err}); summary["assets"].append(self.get(sid, mid))
         return summary
 
     def auto_jobs(self, sid: str, events: list[dict[str, Any]]) -> list[str]:
