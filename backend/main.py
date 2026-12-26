@@ -24,7 +24,7 @@ from backend.database.repo import Repo
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
 from backend.plugins import MAX_INSTALL_JSON_BYTES, MAX_PACKAGE_BYTES, PluginError, PluginManager, decode_base64_package
-from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, STCompatError, STCompatManager
+from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, ST_VIRTUAL_MODULES, STCompatError, STCompatManager
 
 REPO = Repo(os.environ.get("LIN_TAVERN_DATA_DIR") or None)
 STAGE = None
@@ -192,7 +192,9 @@ class Handler(BaseHTTPRequestHandler):
     def _serve_st_compat_asset(self, path: str):
         manager = self._st_compat()
         from urllib.parse import unquote
-        if path.startswith(ST_THIRD_PARTY_ASSET_PREFIX):
+        if path in ST_VIRTUAL_MODULES:
+            data, ctype = manager.read_virtual_module(path)
+        elif path.startswith(ST_THIRD_PARTY_ASSET_PREFIX):
             data, ctype = manager.read_third_party_asset(unquote(path[len(ST_THIRD_PARTY_ASSET_PREFIX):]))
         else:
             rest = path[len(ST_COMPAT_ASSET_PREFIX):]
@@ -290,9 +292,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.3.2", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -300,7 +302,7 @@ class Handler(BaseHTTPRequestHandler):
                 AUTH.handle_logout(self); return
             # Opaque-origin iframe modules cannot send the host session cookie or a same-origin header. These routes
             # serve only integrity-verified static files from an enabled installed extension; settings/API stay gated.
-            if path.startswith(ST_COMPAT_ASSET_PREFIX) or path.startswith(ST_THIRD_PARTY_ASSET_PREFIX):
+            if path.startswith(ST_COMPAT_ASSET_PREFIX) or path.startswith(ST_THIRD_PARTY_ASSET_PREFIX) or path in ST_VIRTUAL_MODULES:
                 self._serve_st_compat_asset(path); return
             if not AUTH.guard(self, is_api=path.startswith("/api/")):
                 return
@@ -325,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.3.2"
+                data["version"] = "2.4.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -505,7 +507,7 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(404, "api not found"); return
             if path.startswith("/plugin-assets/"):
                 self._serve_plugin_asset(path); return
-            if path.startswith(ST_COMPAT_ASSET_PREFIX) or path.startswith(ST_THIRD_PARTY_ASSET_PREFIX):
+            if path.startswith(ST_COMPAT_ASSET_PREFIX) or path.startswith(ST_THIRD_PARTY_ASSET_PREFIX) or path in ST_VIRTUAL_MODULES:
                 self._serve_st_compat_asset(path); return
             self._serve_static(path)
         except PluginError as exc:

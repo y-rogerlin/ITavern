@@ -235,7 +235,7 @@ BLOCKED_MANIFEST = {
     "css": "style.css",
 }
 
-BLOCKED_JS = """import { x } from '../../../../script.js';
+BLOCKED_JS = """import { x } from '../../../../utils.js';
 
 export const blocked = x;
 """

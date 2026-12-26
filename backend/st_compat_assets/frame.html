@@ -5,7 +5,7 @@
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>__DISPLAY_NAME__</title>
 <style>
-    :root { color-scheme: dark; }
+    :root { color-scheme: dark; --SmartThemeBodyColor: #e6e7eb; --SmartThemeShadowColor: rgba(0, 0, 0, .65); --shadowWidth: 1; }
     * { box-sizing: border-box; }
     html, body { margin: 0; min-height: 100%; }
     body { background: #15161a; color: #e6e7eb; font: 13px/1.5 system-ui, -apple-system, "Segoe UI", sans-serif; }
@@ -37,6 +37,16 @@
     #rightSendForm > .interactable:empty::before, #leftSendForm > .interactable:empty::before { content: "\263A"; font-size: 17px; line-height: 1; }
     #extensionsMenu { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; margin-top: 8px; }
     #extensionsMenu:empty { display: none; }
+    /* Minimal drawer/checkbox classes for extensions that render settings into #extensions_settings. */
+    .inline-drawer { overflow: hidden; border: 1px solid #2f3340; border-radius: 10px; background: #181b22; }
+    .inline-drawer + .inline-drawer { margin-top: 8px; }
+    .inline-drawer-toggle { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 8px 10px; cursor: pointer; }
+    .inline-drawer-header { background: #1e222b; color: #e6e7eb; }
+    .inline-drawer-content { display: flex; flex-direction: column; gap: 8px; padding: 10px; border-top: 1px solid #2a2e38; }
+    .inline-drawer-icon { color: #8f98a8; font-size: 11px; }
+    .inline-drawer-icon.down::before { content: "\25BE"; }
+    .checkbox_label { display: flex; align-items: center; gap: 8px; color: #c9ced8; cursor: pointer; }
+    .checkbox_label input[type="checkbox"] { width: 15px; height: 15px; margin: 0; accent-color: #d98a4b; }
 </style>
 </head>
 <body>
@@ -58,6 +68,7 @@
             </div>
         </div>
         <div id="extensionsMenu"></div>
+        <template id="typing_indicator_template"></template>
     </section>
     <div id="st-compat-legacy-slots">
         <div id="extensions_settings" class="st-compat-legacy-slot"></div>

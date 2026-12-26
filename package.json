@@ -1,6 +1,6 @@
 {
   "name": "lin-tavern",
-  "version": "2.3.2",
+  "version": "2.4.0",
   "private": true,
   "description": "ITavern — local-first AI character RP workbench: Vue 3 + asyncio Stage engine + normalized SQLite + typed model configurations (chat/embedding/image/rerank/stt/tts)",
   "scripts": {
@@ -31,6 +31,7 @@
     "test:st-compat": "node tools/st-compat-test.mjs",
     "test:st-compat-backend": "python -m unittest backend.test_st_compat -v",
     "test:st-compat-official-auth": "node tools/st-compat-auth-official-test.mjs",
+    "test:st-compat-official-typing": "node tools/st-compat-official-typing-test.mjs",
     "test:audit": "python -m unittest backend.test_audit_security backend.test_audit_stage",
     "test:audit-worldstate": "node tools/audit-worldstate-test.mjs",
     "test:audit-chat-switch": "node tools/audit-chat-switch-test.mjs"

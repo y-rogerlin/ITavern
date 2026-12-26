@@ -31,6 +31,15 @@ from typing import Any
 API_LEVEL = 1
 REGISTRY_VERSION = 1
 ST_THIRD_PARTY_ASSET_PREFIX = "/scripts/extensions/third-party/"
+# Root paths are what the browser resolves the deep relative ST imports to from /st-extensions/<id>/index.js.
+# Each shim exports ONLY the named symbols below; this is not general SillyTavern module emulation.
+ST_VIRTUAL_MODULES: dict[str, frozenset[str]] = {
+    "/script.js": frozenset({"name2", "eventSource", "event_types", "isStreamingEnabled", "saveSettingsDebounced"}),
+    "/extensions.js": frozenset({"extension_settings"}),
+    "/group-chats.js": frozenset({"selected_group"}),
+    "/i18n.js": frozenset({"t"}),
+}
+_VIRTUAL_MODULE_TEMPLATES = {path: "virtual/" + path.lstrip("/") for path in ST_VIRTUAL_MODULES}
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 1200
 MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -70,6 +79,9 @@ _RUNTIME_NOTE = (
     "In the opaque-origin frame, localStorage and sessionStorage are bounded, frame-local in-memory Storage fallbacks "
     "that are discarded on reload and never reach host storage. Hardcoded /scripts/extensions/third-party/<repo>/ paths "
     "are resolved only to that same installed extension's verified files. "
+    "A small allowlist of SillyTavern internal module imports is satisfied by ITavern-authored static virtual-module "
+    "shims exporting only pinned symbols; this is not general module emulation and other internal imports remain blocked. "
+    "The global $ compatibility shim supports only $(Element).show/hide callbacks, not jQuery. "
     "Installation never runs git hooks, submodules, npm, package scripts, or extension code."
 )
 
@@ -377,10 +389,11 @@ def _decode_js_string(raw: str) -> str:
     return "".join(out)
 
 
-def _js_module_specifiers(source: str, *, with_tokens: bool = False) -> list[str] | tuple[list[str], list[tuple[str, str]]]:
+def _js_module_specifiers(source: str, *, with_tokens: bool = False, with_details: bool = False):
     """Tokenize enough JavaScript to reliably extract literal import/export specifiers.
 
-    with_tokens also returns the token stream so compatibility warnings can ignore comments.
+    with_tokens also returns the token stream so compatibility warnings can ignore comments; with_details
+    returns import records (specifier, static/dynamic form and imported names) for virtual-module checks.
     """
     tokens: list[tuple[str, str]] = []
     n = len(source)
@@ -505,8 +518,31 @@ def _js_module_specifiers(source: str, *, with_tokens: bool = False) -> list[str
         tokens.append(("punct", ch))
         i += 1
 
-    specifiers: list[str] = []
+    imports: list[dict[str, Any]] = []
     stop_words = {"import", "export", "const", "let", "var", "function", "class", "return", "if", "for", "while", "switch", "try"}
+
+    def named_bindings(opening: int) -> list[str]:
+        names: list[str] = []
+        depth = 0
+        probe = opening
+        while probe < min(len(tokens), opening + 240):
+            pk, pv = tokens[probe]
+            if pk == "punct" and pv == "{":
+                depth += 1
+            elif pk == "punct" and pv == "}":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif depth > 0 and pk in ("id", "str"):
+                if pk == "id" and pv == "as":
+                    probe += 1
+                    continue
+                previous = tokens[probe - 1] if probe else None
+                if not (previous is not None and previous[0] == "id" and previous[1] == "as"):
+                    names.append(pv)
+            probe += 1
+        return names
+
     for idx, (kind, value) in enumerate(tokens):
         if kind != "id" or value not in ("import", "export"):
             continue
@@ -516,36 +552,60 @@ def _js_module_specifiers(source: str, *, with_tokens: bool = False) -> list[str
         nxt = tokens[idx + 1] if idx + 1 < len(tokens) else None
         if nxt is None:
             continue
+        imported: list[str] | None = None
+        form = ""
         if value == "import":
             if nxt[0] == "str":
-                specifiers.append(nxt[1])
+                imports.append({"specifier": nxt[1], "kind": "side-effect", "imported": []})
                 continue
             if nxt == ("punct", "("):
                 arg = tokens[idx + 2] if idx + 2 < len(tokens) else None
                 if arg is not None and arg[0] == "str":
-                    specifiers.append(arg[1])
+                    imports.append({"specifier": arg[1], "kind": "dynamic", "imported": None})
                 continue
             if nxt[0] == "punct" and nxt[1] not in ("{", "*"):
                 continue
+            if nxt == ("punct", "{"):
+                imported = named_bindings(idx + 1)
+                form = "named"
+            elif nxt == ("punct", "*"):
+                form = "namespace"
+            else:
+                form = "default"
         else:
             if nxt[0] != "punct" or nxt[1] not in ("*", "{"):
                 continue
+            form = "re-export"
+            if nxt == ("punct", "{"):
+                imported = named_bindings(idx + 1)
         found = False
         for probe in range(idx + 2, min(idx + 242, len(tokens))):
             pk, pv = tokens[probe]
             if pk == "punct" and pv == ";":
                 break
             if pk == "id" and pv == "from" and probe + 1 < len(tokens) and tokens[probe + 1][0] == "str":
-                specifiers.append(tokens[probe + 1][1])
+                imports.append({"specifier": tokens[probe + 1][1], "kind": form, "imported": imported})
                 found = True
                 break
             if pk == "id" and pv in stop_words and probe > idx + 2:
                 break
         if found:
             continue
+    specifiers = [item["specifier"] for item in imports]
+    if with_details:
+        return imports, tokens
     if with_tokens:
         return specifiers, tokens
     return specifiers
+
+
+def _virtual_module_target(current: str, decoded: str) -> str | None:
+    """Return the allowlisted ST virtual module a relative import resolves to at runtime, if any."""
+    if not decoded or decoded.startswith("/"):
+        return None
+    base = posixpath.join("/st-extensions/__compat_analyzer__", posixpath.dirname(current))
+    resolved = posixpath.normpath(posixpath.join(base, decoded))
+    return resolved if resolved in ST_VIRTUAL_MODULES else None
 
 
 def scan_extension(root: pathlib.Path, entry: str, files: set[str]) -> dict:
@@ -589,7 +649,7 @@ def scan_extension(root: pathlib.Path, entry: str, files: set[str]) -> dict:
         except (UnicodeDecodeError, OSError):
             add_issue("unreadable-module", "Module could not be decoded as UTF-8 text.", current)
             continue
-        specifiers, tokens = _js_module_specifiers(source, with_tokens=True)
+        imports, tokens = _js_module_specifiers(source, with_details=True)
         # Runtime hazards the static import graph cannot see; warnings never block installation.
         # Token-kind checks keep comments from producing false warnings.
         if any(kind == "id" and value == "localStorage" for kind, value in tokens):
@@ -600,7 +660,8 @@ def scan_extension(root: pathlib.Path, entry: str, files: set[str]) -> dict:
             add_warning("st-absolute-asset-path",
                         "Hard-codes an absolute SillyTavern /scripts/extensions/ asset path; compatibility mode only resolves /scripts/extensions/third-party/<source repo>/<file> to the same installed extension (other files are served under /st-extensions/<id>/), so other absolute ST assets remain unavailable.",
                         current)
-        for specifier in specifiers:
+        for item in imports:
+            specifier = item["specifier"]
             if re.match(r"^https?://", specifier, re.IGNORECASE):
                 add_warning("external-module", f"External module import is not scanned or bundled: {specifier}", current)
                 continue
@@ -615,6 +676,25 @@ def scan_extension(root: pathlib.Path, entry: str, files: set[str]) -> dict:
             decoded = urllib.parse.unquote(path_part)
             if not decoded or "\x00" in decoded or "\\" in decoded:
                 add_issue("missing-relative-import", f"Invalid relative import: {specifier}", current)
+                continue
+            virtual_path = _virtual_module_target(current, decoded)
+            if virtual_path is not None:
+                allowed = ST_VIRTUAL_MODULES[virtual_path]
+                exported = ", ".join(sorted(allowed))
+                if item.get("kind") != "named" or item.get("imported") is None:
+                    add_issue("unsupported-virtual-import",
+                              f"SillyTavern virtual module {virtual_path} supports only named imports of: {exported}.",
+                              current)
+                    continue
+                unsupported = sorted({name for name in item["imported"] if name not in allowed})
+                if unsupported:
+                    add_issue("unsupported-virtual-import",
+                              f"SillyTavern virtual module {virtual_path} does not provide {', '.join(unsupported)}; supported named exports: {exported}.",
+                              current)
+                    continue
+                add_warning("st-virtual-module-shim",
+                            f"Uses an ITavern-authored virtual-module shim for {virtual_path} exporting only: {exported}. This is not general SillyTavern module emulation.",
+                            current)
                 continue
             resolved = posixpath.normpath(posixpath.join(posixpath.dirname(current), decoded))
             if resolved == ".." or resolved.startswith("../") or resolved.startswith("/"):
@@ -1244,6 +1324,13 @@ class STCompatManager:
                 raise STCompatError("asset failed integrity verification", 409, "compat_integrity_failed")
             ctype = _MIME.get(posixpath.splitext(safe)[1].lower(), "application/octet-stream")
             return data, ctype
+
+    def read_virtual_module(self, path: str) -> tuple[bytes, str]:
+        """Serve one of the fixed ITavern-authored ST virtual-module shims by exact root path."""
+        template = _VIRTUAL_MODULE_TEMPLATES.get(path)
+        if template is None:
+            raise STCompatError("asset not found", 404, "compat_asset_not_found")
+        return _read_template(template).encode("utf-8"), "text/javascript; charset=utf-8"
 
     def read_third_party_asset(self, rest: str) -> tuple[bytes, str]:
         """Resolve SillyTavern's absolute third-party asset path to the same installed, verified extension.

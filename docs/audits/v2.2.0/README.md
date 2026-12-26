@@ -156,3 +156,11 @@ npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不�
 - `backend/test_audit_stage_host.py` 扫描舞台源码，若再次访问未声明 `self.repo` 操作即失败；同时验证门面无导出数据库/账号/归档等任意核心能力。
 - 这是权限面收窄与漂移护栏，不是完整解耦完成：舞台仍与核心共库，并直接导入核心加密/脱敏/模型运行时等辅助模块。后续可将这些能力也迁为显式宿主服务。
 - 相关 `test_audit_stage_host + test_plugins + test_st_compat` 48/48 通过。
+
+## 13. v2.4.0：第二个真实官方扩展 TypingIndicator
+
+- 固定 `SillyTavern/Extension-TypingIndicator@3c5ef68e2c4bc4b152078965a153f12aa5aad513`，真实 Edge 10/10、零页面/控制台错误（官方 tarball 只在临时目录下载/哈希验证并删除）。
+- 仅针对该扩展的具名导入增加四个 ITavern 自写静态虚拟模块 `/script.js`、`/extensions.js`、`/group-chats.js`、`/i18n.js`，共九个符号；分析器只接受白名单具名导入（含别名），其他符号/形式与内部模块仍 blocked。
+- 提供范围极小的 `$`/`jQuery` show/hide 兼容与生成事件映射；官方设置抽屉及两开关可经桥持久化、刷新恢复；真实生成状态显示三个 SVG 动画点的 `.typing_indicator` 与文本，generation_ended/stopped/chat_id_changed 后移除，关闭任一开关抑制显示。
+- 限制：`t` 仅做插值，无 ST 本地化目录；isStreamingEnabled 缺省为 true；未运行真实 LLM，由真实宿主 store/tracker 生成事件驱动；不承诺其他扩展或更广 jQuery/模块。
+- 验证：ST 后端+安全审计 46/46；TypingIndicator 官方 E2E 10/10；此前 EmojiPicker 普通/认证版各8/8。

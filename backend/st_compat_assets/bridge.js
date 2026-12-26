@@ -3,6 +3,16 @@ const EXTENSION_ID = __EXTENSION_ID__;
 const ENTRY_URL = __ENTRY_URL__;
 const STYLE_URL = __STYLE_URL__;
 const SOURCE = 'itavern-st-compat';
+const CONTEXT_UPDATED_EVENT = 'itavern-st-context-updated';
+// These root paths are where the browser resolves the supported extensions' deep relative ST imports.
+// Static ITavern-authored shims export only the listed symbols; this is not general ST module emulation.
+const VIRTUAL_MODULE_SHIMS = Object.freeze({
+    '/script.js': Object.freeze(['name2', 'eventSource', 'event_types', 'isStreamingEnabled', 'saveSettingsDebounced']),
+    '/extensions.js': Object.freeze(['extension_settings']),
+    '/group-chats.js': Object.freeze(['selected_group']),
+    '/i18n.js': Object.freeze(['t']),
+});
+const JQUERY_SHIM = 'minimal-show-hide-only';
 // Informational only: the scaffold is parsed in frame.html before this module and the extension entry load.
 const DOM_SCAFFOLD = Object.freeze({
     id: 'minimal-subset',
@@ -356,6 +366,46 @@ function applyContext(next) {
     }
 }
 
+// Not jQuery: only $(Element).show(callback?) / .hide(callback?) for simple ST-style visibility toggles.
+function createMinimalQueryShim() {
+    function $(input) {
+        if (!(input instanceof Element)) throw new TypeError('compat $ shim supports only $(Element) with show/hide');
+        const element = input;
+        function runCallback(callback) {
+            if (typeof callback === 'function') setTimeout(() => { callback.call(element); }, 0);
+        }
+        return {
+            get length() { return 1; },
+            get(index) { return index === 0 ? element : undefined; },
+            show(callback) {
+                if (element instanceof HTMLElement) element.style.display = '';
+                runCallback(callback);
+                return this;
+            },
+            hide(callback) {
+                if (element instanceof HTMLElement) element.style.display = 'none';
+                runCallback(callback);
+                return this;
+            },
+        };
+    }
+    return $;
+}
+
+function notifyContextUpdated() {
+    try { window.dispatchEvent(new Event(CONTEXT_UPDATED_EVENT)); } catch { /* ignore context notification errors */ }
+}
+
+async function dispatchHostEvent(name, args) {
+    // The host reports streamed generation as generation_started; ST extensions such as TypingIndicator listen for
+    // generation_after_commands. Surface that scoped alias with the same (type, params, dryRun) arguments.
+    const afterCommands = eventTypes.GENERATION_AFTER_COMMANDS;
+    if (name === eventTypes.GENERATION_STARTED && typeof afterCommands === 'string' && afterCommands && afterCommands !== name) {
+        await emitAsync(afterCommands, ...args);
+    }
+    await emitAsync(name, ...args);
+}
+
 function exposeGlobals() {
     defineValue(ctx, 'getRequestHeaders', getRequestHeaders);
     defineValue(ctx, 'getCurrentChatId', getCurrentChatId);
@@ -393,6 +443,9 @@ function exposeGlobals() {
     window.saveSettings = saveSettings;
     window.saveSettingsDebounced = saveSettingsDebounced;
     window.getContext = getContext;
+    const minimalQuery = createMinimalQueryShim();
+    defineValue(window, '$', minimalQuery);
+    defineValue(window, 'jQuery', minimalQuery);
     window.SillyTavern = {
         getContext,
         getRequestHeaders,
@@ -410,6 +463,9 @@ function exposeGlobals() {
         domScaffoldNote: DOM_SCAFFOLD.note,
         domScaffoldIds: DOM_SCAFFOLD.ids,
         storage: storageInfo,
+        virtualModules: VIRTUAL_MODULE_SHIMS,
+        contextEvent: CONTEXT_UPDATED_EVENT,
+        jquery: JQUERY_SHIM,
     });
 }
 
@@ -439,6 +495,7 @@ function handleInit(data) {
     ctx.event_types = eventTypes;
     window.event_types = eventTypes;
     window.SillyTavern.event_types = eventTypes;
+    notifyContextUpdated();
     post({ type: 'initialized' });
     const entryUrl = new URL(ENTRY_URL, location.href).href;
     if (typeof STYLE_URL === 'string' && STYLE_URL) {
@@ -464,11 +521,14 @@ if (hasParent) {
         if (data.type === 'init') {
             handleInit(data);
         } else if (data.type === 'snapshot') {
-            if (initialized) applyContext(data.context);
+            if (initialized) {
+                applyContext(data.context);
+                notifyContextUpdated();
+            }
         } else if (data.type === 'event') {
             if (!initialized || typeof data.event !== 'string' || !data.event || data.event.length > 128) return;
             const args = Array.isArray(data.args) ? data.args : [];
-            void emitAsync(data.event, ...args);
+            void dispatchHostEvent(data.event, args);
         }
     });
     post({ type: 'hello' });

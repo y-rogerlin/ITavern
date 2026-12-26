@@ -433,6 +433,20 @@ class ManagerInstallTests(unittest.TestCase):
         self.assertIn("'QuotaExceededError'", script)
         self.assertLess(script.index("installOpaqueStorageFallback();"), script.index("import(entryUrl)"))
         self.assertLess(script.index("storage: storageInfo"), script.index("function handleInit"))
+        # Scoped virtual-module metadata, minimal $ shim and generation_after_commands translation.
+        for marker in ("const VIRTUAL_MODULE_SHIMS = Object.freeze({", "'/script.js': Object.freeze(['name2', 'eventSource', 'event_types', 'isStreamingEnabled', 'saveSettingsDebounced'])",
+                       "'/extensions.js': Object.freeze(['extension_settings'])", "'/group-chats.js': Object.freeze(['selected_group'])", "'/i18n.js': Object.freeze(['t'])",
+                       "const JQUERY_SHIM = 'minimal-show-hide-only'", "function createMinimalQueryShim()", "defineValue(window, '$', minimalQuery)", "defineValue(window, 'jQuery', minimalQuery)",
+                       "window.dispatchEvent(new Event(CONTEXT_UPDATED_EVENT))", "async function dispatchHostEvent(name, args)", "await emitAsync(afterCommands, ...args)",
+                       "virtualModules: VIRTUAL_MODULE_SHIMS", "contextEvent: CONTEXT_UPDATED_EVENT", "jquery: JQUERY_SHIM",
+                       "window.addEventListener('message'"):
+            self.assertIn(marker, script)
+        self.assertLess(script.index("createMinimalQueryShim()"), script.index("import(entryUrl)"))
+        self.assertLess(script.index("async function dispatchHostEvent"), script.index("function handleInit"))
+        self.assertIn('id="typing_indicator_template"', text)
+        self.assertIn("--SmartThemeBodyColor: #e6e7eb", text)
+        self.assertIn(".inline-drawer-content", text)
+        self.assertIn(".checkbox_label input[type=\"checkbox\"]", text)
 
         note = self.manager.state()["runtime"]["note"]
         self.assertIn("minimal, inert SillyTavern-shaped DOM scaffold", note)
@@ -440,6 +454,9 @@ class ManagerInstallTests(unittest.TestCase):
         self.assertIn("does not reproduce SillyTavern CSS", note)
         self.assertIn("bounded, frame-local in-memory Storage fallbacks", note)
         self.assertIn("never reach host storage", note)
+        self.assertIn("allowlist of SillyTavern internal module imports", note)
+        self.assertIn("not general module emulation", note)
+        self.assertIn("supports only $(Element).show/hide callbacks, not jQuery", note)
 
     def test_runtime_hazard_warnings_are_non_blocking_and_ignore_comments_and_strings(self):
         clean = make_archive(manifest={"css": None}, files={
@@ -515,6 +532,92 @@ class ManagerInstallTests(unittest.TestCase):
         assert_error(self, "compat_asset_not_found", 404, self.manager.read_third_party_asset, "DemoRepo/index.js")
         # Owner-qualified paths are not part of SillyTavern's absolute layout and are not guessed.
         assert_error(self, "compat_asset_not_found", 404, self.manager.read_third_party_asset, "Owner/DemoRepo/index.js")
+
+    def test_virtual_module_allowlist_accepts_only_pinned_symbols_and_warns(self):
+        source = (
+            "import {\n"
+            "    name2,\n"
+            "    eventSource,\n"
+            "    event_types,\n"
+            "    isStreamingEnabled,\n"
+            "    saveSettingsDebounced,\n"
+            "} from '../../../../script.js';\n"
+            "import { name2 as characterName, event_types as types, isStreamingEnabled as streaming } from '../../../../script.js';\n"
+            "import { extension_settings } from '../../../extensions.js';\n"
+            "import { selected_group } from '../../../group-chats.js';\n"
+            "import { t } from '../../../i18n.js';\n"
+            "export const pinned = [name2, characterName, types, streaming, extension_settings, selected_group, t];\n"
+        )
+        self.publish(make_archive(manifest={"css": None}, files={"index.js": source}))
+        record = self.manager.install_github(URL)
+        compat = record["compatibility"]
+        self.assertEqual(compat["level"], "ready", compat)
+        self.assertEqual(compat["issues"], [])
+        self.assertTrue(record["enabled"])
+        self.assertEqual(compat["scannedFiles"], ["index.js"])
+        warnings = [item for item in compat["warnings"] if item["code"] == "st-virtual-module-shim"]
+        self.assertEqual(len(warnings), 4, warnings)
+        self.assertEqual({item["file"] for item in warnings}, {"index.js"})
+        for path in ("/script.js", "/extensions.js", "/group-chats.js", "/i18n.js"):
+            messages = [item["message"] for item in warnings if f"virtual-module shim for {path} " in item["message"]]
+            self.assertEqual(len(messages), 1, path)
+            self.assertIn("ITavern-authored", messages[0])
+            self.assertIn("not general SillyTavern module emulation", messages[0])
+        script_message = next(item["message"] for item in warnings if "for /script.js " in item["message"])
+        for symbol in ("name2", "eventSource", "event_types", "isStreamingEnabled", "saveSettingsDebounced"):
+            self.assertIn(symbol, script_message)
+
+    def test_virtual_module_allowlist_blocks_other_symbols_forms_and_modules(self):
+        cases = [
+            ("unsupported symbol", "import { getContext } from '../../../../script.js';\n", "getContext"),
+            ("supported plus unsupported", "import { name2, getContext } from '../../../../script.js';\n", "getContext"),
+            ("wrong symbol for module", "import { t } from '../../../../script.js';\n", "does not provide t"),
+            ("default import", "import script from '../../../../script.js';\n", "only named imports"),
+            ("namespace import", "import * as script from '../../../../script.js';\n", "only named imports"),
+            ("side effect import", "import '../../../../script.js';\n", "only named imports"),
+            ("dynamic import", "const script = await import('../../../../script.js');\n", "only named imports"),
+            ("re-export", "export { name2 } from '../../../../script.js';\n", "only named imports"),
+            ("re-export star", "export * from '../../../../script.js';\n", "only named imports"),
+            ("other internal module", "import { x } from '../../../../utils.js';\n", None),
+            ("non-root virtual resolution", "import { t } from './src/sub/deep.js';\n", None),
+        ]
+        for name, source, mention in cases:
+            with self.subTest(name=name):
+                files = {"index.js": source}
+                if "deep.js" in source:
+                    files["src/sub/deep.js"] = "import { t } from '../../../i18n.js';\n"
+                self.publish(make_archive(manifest={"css": None}, files=files))
+                record = self.manager.install_github(URL)
+                compat = record["compatibility"]
+                self.assertEqual(compat["level"], "blocked", (name, compat))
+                self.assertFalse(record["enabled"])
+                if mention is None:
+                    self.assertIn("host-internal-import", issue_codes(compat), name)
+                else:
+                    self.assertIn("unsupported-virtual-import", issue_codes(compat), name)
+                    self.assertTrue(any(mention in item["message"] for item in compat["issues"]), (name, compat["issues"]))
+
+    def test_virtual_shims_are_static_first_party_modules_without_host_apis(self):
+        expected_exports = {
+            "/script.js": ("name2", "eventSource", "event_types", "isStreamingEnabled", "saveSettingsDebounced"),
+            "/extensions.js": ("extension_settings",),
+            "/group-chats.js": ("selected_group",),
+            "/i18n.js": ("t",),
+        }
+        for path, symbols in expected_exports.items():
+            with self.subTest(path=path):
+                data, mime = self.manager.read_virtual_module(path)
+                self.assertTrue(mime.startswith("text/javascript"))
+                source = data.decode("utf-8")
+                self.assertIn("ITavern-authored code, not SillyTavern", source)
+                self.assertIn("not general module emulation", source)
+                for symbol in symbols:
+                    self.assertRegex(source, rf"export (?:let|const|function) {symbol}\b")
+                for forbidden in ("fetch(", "XMLHttpRequest", "document.cookie", "localStorage", "sessionStorage", "postMessage(", "import("):
+                    self.assertNotIn(forbidden, source)
+        for bad in ("", "/utils.js", "/scripts/extensions.js", "/script.js/extra", "/extensions.js/../script.js", "/i18n.js?x=1", None, 5):
+            with self.subTest(bad=bad):
+                assert_error(self, "compat_asset_not_found", 404, self.manager.read_virtual_module, bad)
 
     def test_explicit_ref_and_fragment_are_passed_to_client(self):
         first = make_archive(manifest={"version": "1.0.0"})
@@ -596,9 +699,9 @@ class ManagerInstallTests(unittest.TestCase):
 
     def test_static_scan_blocks_host_bare_missing_and_extras(self):
         cases = [
-            ("host relative", "import { x } from '../../../../script.js';\n", "host-internal-import"),
+            ("host relative", "import { x } from '../../../../utils.js';\n", "host-internal-import"),
             ("host absolute", "import '/script.js';\n", "host-internal-import"),
-            ("host nested", "export * from '../../../../../script.js';\n", "host-internal-import"),
+            ("host nested", "export * from '../../../../../utils.js';\n", "host-internal-import"),
             ("host protocol relative", "import '//evil.example/x.js';\n", "host-internal-import"),
             ("bare", "import React from 'react';\n", "bare-module-import"),
             ("bare scoped", "import x from '@scope/pkg';\n", "bare-module-import"),
@@ -650,7 +753,7 @@ class ManagerInstallTests(unittest.TestCase):
     def test_nested_outside_import_and_missing_nested_import_block(self):
         files = {
             "index.js": "import './lib/a.js';\n",
-            "lib/a.js": "import '../../../../script.js';\nimport './missing.js';\n",
+            "lib/a.js": "import '../../../../utils.js';\nimport './missing.js';\n",
             "style.css": SIMPLE_CSS,
         }
         archive = make_archive(manifest={"css": None}, files=files)
@@ -1184,6 +1287,23 @@ class StCompatHttpTests(unittest.TestCase):
                 self.assertEqual(status, 404, (path, raw[:200]))
                 self.assertEqual(payload["code"], "compat_asset_not_found")
 
+        # Only the four exact root paths serve static ITavern-authored virtual-module shims; same headers, no cookies.
+        for shim_path, marker in {
+            "/script.js": b"export let name2", "/extensions.js": b"export const extension_settings",
+            "/group-chats.js": b"export let selected_group", "/i18n.js": b"export function t(",
+        }.items():
+            with self.subTest(shim_path=shim_path):
+                status, headers, raw, _ = self.request("GET", shim_path)
+                self.assertEqual(status, 200, raw[:200])
+                self.assertIn(marker, raw)
+                self.assertIn(b"ITavern-authored code, not SillyTavern", raw)
+                self.assertTrue(headers.get("content-type", "").startswith("text/javascript"))
+                self.assertEqual(headers.get("access-control-allow-origin"), "*")
+                self.assertEqual(headers.get("content-security-policy"), "sandbox allow-scripts; frame-ancestors 'self'")
+                self.assertIn("no-store", headers.get("cache-control", ""))
+                self.assertEqual(headers.get("x-content-type-options"), "nosniff")
+                self.assertNotIn("set-cookie", headers)
+
         # Encoded traversal never escapes the extension asset root.
         for path in (f"/st-extensions/{ID}/%2e%2e/%2e%2e/st-compat.json", f"/st-extensions/{ID}/..%2f..%2fst-compat.json",
                      f"/st-extensions/{ID}/%2e%2e%5cst-compat.json", f"/st-extensions/{ID}/__compat__/evil.js"):
@@ -1247,7 +1367,7 @@ class StCompatHttpTests(unittest.TestCase):
         self.assertEqual(raw, b"globalThis.__httpChunk = 714;\n")
 
         # A statically blocked package installs disabled and enable returns the full issues list.
-        bad_archive = make_archive(repo="BlockedDemo", commit=COMMIT_B, manifest={"display_name": "Blocked Demo", "css": None}, files={"index.js": "import '../../../../script.js';\nimport 'react';\n"})
+        bad_archive = make_archive(repo="BlockedDemo", commit=COMMIT_B, manifest={"display_name": "Blocked Demo", "css": None}, files={"index.js": "import '../../../../utils.js';\nimport 'react';\n"})
         url_bad = self.client.publish("Owner", "BlockedDemo", bad_archive, commit=COMMIT_B)
         status, _, _, blocked = self.request("POST", "/api/st-compat/install-link", {"url": url_bad})
         self.assertEqual(status, 200, blocked)

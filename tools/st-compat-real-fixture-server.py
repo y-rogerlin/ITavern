@@ -77,8 +77,14 @@ def load_fixture_files(root: Path) -> dict[str, bytes]:
     for path in sorted(root.rglob("*")):
         if path.is_file() and not path.is_symlink():
             files[path.relative_to(root).as_posix()] = path.read_bytes()
-    if "manifest.json" not in files or "dist/index.js" not in files:
-        raise SystemExit(f"fixture root is incomplete: {root}")
+    if "manifest.json" not in files:
+        raise SystemExit(f"fixture root is incomplete (missing manifest.json): {root}")
+    try:
+        entry = json.loads(files["manifest.json"].decode("utf-8-sig")).get("js")
+    except (UnicodeDecodeError, ValueError, AttributeError):
+        entry = None
+    if not isinstance(entry, str) or entry not in files:
+        raise SystemExit(f"fixture root is incomplete (manifest js entry {entry!r} missing): {root}")
     return files
 
 

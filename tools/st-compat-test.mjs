@@ -628,7 +628,7 @@ async function run() {
     assert.ok(issuesTitle.includes('需要适配的问题（1）'), 'exactly one blocking issue reported in UI');
     const issueText = await blockedCard.locator('.v-st-issues').innerText();
     assert.ok(issueText.includes('Import resolves outside the extension directory'), 'issue explains import escapes extension directory');
-    assert.ok(issueText.includes('../../../../script.js'), 'issue names the ST internal script.js import');
+    assert.ok(issueText.includes('../../../../utils.js'), 'issue names the unsupported ST internal utils.js import');
     assert.ok(issueText.includes('index.js'), 'issue names index.js');
     assert.equal((await blockedCard.locator('.v-st-issues li code').innerText()).trim(), 'index.js', 'issue file code is index.js');
     assert.ok((await blockedCard.locator('.v-pl-card-foot').innerText()).includes('修复兼容问题后重新安装并启用'), 'foot note explains blocked extension cannot be enabled yet');
@@ -641,7 +641,7 @@ async function run() {
     assert.equal(record.compatibility.level, 'blocked', 'backend compatibility level blocked');
     assert.equal(record.compatibility.issues.length, 1, 'backend reports one blocking issue');
     assert.equal(record.compatibility.issues[0].code, 'host-internal-import', 'issue code is host-internal-import');
-    assert.ok(record.compatibility.issues[0].message.includes('../../../../script.js'), 'backend issue message names ST script.js import');
+    assert.ok(record.compatibility.issues[0].message.includes('../../../../utils.js'), 'backend issue message names unsupported ST utils.js import');
     assert.equal(record.compatibility.issues[0].file, 'index.js', 'backend issue points at index.js');
     assert.equal(record.source.commit, BLOCKED_COMMIT, 'blocked repo resolved to its pinned commit');
     assert.equal(record.source.requestedRef, REF, 'blocked repo request ref recorded');
