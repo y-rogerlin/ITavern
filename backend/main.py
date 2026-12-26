@@ -292,9 +292,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.1", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "2.4.2", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -327,7 +327,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "2.4.1"
+                data["version"] = "2.4.2"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -1064,6 +1064,28 @@ class Handler(BaseHTTPRequestHandler):
 class PluginHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
 
+    def process_request_thread(self, request, client_address):
+        # The listening socket must stay plain TCP: accepting and handshaking must not serialize in the accept loop.
+        ctx = getattr(self, "ssl_context", None)
+        if ctx is not None:
+            try:
+                request.settimeout(10)
+                request = ctx.wrap_socket(request, server_side=True)
+                request.settimeout(None)
+            except (ssl.SSLError, OSError, ValueError):
+                try:
+                    request.close()
+                except OSError:
+                    pass
+                return
+        try:
+            super().process_request_thread(request, client_address)
+        except (ssl.SSLError, OSError):
+            try:
+                request.close()
+            except OSError:
+                pass
+
     def server_close(self):
         manager = getattr(self, "plugin_manager", None)
         if manager is not None:
@@ -1097,7 +1119,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | Non
         ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
         ctx.minimum_version = ssl.TLSVersion.TLSv1_2
         ctx.load_cert_chain(certfile=cert, keyfile=key)
-        server.socket = ctx.wrap_socket(server.socket, server_side=True)
+        server.ssl_context = ctx  # type: ignore[attr-defined]
     manager = PluginManager(data_dir=REPO.data_dir, plugins_dir=plugins_dir, package_dir=package_dir,
                             main_module=sys.modules[__name__], server=server, repo=REPO)
     PLUGIN_MANAGER = manager

@@ -243,7 +243,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(boot["importLog"], [])
         self.assertEqual(boot["stats"]["messages"], 0)
         self.assertIs(boot["authRequired"], False)
-        self.assertEqual(boot["version"], "2.4.1")
+        self.assertEqual(boot["version"], "2.4.2")
         s = boot["settings"]
         self.assertEqual(s["settings"]["msgSize"], 17)
         self.assertEqual(s["settings"]["theme"], "ink-copper")

@@ -184,3 +184,10 @@ npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不�
 - 维持分层策略：会话 Cookie HttpOnly + SameSite=Lax + TLS 时 Secure；所有非 GET/HEAD/OPTIONS 请求拒绝 `Sec-Fetch-Site: cross-site/same-site` 和不匹配/`null` Origin；无 Origin/Fetch 元数据的本地 CLI 保留；所有 `/api/*` 仍验会话（资源例外仅限前文只读已校验静态文件）。
 - 不启用额外同步器 CSRF token：现代浏览器路径已有 Fetch Metadata + Origin + SameSite + 不透明插件源四层；token 需改变所有原生/ST 插件写协议并引入 Cookie 轮换竞态，本轮无证据其净收益更高。残余风险限定为缺失 Fetch Metadata/Origin 的非浏览器客户端，以及能控制本机 CLI 的攻击者已超出 CSRF 威胁模型；此结论不是“零 CSRF 风险”。
 - 新增加固回归：跨站/same-site Fetch Metadata、mismatch/null Origin、匹配 Origin、无元数据 CLI、安全方法仍必须登录，均通过；`test_audit_security + test_security` 32/32。
+
+## 17. 域名 HTTPS 切换发现并修复 TLS accept 饥饿
+
+- 证书签发后健康探测发现旧实现把 `ctx.wrap_socket` 直接套在监听 socket 上，Python `accept()` 返回后会在唯一 accept 线程同步 TLS 握手；一个不发 ClientHello 的裸 TCP 连接可阻塞全部用户请求。
+- 修复：监听 socket 保持纯 TCP，每个已接受连接在独立处理线程里设10秒握手超时并 `wrap_socket(server_side=True)`，握手成功后移除超时以免影响 SSE/长连接；异常握手只关闭该连接。
+- 回归 `backend.test_tls_accept`：保持一个裸 TCP 连接不发数据，同时另一条正常 HTTPS `/api/health` 必须200且2.5秒内返回；审计安全套件共16项通过。
+- 这是可用性修复，不等于抗大规模连接耗尽；仍应使用有并发连接上限的反向代理/防火墙保护。
