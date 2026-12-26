@@ -178,3 +178,9 @@ npm.cmd test                     # 经典 E2E：已知 12/19，待迁移，不�
 - 修复：`stage_media_assets` 可加性迁移 `lease_token/lease_expires_at`；`_claim_batch` 单事务回收+领取；完成/失败按 token+attempt+未过期租约条件更新，迟到结果计入 stale 且不写账本。失败重试仍受 max_attempts 约束，过期 exhausted 任务退休 failed。
 - 验收7场景、连续4轮通过；媒体套件 9/9、审计舞台4/4。非阻塞测试将慢上游从1秒调为2秒并把墙钟预算从0.95改为1.5秒，避免 Windows 调度尖峰误报，同时若同步等待任一媒体调用仍必然超时。
 - 局限：过期依赖主机时钟同步；恢复为 process_pending 时惰性回收，不是主动进程监控。
+
+## 16. 认证/CSRF 策略收口结论
+
+- 维持分层策略：会话 Cookie HttpOnly + SameSite=Lax + TLS 时 Secure；所有非 GET/HEAD/OPTIONS 请求拒绝 `Sec-Fetch-Site: cross-site/same-site` 和不匹配/`null` Origin；无 Origin/Fetch 元数据的本地 CLI 保留；所有 `/api/*` 仍验会话（资源例外仅限前文只读已校验静态文件）。
+- 不启用额外同步器 CSRF token：现代浏览器路径已有 Fetch Metadata + Origin + SameSite + 不透明插件源四层；token 需改变所有原生/ST 插件写协议并引入 Cookie 轮换竞态，本轮无证据其净收益更高。残余风险限定为缺失 Fetch Metadata/Origin 的非浏览器客户端，以及能控制本机 CLI 的攻击者已超出 CSRF 威胁模型；此结论不是“零 CSRF 风险”。
+- 新增加固回归：跨站/same-site Fetch Metadata、mismatch/null Origin、匹配 Origin、无元数据 CLI、安全方法仍必须登录，均通过；`test_audit_security + test_security` 32/32。

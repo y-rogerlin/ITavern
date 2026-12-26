@@ -356,5 +356,34 @@ class STCompatReinstallRegressionTests(unittest.TestCase):
         self.assertTrue(updated_again["enabled"])
 
 
+class CsrfBoundaryRegressionTests(unittest.TestCase):
+    """Layered origin policy for cookie-authenticated state changes (no synchronizer-token protocol)."""
+
+    def post(self, headers):
+        return _StubHandler("POST", "/api/configs", {"Host": "tavern.example:8000", **headers})
+
+    def test_cross_site_fetch_metadata_is_rejected_even_without_origin(self):
+        for site in ("cross-site", "same-site", "Cross-Site"):
+            with self.subTest(site=site):
+                self.assertFalse(server_auth.AuthGate._same_origin(self.post({"Sec-Fetch-Site": site})))
+
+    def test_mismatched_or_null_origin_is_rejected(self):
+        for origin in ("https://evil.example", "null", "http://tavern.example:9999", "file://"):
+            with self.subTest(origin=origin):
+                self.assertFalse(server_auth.AuthGate._same_origin(self.post({"Origin": origin})))
+
+    def test_matching_origin_or_same_origin_fetch_is_allowed(self):
+        for headers in ({"Origin": "http://tavern.example:8000"}, {"Sec-Fetch-Site": "same-origin"}, {}):
+            with self.subTest(headers=headers):
+                self.assertTrue(server_auth.AuthGate._same_origin(self.post(headers)))
+
+    def test_safe_methods_are_not_state_change_gate_but_still_require_auth_at_guard(self):
+        handler = _StubHandler("GET", "/api/configs", {"Host": "tavern.example:8000", "Sec-Fetch-Site": "cross-site"})
+        self.assertTrue(server_auth.AuthGate._same_origin(handler))
+        gate = server_auth.AuthGate(enabled=True, auth_file="unused", login_page="unused")
+        self.assertFalse(gate.guard(handler, is_api=True))
+        self.assertEqual(handler.status, 401)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
