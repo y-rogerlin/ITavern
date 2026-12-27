@@ -869,4 +869,38 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
   .v-st-install-btn { height: 44px; }
   .v-st-warnings summary { display: inline-flex; align-items: center; min-height: 44px; }
 }
+
+/* Plugin workspace uses the same live theme tokens as the rest of ITavern: wallpaper remains visible through glass
+   surfaces and an extracted image accent recolours tabs, active states, glyphs, switches and focus rings. */
+.v-plugins-view.v-plugin-inline { background: transparent; }
+.v-plugin-inline .v-pl-inline-head { background: linear-gradient(100deg, color-mix(in srgb, var(--accent) 10%, transparent), transparent 46%); border-bottom-color: var(--line); }
+.v-plugin-inline .v-pl-panel-tabs { background: transparent; }
+.v-plugin-inline .v-pl-panel-tab { background: color-mix(in srgb, var(--surface-panel) 68%, transparent); border-color: var(--line-2); color: var(--text-2); }
+.v-plugin-inline .v-pl-panel-tab:hover { background: var(--surface-raised); color: var(--text); }
+.v-plugin-inline .v-pl-panel-tab.active { border-color: color-mix(in srgb, var(--accent) 56%, transparent); background: linear-gradient(180deg, color-mix(in srgb, var(--accent) 18%, transparent), color-mix(in srgb, var(--accent) 4%, transparent)); color: var(--text-strong); }
+.v-plugin-inline .v-pl-panel-tab.active::after { background: var(--accent); }
+.v-plugin-inline .v-pl-panel-tab.active em { background: color-mix(in srgb, var(--accent) 22%, transparent); color: var(--text-strong); }
+.v-plugin-inline .v-pl-panel-tab em { background: color-mix(in srgb, var(--surface-canvas) 55%, transparent); color: var(--text-2); }
+.v-plugin-inline .v-pl-tab-glyph { border-color: var(--line-2); background: var(--surface-canvas); color: var(--text-3); }
+.v-plugin-inline .v-pl-panel-tab.active .v-pl-tab-glyph { border-color: color-mix(in srgb, var(--accent) 52%, transparent); background: color-mix(in srgb, var(--accent) 14%, transparent); color: var(--accent-hover); }
+.v-plugin-inline .v-pl-scroll { background: transparent; }
+.v-plugin-inline .v-pl-section .v-pl-sec-index { color: var(--accent-hover); }
+.v-plugin-inline .v-pl-card { background: linear-gradient(160deg, color-mix(in srgb, var(--surface-raised) 88%, transparent), color-mix(in srgb, var(--surface-panel) 90%, transparent)); box-shadow: 0 10px 30px rgba(0, 0, 0, .14); }
+.v-plugin-inline .v-pl-card.is-enabled::before, .v-plugin-inline .v-pl-card.is-installed::before { background: linear-gradient(180deg, var(--accent-hover), transparent); }
+.v-plugin-inline .v-pl-glyph { background: var(--surface-raised); color: var(--text-2); }
+.v-plugin-inline .v-pl-glyph.is-on { border-color: color-mix(in srgb, var(--accent) 50%, transparent); background: color-mix(in srgb, var(--accent) 18%, var(--surface-panel)); color: var(--accent-hover); }
+.v-plugin-inline .v-pl-version-chip, .v-plugin-inline .v-pl-hash, .v-plugin-inline .v-st-entries { background: color-mix(in srgb, var(--surface-canvas) 68%, transparent); }
+.v-plugin-inline .v-pl-version-chip strong, .v-plugin-inline .v-pl-tip, .v-plugin-inline .v-pl-working, .v-plugin-inline .v-st-source a { color: var(--accent-hover); }
+.v-plugin-inline .v-pl-selected { color: var(--text-2); }
+.v-plugin-inline .v-pl-switch.is-on .v-pl-switch-track { border-color: color-mix(in srgb, var(--accent) 62%, transparent); background: color-mix(in srgb, var(--accent) 28%, transparent); }
+.v-plugin-inline .v-pl-switch.is-on .v-pl-switch-track i { background: var(--accent-hover); box-shadow: 0 0 8px color-mix(in srgb, var(--accent) 55%, transparent); }
+.v-plugin-inline .v-pl-empty { background: color-mix(in srgb, var(--surface-panel) 70%, transparent); }
+.v-plugin-inline .v-pl-empty-glyph { background: var(--surface-raised); }
+.v-plugin-inline .v-pl-upload, .v-plugin-inline .v-st-install { background: linear-gradient(160deg, color-mix(in srgb, var(--surface-raised) 84%, transparent), color-mix(in srgb, var(--surface-panel) 88%, transparent)); }
+.v-plugin-inline .v-pl-notice { border-color: color-mix(in srgb, var(--accent) 32%, transparent); border-left-color: var(--accent); background: linear-gradient(100deg, color-mix(in srgb, var(--accent) 12%, transparent), color-mix(in srgb, var(--surface-panel) 84%, transparent) 48%); }
+.v-plugin-inline .v-pl-notice strong { color: var(--text-strong); }
+.v-plugin-inline .v-pl-notice-icon { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent-hover); }
+.v-plugin-inline .v-st-notice { border-color: color-mix(in srgb, var(--warning) 35%, transparent); border-left-color: var(--warning); background: linear-gradient(100deg, color-mix(in srgb, var(--warning) 10%, transparent), color-mix(in srgb, var(--surface-panel) 86%, transparent) 48%); }
+.v-plugin-inline .v-st-field input, .v-plugin-inline .v-pl-file { background: color-mix(in srgb, var(--surface-canvas) 80%, transparent); }
+.v-plugin-inline .v-st-field input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent); }
 </style>
