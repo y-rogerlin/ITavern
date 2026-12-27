@@ -25,7 +25,7 @@ export interface SessionAppearance { kind?: string; background?: string; custom?
 export interface Session { id: string; charId: string | null; title: string; preview: string; pinned: boolean; presetId?: string | null; configId?: string | null; directProviderId?: string | null; appearance?: SessionAppearance | null; memorySourceId?: string | null; messageCount: number; createdAt?: string; updatedAt?: string; }
 export interface Provider { id: string; name: string; template: string; kind?: ModelKind; baseUrl: string; apiKey: string; model: string; timeout: number; proxy: string; defaults?: Record<string, any>; extraParams?: JsonBag; extraHeaders?: Record<string, string>; connected?: boolean; createdAt?: string; updatedAt?: string; removedConfigs?: any[]; }
 export interface CustomTheme { accent: string; canvas: string; panel: string; text: string; }
-export interface UiBgPrefs { kind: string; custom: string; dim: number; opacity: number; blur: number; glass: number; }
+export interface UiBgPrefs { kind: string; custom: string; dim: number; opacity: number; blur: number; glass: number; paletteSynced?: boolean; }
 export interface ConversationBgPrefs { kind: string; custom: string; dim: number; }
 export interface SettingsPrefs { msgSize: number; msgLeading: number; jsonRender?: boolean; htmlRender?: boolean; theme: string; customTheme: CustomTheme; uiBg: UiBgPrefs; conversationBg: ConversationBgPrefs; }
 export interface MemoryConfig { threshold: number; topK: number; scope: { chat: boolean; character: boolean; global: boolean }; }

@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import { useSettingsStore } from '../../stores/settings';
 import { useSessionStore } from '../../stores/session';
 import { useCatalogStore } from '../../stores/catalog';
 import { useToastStore } from '../../stores/toast';
 import { THEMES, DEFAULT_CUSTOM_THEME } from '../../utils/themes';
-import { deriveCustomTheme, extractPaletteFromImage, imageFileToDataUrl } from '../../utils/palette';
+import { deriveCustomTheme, extractPaletteFromImage, extractPaletteFromImageSource, imageFileToDataUrl } from '../../utils/palette';
 import { paletteFromUploadedBackground, paletteSwatches, resolveSessionPalette, sessionPaletteDescription } from '../../utils/sessionPalette';
 
 const settings = useSettingsStore();
@@ -61,10 +61,24 @@ async function applyImageBackground(file: File): Promise<{ dark: boolean }> {
   const [extracted, data] = await Promise.all([extractPaletteFromImage(file), imageFileToDataUrl(file, 1920)]);
   settings.prefs.theme = 'custom';
   settings.prefs.customTheme = { ...extracted.colors };
-  settings.updateUiBg({ custom: data, kind: 'custom' });
+  settings.updateUiBg({ custom: data, kind: 'custom', paletteSynced: true });
   settings.apply();
   return extracted;
 }
+// Older builds persisted a custom background without its palette. Heal that state once from the stored image;
+// an explicit theme choice after a synced upload keeps its marker and is not overridden on later visits.
+async function healLegacyBackgroundPalette() {
+  if (settings.prefs.uiBg.kind !== 'custom' || !settings.prefs.uiBg.custom || settings.prefs.uiBg.paletteSynced) return;
+  try {
+    const sampled = await extractPaletteFromImageSource(settings.prefs.uiBg.custom);
+    settings.prefs.customTheme = { ...sampled.colors };
+    settings.prefs.theme = 'custom';
+    settings.updateUiBg({ paletteSynced: true });
+    settings.apply();
+    toast.notify('已根据已保存的背景图片补齐全局配色');
+  } catch { /* keep the existing appearance retryable on the next visit */ }
+}
+onMounted(() => { void healLegacyBackgroundPalette(); });
 async function onPaletteFile(e: Event) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
