@@ -149,3 +149,11 @@ node tools/mobile-layout-e2e.mjs       # 360px 安卓视口 + 760px 平板响应
 - Summaryception 主机摘要现在还要求固定上游扩展实际处于已安装且启用状态；扩展被停用或卸载时，即使摘要配置仍保存为启用也不会注入或自动调用模型。
 - 中途已开始的摘要若在扩展停用后完成，只保存自有摘要而不注入；重新启用扩展后恢复保留贡献。重新启用摘要开关可再次自动生成。
 - 原生摘要面板 `effective.attached` 区分挂载与实际贡献；真实 Edge 回归仍含扩展停用撤销/重新启用恢复。
+
+
+## v1.2.0 — TopInfoBar 官方快捷栏实验适配
+
+- 固定 `SillyTavern/Extension-TopInfoBar@5e7a723a46cb0cf9bc8c7cf24e63c6f707821025` v1.0.0；官方原版入口/高亮/样式在隔离工作区运行。
+- 可用：官方侧栏列出当前角色真实 ITavern 会话、切换会话、新建会话（遵循角色名标题）、搜索仅在只读镜像内高亮。
+- 未支持且明确禁用：Rename、Delete、Close、chat-file manager、Connection Profiles；UI-only兼容不提供密钥/文件/任意代理/宿主 DOM。
+- 真实 Edge 官方扩展 E2E 8/8，ST 后端 41/41，夹具9/9。

@@ -22,7 +22,7 @@ from unittest import mock
 from backend import main as backend_main
 from backend.st_compat import (
     MAX_ARCHIVE_BYTES, MAX_ARCHIVE_ENTRIES, MAX_FILE_BYTES, MAX_FILES, MAX_SETTINGS_BYTES,
-    SUMMARYCEPTION_ADAPTER, STCompatError, STCompatManager, GitHubArchiveClient, extension_id, parse_github_source,
+    SUMMARYCEPTION_ADAPTER, TOPINFO_ADAPTER, STCompatError, STCompatManager, GitHubArchiveClient, extension_id, parse_github_source,
     scan_extension,
 )
 
@@ -438,7 +438,7 @@ class ManagerInstallTests(unittest.TestCase):
                        "'/extensions.js': Object.freeze(['extension_settings'])", "'/group-chats.js': Object.freeze(['selected_group'])", "'/i18n.js': Object.freeze(['t'])",
                        "const JQUERY_SHIM = 'minimal-show-hide-only'", "function createMinimalQueryShim()", "defineValue(window, '$', minimalQuery)", "defineValue(window, 'jQuery', minimalQuery)",
                        "window.dispatchEvent(new Event(CONTEXT_UPDATED_EVENT))", "async function dispatchHostEvent(name, args)", "await emitAsync(afterCommands, ...args)",
-                       "virtualModules: VIRTUAL_MODULE_SHIMS", "contextEvent: CONTEXT_UPDATED_EVENT", "jquery: JQUERY_SHIM",
+                       "ADAPTER_PROFILE === 'topinfobar-chat-actions' ? Object.freeze({", "}) : VIRTUAL_MODULE_SHIMS", "contextEvent: CONTEXT_UPDATED_EVENT", "jquery: ADAPTER_PROFILE === 'topinfobar-chat-actions' ? 'topinfobar-scoped-find-each-highlight-subset' : JQUERY_SHIM",
                        "window.addEventListener('message'"):
             self.assertIn(marker, script)
         self.assertLess(script.index("createMinimalQueryShim()"), script.index("import(entryUrl)"))
@@ -737,6 +737,92 @@ class ManagerInstallTests(unittest.TestCase):
         self.assertIn("const ADAPTER_PROFILE = null;", script)
         self.assertIn("const ADAPTER_URL = null;", script)
         self.assertNotIn("summaryception", script.lower())
+
+    def test_topinfobar_adapter_is_exact_pinned_commit_and_scoped_virtual_exports(self):
+        owner, repo = "SillyTavern", "Extension-TopInfoBar"
+        commit = TOPINFO_ADAPTER["commit"]
+        ext_id = extension_id(owner, repo)
+        self.assertEqual(ext_id, "st-sillytavern-extension-topinfobar")
+        manifest = {"display_name": "Chat Top Bar", "version": "1.0.0", "author": "Cohee1207", "js": "index.js", "css": "style.css"}
+        source = (
+            "import { getGroupPastChats } from '../../../group-chats.js';\n"
+            "import { getPastCharacterChats, animation_duration, animation_easing, getGeneratingApi } from '../../../../script.js';\n"
+            "import { debounce, timestampToMoment, sortMoments, uuidv4, waitUntilCondition } from '../../../utils.js';\n"
+            "import { debounce_timeout } from '../../../constants.js';\n"
+            "import { t } from '../../../i18n.js';\n"
+            "export const ok = [getGroupPastChats, getPastCharacterChats, animation_duration, animation_easing, getGeneratingApi, debounce, timestampToMoment, sortMoments, uuidv4, waitUntilCondition, debounce_timeout, t];\n"
+        )
+        archive = make_archive(repo=repo, commit=commit, manifest=manifest, files={"index.js": source, "style.css": SIMPLE_CSS})
+        url = self.publish(archive, owner=owner, repo=repo, commit=commit)
+        record = self.manager.install_github(url)
+        compat = record["compatibility"]
+        self.assertEqual(compat["level"], "ready", compat)
+        self.assertEqual(compat["issues"], [])
+        self.assertTrue(record["enabled"])
+        adapter = compat["adapter"]
+        self.assertEqual(adapter["profile"], "topinfobar-chat-actions")
+        self.assertEqual(adapter["mode"], "experimental-chat-actions")
+        self.assertEqual(adapter["upstreamCommit"], commit)
+        self.assertEqual(adapter["capabilities"], {
+            "topBar": True, "chatList": True, "switchChat": True, "newChat": True, "searchReadOnlyMirror": True,
+            "renameChat": False, "deleteChat": False, "closeChat": False, "chatManager": False, "connectionProfiles": False,
+        })
+        codes = warning_codes(compat)
+        self.assertIn("adapter-topinfobar-experimental", codes)
+        self.assertEqual(codes.count("st-virtual-module-shim"), 5)
+        warning = next(item for item in compat["warnings"] if item["code"] == "adapter-topinfobar-experimental")
+        self.assertIn("strict host RPC", warning["message"])
+        self.assertIn("disabled and labelled unsupported", warning["message"])
+
+        frame, _ = self.manager.read_asset(ext_id, "__compat__/frame.html")
+        html_text = frame.decode("utf-8")
+        self.assertEqual(html_text.count('<script type="importmap">'), 1)
+        for root_path in ("/script.js", "/group-chats.js", "/utils.js", "/constants.js"):
+            mapped = f"/st-extensions/{ext_id}/__compat__/adapter/topinfobar/{root_path.lstrip('/')}?v={commit}"
+            self.assertIn(f'"{root_path}":"{mapped}"', html_text)
+        self.assertNotIn("__ADAPTER_HEAD__", html_text)
+        bridge, _ = self.manager.read_asset(ext_id, "__compat__/bridge.js")
+        script = bridge.decode("utf-8")
+        self.assertIn('const ADAPTER_PROFILE = "topinfobar-chat-actions";', script)
+        self.assertIn(f"/__compat__/adapter/topinfobar-chat-actions.js?v={commit}", script)
+        for rel, marker in {
+            "__compat__/adapter/topinfobar-chat-actions.js": "export async function install",
+            "__compat__/adapter/topinfobar/script.js": "export async function getPastCharacterChats",
+            "__compat__/adapter/topinfobar/group-chats.js": "export async function getGroupPastChats",
+            "__compat__/adapter/topinfobar/utils.js": "export function timestampToMoment",
+            "__compat__/adapter/topinfobar/constants.js": "export const debounce_timeout",
+        }.items():
+            with self.subTest(rel=rel):
+                data, mime = self.manager.read_asset(ext_id, rel)
+                self.assertTrue(mime.startswith("text/javascript"))
+                self.assertIn(marker, data.decode("utf-8"))
+        adapter_source = self.manager.read_asset(ext_id, "__compat__/adapter/topinfobar-chat-actions.js")[0].decode("utf-8")
+        for forbidden in ("XMLHttpRequest", "indexedDB", "document.cookie", "/api/sessions", "sk-"):
+            self.assertNotIn(forbidden, adapter_source)
+        self.assertIn("supportedActions: ['chats.list', 'chats.open', 'chats.create']", adapter_source)
+        self.assertIn("window.fetch = async function scopedFetch", adapter_source)
+
+    def test_topinfobar_other_commits_or_versions_stay_blocked(self):
+        owner, repo = "SillyTavern", "Extension-TopInfoBar"
+        for label, commit, version in (("other commit", COMMIT_B, "1.0.0"), ("other version", TOPINFO_ADAPTER["commit"], "1.0.1")):
+            with self.subTest(label=label):
+                manifest = {"display_name": "Chat Top Bar", "version": version, "js": "index.js", "css": None}
+                archive = make_archive(repo=repo, commit=commit, manifest=manifest, files={"index.js": "export const ok = true;\n"})
+                url = self.publish(archive, owner=owner, repo=repo, commit=commit)
+                record = self.manager.install_github(url)
+                compat = record["compatibility"]
+                self.assertEqual(compat["level"], "blocked", compat)
+                self.assertFalse(record["enabled"])
+                self.assertIsNone(compat.get("adapter"))
+                self.assertIn("adapter-unsupported-version", issue_codes(compat))
+                assert_error(self, "compat_blocked", 409, self.manager.enable, record["id"])
+
+    def test_topinfobar_adapter_assets_are_not_served_for_generic_extensions(self):
+        self.publish()
+        self.manager.install_github(URL)
+        for rel in ("__compat__/adapter/topinfobar-chat-actions.js", "__compat__/adapter/topinfobar/script.js", "__compat__/adapter/topinfobar/utils.js"):
+            with self.subTest(rel=rel):
+                assert_error(self, "compat_asset_not_found", 404, self.manager.read_asset, ID, rel)
 
     def test_explicit_ref_and_fragment_are_passed_to_client(self):
         first = make_archive(manifest={"version": "1.0.0"})

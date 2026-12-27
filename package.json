@@ -1,6 +1,6 @@
 {
   "name": "lin-tavern",
-  "version": "1.1.1",
+  "version": "1.2.0",
   "private": true,
   "description": "ITavern — local-first AI roleplay and writing workbench with typed multi-model media, optional Stage plugin and isolated SillyTavern compatibility layer",
   "engines": {
@@ -37,6 +37,7 @@
     "test:st-compat-official-auth": "node tools/st-compat-auth-official-test.mjs",
     "test:st-compat-official-typing": "node tools/st-compat-official-typing-test.mjs",
     "test:st-compat-official-summary": "node tools/st-compat-official-summaryception-test.mjs",
+    "test:st-compat-official-topinfobar": "node tools/st-compat-official-topinfobar-test.mjs",
     "test:st-summary-functional": "node tools/st-compat-summaryception-functional-test.mjs",
     "test:st-summary-backend": "python -m unittest backend.test_summaryception_adapter -v",
     "test:audit": "python -m unittest backend.test_audit_security backend.test_audit_stage",

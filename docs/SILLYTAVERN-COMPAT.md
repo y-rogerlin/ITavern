@@ -173,3 +173,32 @@ SillyTavern 的 UI 扩展不是一套稳定的跨宿主插件 ABI，而是**直�
 ### 生命周期（v1.1.1）
 
 主机摘要的 effective.enabled 同时要求保存偏好 enabled=true 与已安装固定提交扩展当前 enabled=true（effective.attached）。停用或卸载扩展立即停止注入与新摘要自动生成；重新启用扩展恢复已保留摘要。配置仍保留以便用户做决定；彻底不调用可同时关闭摘要开关。原生面板只在活动扩展工作区出现。
+
+## 15. 官方 TopInfoBar：commit 固定的 `topinfobar-chat-actions` 适配（真实聊天操作）
+
+- **上游固定**：`SillyTavern/Extension-TopInfoBar@5e7a723a46cb0cf9bc8c7cf24e63c6f707821025`（manifest `Chat Top Bar` v1.0.0，102★ 量级；入口 `index.js`、本地 `jquery-highlight.js`、`style.css`、i18n）。tarball SHA-256 `8b393916…`；官方代码仅测试临时目录下载/校验/解压/删除，仓库不保存上游字节。只有这个精确 repo+commit+manifest version 获得适配，其它提交/版本安装为 `blocked`（`adapter-unsupported-version`）。可复现：`npm run test:st-compat-official-topinfobar`（离线缓存 `ST_TOPINFO_OFFICIAL_TARBALL`）与 `npm run test:st-compat-backend`。
+- **真实能力（8/8 Edge E2E，应用 v1.1.1，页面/控制台错误 0）**：官方 23KB `index.js` 与本地 `jquery-highlight.js` **原样**运行于不透明沙箱帧，实际创建官方 `#extensionTopBar`、7 个官方图标、chat 下拉、搜索框和官方侧栏 DOM。适配器 `backend/st_compat_assets/adapters/topinfobar-chat-actions.js` 在入口前提供：仅此 profile 的 import map 虚拟辅助模块（`/script.js`、`/group-chats.js`、`/utils.js`、`/constants.js` 的纯函数/窄 API）、极小的 jQuery 子集（只够官方本地 highlight 插件的 `jQuery.fn/extend/grep/map/find/each`）、仅精确 `/csrf-token` 与 `/api/characters/chats` 两个同源请求的合成响应；其它 fetch 原样保留但 opaque 帧无权使用宿主 API。普通扩展仍只有九个通用虚拟导出，TopInfoBar 的 profile-scoped 导出/资产对非适配记录 404。
+  - **列出真实会话**：点击官方侧栏按钮，官方 `populateSideBar` → `getPastCharacterChats` → `getChatFiles` 经窄 RPC `chats.list` 列出当前角色真实 ITavern 会话（实测只显示“雨夜来客/灯塔旧事”，不显示其它角色或其它会话）；标题/最近消息/条数来自真实 SQLite。
+  - **切换真实会话**：点击官方侧栏中的另一会话，官方 `openCharacterChat` → RPC `chats.open` 调宿主 `session.selectSession`；实测宿主 `window.__itavern.session.activeId` 改变、活动标题变“雨夜来客”，帧内官方标题/镜像同步为该会话真实消息。官方 chat 下拉经合成 `/api/characters/chats` 填充并可同样切换。
+  - **新建真实会话**：点击官方 `New chat` 图标走官方 `onNewChatClick`；适配器为官方 `#option_start_new_chat.click()` 提供 authored 控制，RPC `chats.create` 调宿主 `session.createSession` + `selectSession`；实测后端新增持久会话“新会话 …”、宿主 activeId 切换、frame 标题更新、只读镜像清空。
+  - **官方搜索高亮**：帧内 `#chat` 是仅由桥上下文快照填充的只读镜像（每个真实 `.mes`/`.mes_text`），官方搜索框经本地 `jquery-highlight.js` 的 `unhighlight/highlight` 实测把两处“风暴”标成 `<mark class="highlight">`，清空恢复原文，宿主消息逐字不变。
+- **RPC 安全边界。** 帧→父仅用现有 nonce/source 校验 postMessage `{type:'rpc',id,action,payload}`；宿主 `StCompatWorkspace.vue` 的 `handleTopInfoBarRpc` 再次校验活动扩展 `compatibility.adapter.profile==='topinfobar-chat-actions' && mode==='experimental-chat-actions'`，仅接受固定三动作 `chats.list` / `chats.open` / `chats.create`，只调用既有 Pinia session store（列表按当前角色过滤；打开仅限该角色会话；新标题带随机后缀）。没有任意 host fetch、文件系统、DOM 访问、秘密/密钥/API key 或原始代理；iframe 网络请求实测全部仅 `/st-extensions/<id>/...` 静态资产。失败返回脱敏错误，不改宿主。
+- **明确未支持并可见禁用**：官方 `Rename chat`、`Delete chat`、`Close chat`、`View chat files`（ST chat-file manager）、`Show connection profiles` 五个图标由适配器加 `not-in-chat st-adapter-unsupported`、`aria-disabled=true`、title 前缀 `Unsupported in ITavern: …`、删除线/低透明度；官方 click handler 自身检查 `not-in-chat` 直接返回。实测逐个强制点击：无会话变更 RPC、无新建、无删改会话、无异常。`ctx.Popup` 为 fail-closed（input→null/confirm→false），`executeSlashCommandsWithOptions` 显式抛出不支持；不会运行重命名、删聊、关闭、ST 文件管理、ST Connection Profiles/SlashCommand/在线模型状态。连接 Profile UI 的 `#rm_api_block` 只是 inert 占位；没有任何模型/API 密钥参与。
+- **限制。** 此适配不是通用 ST DOM/jQuery：只渲染 TopInfoBar 所需的最小 frame 内区域，不注入宿主页面顶部；宿主主界面不出现该 bar；只读镜像最多来自桥已有聊天快照（主模型当前会话），不能编辑/发送/删除消息，无附件/图片/虚拟滚动/完整 ST 主题/Font Awesome（图标用最小 fallback glyph）。官方 chat-name 下拉的排序/命名沿用官方逻辑；重复标题时宿主以 `#<id尾4位>` 去重。Sidebar 的淡入动画用静态最小 CSS/数值 easing。适配器安装时预取一次 `chats.list`，官方初始化另发请求，均为只读 RPC。
+
+## 16. Character Library 暂缓为原生移植（不伪造兼容）
+
+- 已固定并静态检查 `Sillyanonymous/SillyTavern-CharacterLibrary@51fbd085fd78367e62ee2196f2c3c5439d5577d5`（manifest `Character Library` v7.2.4，约 4.4MB/110 blobs/101 代码文件，tarball SHA-256 `9e8ffb63b99dadaf9e08cdee24d665359f4eba610542641d136c230f36fb018a`）。
+- 官方 `index.js`（87KB）只是 launcher/settings shell：依赖全局 `jQuery(async…)`、`fetch('/csrf-token')`、ST 顶栏 DOM，并有动态字面量导入 `../../../world-info.js`；当前通用分析器按 `host-internal-import` 阻断，未适配时无法启用。
+- 真正画廊是嵌套 `app/library.html` + 1.38MB `library.js` monolith + vendor DOMPurify/mobile JS/CSS；依赖 host `window.parent/opener` 的 ST context、cookies/CSRF/localStorage，以及大范围 ST 私有后端：`/api/settings/*`、`/api/characters/{all,get,edit-attribute,delete,create,import,edit-avatar,chats}`、`/api/chats/*`、`/api/images/*`、`/api/files|user/files`、`/api/backends/chat-completions/generate`、`/api/extensions/version`、cl-helper 插件端点等。要加载有意义官方 UI 必须广泛模拟 ST 文件/角色/图片/设置 API 与同源上下文，风险和范围超出窄适配。
+- 结论：**不为 Character Library 添加 disabled UI shell 或假全局 ST**；本版本不安装/启用它，推荐作为 ITavern 原生角色库/画廊功能移植（复用现有 `/api/characters`、导入与媒体能力），而不是通用兼容层。以上为上轮只读检查与一次 pinned runtime probe 的证据；未保留任何 Character Library 实现改动。
+
+
+## 13. TopInfoBar 官方快捷栏定向适配（v1.2.0 实验）
+
+- 固定上游 `SillyTavern/Extension-TopInfoBar@5e7a723a46cb0cf9bc8c7cf24e63c6f707821025`；只对这个 commit+manifest版本开放 profile `topinfobar-chat-actions`，其他 commit/版本 blocked。官方代码仅在临时目录下载并哈希校验，不进入仓库。
+- 隔离不透明源 iframe 原样加载官方入口与 jquery-highlight；只读镜像当前会话供官方搜索高亮，不写宿主。
+- 窄宿主 RPC 仅支持 `chats.list`、`chats.open`、`chats.create`，要求 nonce、`event.source`、当前活动扩展及其 adapter profile/mode 校验；会话始终取当前真实角色。open 再按当前角色校验归属；create 使用宿主标准角色名标题政策。不是通用会话 API 或任意 fetch 代理。
+- 可用：官方侧栏列当前角色真实 ITavern 会话并高亮当前项；点击切换真实宿主会话与镜像；官方 New chat 真实创建并选中会话；搜索仅在镜像中 highlights。
+- 明确 disabled + aria-disabled：Rename、Delete、Close、chat-file manager、Connection Profiles，强制点击零 RPC 零状态改动。
+- 限制：工具栏只在 ST 扩展工作区内，不注入宿主原生顶栏；镜像无附件/完整ST主题；真实模型/连接配置不在该扩展内编辑。

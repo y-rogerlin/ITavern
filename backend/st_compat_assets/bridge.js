@@ -152,6 +152,24 @@ const storageInfo = Object.freeze({
 const nonce = new URL(location.href).searchParams.get('nonce') || '';
 const parentWindow = window.parent;
 const hasParent = parentWindow && parentWindow !== window;
+const pendingRpc = new Map();
+let rpcCounter = 0;
+
+function callHost(action, payload) {
+    return new Promise((resolve, reject) => {
+        const id = 'rpc-' + (++rpcCounter);
+        const timer = setTimeout(() => {
+            pendingRpc.delete(id);
+            reject(new Error('host RPC timed out'));
+        }, 15000);
+        pendingRpc.set(id, { resolve, reject, timer });
+        if (!post({ type: 'rpc', id, action, payload: isRecord(payload) ? payload : {} })) {
+            clearTimeout(timer);
+            pendingRpc.delete(id);
+            reject(new Error('host RPC unavailable'));
+        }
+    });
+}
 
 const DEFAULT_EVENT_TYPES = Object.freeze({
     APP_READY: 'app_ready',
@@ -465,11 +483,20 @@ function exposeGlobals() {
         domScaffoldNote: DOM_SCAFFOLD.note,
         domScaffoldIds: DOM_SCAFFOLD.ids,
         storage: storageInfo,
-        virtualModules: VIRTUAL_MODULE_SHIMS,
+        virtualModules: ADAPTER_PROFILE === 'topinfobar-chat-actions' ? Object.freeze({
+            '/script.js': Object.freeze(['name2', 'eventSource', 'event_types', 'isStreamingEnabled', 'saveSettingsDebounced', 'getPastCharacterChats', 'animation_duration', 'animation_easing', 'getGeneratingApi']),
+            '/group-chats.js': Object.freeze(['selected_group', 'getGroupPastChats']),
+            '/utils.js': Object.freeze(['debounce', 'timestampToMoment', 'sortMoments', 'uuidv4', 'waitUntilCondition']),
+            '/constants.js': Object.freeze(['debounce_timeout']),
+            '/i18n.js': Object.freeze(['t']),
+        }) : VIRTUAL_MODULE_SHIMS,
         contextEvent: CONTEXT_UPDATED_EVENT,
-        jquery: JQUERY_SHIM,
+        jquery: ADAPTER_PROFILE === 'topinfobar-chat-actions' ? 'topinfobar-scoped-find-each-highlight-subset' : JQUERY_SHIM,
         adapterProfile: ADAPTER_PROFILE,
     });
+    if (ADAPTER_PROFILE === 'topinfobar-chat-actions') {
+        defineValue(window, '__ITA_ST_COMPAT_RPC__', Object.freeze({ call: callHost }));
+    }
 }
 
 exposeGlobals();
@@ -535,6 +562,13 @@ if (hasParent) {
                 applyContext(data.context);
                 notifyContextUpdated();
             }
+        } else if (data.type === 'rpc-result') {
+            const pending = pendingRpc.get(data.id);
+            if (!pending) return;
+            pendingRpc.delete(data.id);
+            clearTimeout(pending.timer);
+            if (data.ok) pending.resolve(data.result);
+            else pending.reject(new Error(typeof data.error === 'string' ? data.error.slice(0, 300) : 'host RPC failed'));
         } else if (data.type === 'event') {
             if (!initialized || typeof data.event !== 'string' || !data.event || data.event.length > 128) return;
             const args = Array.isArray(data.args) ? data.args : [];

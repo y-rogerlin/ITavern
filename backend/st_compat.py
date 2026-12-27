@@ -60,6 +60,36 @@ SUMMARYCEPTION_ADAPTER = {
 }
 SUMMARYCEPTION_ADAPTER_TEMPLATE = "adapters/summaryception-ui-only.js"
 SUMMARYCEPTION_REGEX_STUB_TEMPLATE = "adapters/summaryception-regex-stub.js"
+# Explicit first-party adapter for the official TopInfoBar at one audited upstream commit.
+TOPINFO_ADAPTER = {
+    "owner": "sillytavern",
+    "repo": "extension-topinfobar",
+    "commit": "5e7a723a46cb0cf9bc8c7cf24e63c6f707821025",
+    "version": "1.0.0",
+    "profile": "topinfobar-chat-actions",
+    "mode": "experimental-chat-actions",
+    "label": "实验性聊天快捷操作适配（列表/切换/新建/只读搜索）",
+    "capabilities": {
+        "topBar": True, "chatList": True, "switchChat": True, "newChat": True, "searchReadOnlyMirror": True,
+        "renameChat": False, "deleteChat": False, "closeChat": False, "chatManager": False, "connectionProfiles": False,
+    },
+}
+TOPINFO_ADAPTER_TEMPLATE = "adapters/topinfobar-chat-actions.js"
+TOPINFO_VIRTUAL_TEMPLATES = {
+    "/script.js": "adapters/topinfobar/script.js",
+    "/group-chats.js": "adapters/topinfobar/group-chats.js",
+    "/utils.js": "adapters/topinfobar/utils.js",
+    "/constants.js": "adapters/topinfobar/constants.js",
+}
+# Profile-scoped virtual exports: only the audited TopInfoBar frame may import these symbols.
+TOPINFO_VIRTUAL_MODULES: dict[str, frozenset[str]] = {
+    **ST_VIRTUAL_MODULES,
+    "/script.js": frozenset({"name2", "eventSource", "event_types", "isStreamingEnabled", "saveSettingsDebounced",
+                              "getPastCharacterChats", "animation_duration", "animation_easing", "getGeneratingApi"}),
+    "/group-chats.js": frozenset({"selected_group", "getGroupPastChats"}),
+    "/utils.js": frozenset({"debounce", "timestampToMoment", "sortMoments", "uuidv4", "waitUntilCondition"}),
+    "/constants.js": frozenset({"debounce_timeout"}),
+}
 MAX_ARCHIVE_BYTES = 25 * 1024 * 1024
 MAX_ARCHIVE_ENTRIES = 1200
 MAX_UNCOMPRESSED_BYTES = 64 * 1024 * 1024
@@ -646,16 +676,42 @@ def _summaryception_adapter_for_record(record: dict) -> dict | None:
     return _summaryception_adapter(source.get("commit"), record.get("version"))
 
 
-def _virtual_module_target(current: str, decoded: str) -> str | None:
+def _is_topinfobar_source(owner: Any, repo: Any) -> bool:
+    return str(owner or "").casefold() == TOPINFO_ADAPTER["owner"] and str(repo or "").casefold() == TOPINFO_ADAPTER["repo"]
+
+
+def _topinfobar_adapter(commit: Any, version: Any) -> dict | None:
+    if commit == TOPINFO_ADAPTER["commit"] and version == TOPINFO_ADAPTER["version"]:
+        return {
+            "profile": TOPINFO_ADAPTER["profile"],
+            "mode": TOPINFO_ADAPTER["mode"],
+            "label": TOPINFO_ADAPTER["label"],
+            "upstreamCommit": TOPINFO_ADAPTER["commit"],
+            "upstreamVersion": TOPINFO_ADAPTER["version"],
+            "capabilities": dict(TOPINFO_ADAPTER["capabilities"]),
+            "note": "Experimental first-party adapter for this exact TopInfoBar commit. It renders the official top bar in the sandbox; its sidebar lists/switches/new-chats real ITavern sessions through a narrow host RPC and search highlights a read-only mirror of the active chat. Rename/delete/close/chat-manager/connection-profile controls are visibly unsupported and disabled.",
+        }
+    return None
+
+
+def _topinfobar_adapter_for_record(record: dict) -> dict | None:
+    source = record.get("source") or {}
+    if not _is_topinfobar_source(source.get("owner"), source.get("repo")):
+        return None
+    return _topinfobar_adapter(source.get("commit"), record.get("version"))
+
+
+def _virtual_module_target(current: str, decoded: str, virtual_modules: dict[str, frozenset[str]] | None = None) -> str | None:
     """Return the allowlisted ST virtual module a relative import resolves to at runtime, if any."""
     if not decoded or decoded.startswith("/"):
         return None
+    modules = ST_VIRTUAL_MODULES if virtual_modules is None else virtual_modules
     base = posixpath.join("/st-extensions/__compat_analyzer__", posixpath.dirname(current))
     resolved = posixpath.normpath(posixpath.join(base, decoded))
-    return resolved if resolved in ST_VIRTUAL_MODULES else None
+    return resolved if resolved in modules else None
 
 
-def scan_extension(root: pathlib.Path, entry: str, files: set[str]) -> dict:
+def scan_extension(root: pathlib.Path, entry: str, files: set[str], *, virtual_modules: dict[str, frozenset[str]] | None = None) -> dict:
     issues: list[dict] = []
     warnings: list[dict] = []
     seen_issues: set[tuple] = set()
@@ -724,9 +780,9 @@ def scan_extension(root: pathlib.Path, entry: str, files: set[str]) -> dict:
             if not decoded or "\x00" in decoded or "\\" in decoded:
                 add_issue("missing-relative-import", f"Invalid relative import: {specifier}", current)
                 continue
-            virtual_path = _virtual_module_target(current, decoded)
+            virtual_path = _virtual_module_target(current, decoded, virtual_modules)
             if virtual_path is not None:
-                allowed = ST_VIRTUAL_MODULES[virtual_path]
+                allowed = (ST_VIRTUAL_MODULES if virtual_modules is None else virtual_modules)[virtual_path]
                 exported = ", ".join(sorted(allowed))
                 if item.get("kind") != "named" or item.get("imported") is None:
                     add_issue("unsupported-virtual-import",
@@ -1159,7 +1215,8 @@ class STCompatManager:
             if not isinstance(raw_manifest, dict):
                 raise STCompatError("manifest.json must contain a JSON object", 400, "invalid_manifest")
             manifest = _normalize_manifest(raw_manifest, repo, file_set)
-            compat = scan_extension(staging, manifest["js"], file_set)
+            topinfo_adapter = _topinfobar_adapter(commit, manifest["version"]) if _is_topinfobar_source(owner, repo) else None
+            compat = scan_extension(staging, manifest["js"], file_set, virtual_modules=TOPINFO_VIRTUAL_MODULES if topinfo_adapter is not None else None)
             if manifest["requires"]:
                 issues = list(compat["issues"])
                 issues.insert(0, {"code": "extras-requires", "message": "SillyTavern extras requirements are not supported: " + ", ".join(manifest["requires"])})
@@ -1169,6 +1226,20 @@ class STCompatManager:
             if manifest["generate_interceptor"]:
                 compat["warnings"].append({"code": "generate-interceptor-not-bridged", "message": "manifest generate_interceptor hooks are not bridged in this compatibility mode."})
             compat["warnings"].extend(_package_warnings(files, staging))
+            if _is_topinfobar_source(owner, repo):
+                if topinfo_adapter is not None:
+                    compat["adapter"] = topinfo_adapter
+                    compat["warnings"].append({
+                        "code": "adapter-topinfobar-experimental",
+                        "message": "Experimental TopInfoBar chat-actions adapter (topinfobar-chat-actions): the official bar renders in the sandbox. Its sidebar/new-chat actions use a strict host RPC for ITavern sessions and search highlights a read-only chat mirror. Rename, delete, close, chat-manager and connection-profile controls are disabled and labelled unsupported; no host fetch/filesystem/API-key access is provided.",
+                    })
+                else:
+                    issues = list(compat["issues"])
+                    issues.insert(0, {
+                        "code": "adapter-unsupported-version",
+                        "message": f"TopInfoBar is only adapted for the audited upstream commit {TOPINFO_ADAPTER['commit']} (v{TOPINFO_ADAPTER['version']}); this commit or manifest version is not verified and stays blocked.",
+                    })
+                    compat = {**compat, "level": "blocked", "issues": issues, "adapter": None}
             if _is_summaryception_source(owner, repo):
                 adapter = _summaryception_adapter(commit, manifest["version"])
                 if adapter is not None:
@@ -1347,6 +1418,7 @@ class STCompatManager:
                 raise STCompatError("asset not found", 404, "compat_asset_not_found")
             commit = record.get("source", {}).get("commit", "")
             adapter = _summaryception_adapter_for_record(record)
+            topinfo_adapter = _topinfobar_adapter_for_record(record)
             if rel == "__compat__/frame.html":
                 html_template = _read_template("frame.html")
                 bridge_url = f"/st-extensions/{item_id}/__compat__/bridge.js?v={commit}"
@@ -1358,6 +1430,11 @@ class STCompatManager:
                     import_map = {"imports": {"/regex/engine.js": stub_url, "/scripts/extensions/regex/engine.js": stub_url}}
                     serialized = json.dumps(import_map, ensure_ascii=True, separators=(",", ":")).replace("</", "<\\/")
                     adapter_head = '<script type="importmap">' + serialized + "</script>"
+                elif topinfo_adapter is not None:
+                    # Only this audited TopInfoBar frame gets profile-scoped virtual helpers mapped to first-party adapters.
+                    imports = {path: f"/st-extensions/{item_id}/__compat__/adapter/topinfobar/{path.lstrip('/')}?v={commit}" for path in TOPINFO_VIRTUAL_TEMPLATES}
+                    serialized = json.dumps({"imports": imports}, ensure_ascii=True, separators=(",", ":")).replace("</", "<\\/")
+                    adapter_head = '<script type="importmap">' + serialized + "</script>"
                 body = (html_template.replace("__DISPLAY_NAME__", html.escape(str(record.get("name", item_id)), quote=True))
                         .replace("__EXTENSION_ID__", html.escape(item_id, quote=True))
                         .replace("__BRIDGE_URL__", html.escape(bridge_url, quote=True))
@@ -1368,17 +1445,34 @@ class STCompatManager:
                 entry_url = f"/st-extensions/{item_id}/{urllib.parse.quote(entry, safe='/')}?v={commit}"
                 css_entry = record["manifest"].get("css")
                 style_url = f"/st-extensions/{item_id}/{urllib.parse.quote(css_entry, safe='/')}?v={commit}" if css_entry else None
-                adapter_url = f"/st-extensions/{item_id}/__compat__/adapter/summaryception-ui-only.js?v={commit}" if adapter is not None else None
+                if adapter is not None:
+                    adapter_profile = adapter["profile"]
+                    adapter_url = f"/st-extensions/{item_id}/__compat__/adapter/summaryception-ui-only.js?v={commit}"
+                elif topinfo_adapter is not None:
+                    adapter_profile = topinfo_adapter["profile"]
+                    adapter_url = f"/st-extensions/{item_id}/__compat__/adapter/topinfobar-chat-actions.js?v={commit}"
+                else:
+                    adapter_profile = None
+                    adapter_url = None
                 script = _read_template("bridge.js")
                 script = script.replace("__EXTENSION_ID__", json.dumps(item_id, ensure_ascii=True))
                 script = script.replace("__ENTRY_URL__", json.dumps(entry_url, ensure_ascii=True))
                 script = script.replace("__STYLE_URL__", json.dumps(style_url, ensure_ascii=True))
-                script = script.replace("__ADAPTER_PROFILE__", json.dumps(adapter["profile"] if adapter is not None else None, ensure_ascii=True))
+                script = script.replace("__ADAPTER_PROFILE__", json.dumps(adapter_profile, ensure_ascii=True))
                 script = script.replace("__ADAPTER_URL__", json.dumps(adapter_url, ensure_ascii=True))
                 return script.encode("utf-8"), "text/javascript; charset=utf-8"
             if adapter is not None and rel in ("__compat__/adapter/summaryception-ui-only.js", "__compat__/adapter/summaryception-regex-stub.js"):
                 template = SUMMARYCEPTION_ADAPTER_TEMPLATE if rel.endswith("ui-only.js") else SUMMARYCEPTION_REGEX_STUB_TEMPLATE
                 return _read_template(template).encode("utf-8"), "text/javascript; charset=utf-8"
+            if topinfo_adapter is not None:
+                if rel == "__compat__/adapter/topinfobar-chat-actions.js":
+                    return _read_template(TOPINFO_ADAPTER_TEMPLATE).encode("utf-8"), "text/javascript; charset=utf-8"
+                prefix = "__compat__/adapter/topinfobar/"
+                if rel.startswith(prefix):
+                    name = rel[len(prefix):]
+                    for virtual_path, template in TOPINFO_VIRTUAL_TEMPLATES.items():
+                        if name == virtual_path.lstrip("/"):
+                            return _read_template(template).encode("utf-8"), "text/javascript; charset=utf-8"
             if rel == "__compat__" or rel.startswith("__compat__/"):
                 raise STCompatError("asset not found", 404, "compat_asset_not_found")
             try:

@@ -460,6 +460,84 @@ function postToFrame(extId: string, nonce: string, body: Record<string, unknown>
     return false;
   }
 }
+// Narrow, nonce-authenticated host RPC for the audited TopInfoBar commit only. Actions are a fixed allowlist
+// over the existing session store; no generic fetch, filesystem, DOM or secret access is exposed.
+interface TopInfoBarChatRow {
+  id: string;
+  title: string;
+  label: string;
+  preview: string;
+  messageCount: number;
+  updatedAt: string;
+}
+function topInfoBarChatRows(charId: string): TopInfoBarChatRow[] {
+  const rows = session.sessions
+    .filter((item: any) => item && item.charId === charId && typeof item.id === 'string')
+    .map((item: any) => ({
+      id: String(item.id),
+      title: clipText(item.title || '未命名会话', 120).trim() || '未命名会话',
+      preview: clipText(item.preview || '', 160),
+      messageCount: Math.max(0, Number(item.messageCount) || 0),
+      updatedAt: String(item.updatedAt || item.createdAt || new Date().toISOString()),
+    }));
+  const counts = new Map<string, number>();
+  for (const row of rows) counts.set(row.title, (counts.get(row.title) || 0) + 1);
+  return rows.map((row) => ({
+    ...row,
+    label: (counts.get(row.title) || 0) > 1 ? `${row.title} #${row.id.slice(-4)}` : row.title,
+  }));
+}
+async function handleTopInfoBarRpc(ext: StCompatRecord | null, extId: string, nonce: string, data: Record<string, any>): Promise<void> {
+  const rpcId = typeof data.id === 'string' ? data.id.slice(0, 80) : '';
+  if (!rpcId) return;
+  const reply = (body: Record<string, unknown>) => postToFrame(extId, nonce, { type: 'rpc-result', id: rpcId, ...body });
+  const adapter = (ext?.compatibility as any)?.adapter;
+  if (adapter?.profile !== 'topinfobar-chat-actions' || adapter?.mode !== 'experimental-chat-actions') {
+    reply({ ok: false, error: 'host RPC is not enabled for this extension' });
+    return;
+  }
+  const action = typeof data.action === 'string' ? data.action : '';
+  const payload = data.payload && typeof data.payload === 'object' ? data.payload : {};
+  const charId = currentCharacterId();
+  if (!charId) { reply({ ok: false, error: '没有可用的当前角色' }); return; }
+  try {
+    if (action === 'chats.list') {
+      try { await session.refreshSessions(); } catch { /* use the already hydrated store snapshot */ }
+      const chats = topInfoBarChatRows(charId).map((row) => ({
+        id: row.id, label: row.label, title: row.title, file_name: row.label, last_mes: row.updatedAt,
+        mes: row.preview || row.title, chat_items: row.messageCount, file_size: `${row.messageCount} 条`,
+      }));
+      reply({ ok: true, result: { chats } });
+      return;
+    }
+    if (action === 'chats.open') {
+      const wanted = clipText(payload.chatId ?? payload.id ?? '', 200).trim();
+      if (!wanted) { reply({ ok: false, error: '缺少会话标识' }); return; }
+      let rows = topInfoBarChatRows(charId);
+      let target = rows.find((row) => row.id === wanted || row.label === wanted || row.title === wanted);
+      if (!target) {
+        try { await session.refreshSessions(); } catch { /* retry with cached rows */ }
+        rows = topInfoBarChatRows(charId);
+        target = rows.find((row) => row.id === wanted || row.label === wanted || row.title === wanted);
+      }
+      if (!target) { reply({ ok: false, error: '会话不存在或不属于当前角色' }); return; }
+      await session.selectSession(target.id);
+      reply({ ok: true, result: { ok: true, chatId: target.id, label: target.label, title: target.title } });
+      return;
+    }
+    if (action === 'chats.create') {
+      // Let the host assign its standard role-card title; adapter-created chats must follow the same naming policy.
+      const created = await session.createSession({ charId });
+      await session.selectSession(created.id);
+      const row = topInfoBarChatRows(charId).find((item) => item.id === created.id);
+      reply({ ok: true, result: { ok: true, chatId: created.id, label: row?.label || created.title, title: row?.title || created.title } });
+      return;
+    }
+    reply({ ok: false, error: 'unsupported TopInfoBar RPC action' });
+  } catch (err) {
+    reply({ ok: false, error: String((err as any)?.message || err || 'host RPC failed').slice(0, 200) });
+  }
+}
 function errorMessageOf(data: Record<string, any>): string {
   const raw = data.message ?? data.error ?? data.detail ?? '扩展运行出错';
   const message = clipText(raw, 4000).trim();
@@ -490,6 +568,10 @@ async function onMessage(event: MessageEvent): Promise<void> {
     case 'save-settings': {
       const settings = data.settings && typeof data.settings === 'object' ? data.settings : {};
       try { await plugins.saveStSettings(id, settings); } catch { /* best effort: the sandbox cannot surface host save errors */ }
+      return;
+    }
+    case 'rpc': {
+      await handleTopInfoBarRpc(active.value, id, nonce, data);
       return;
     }
     case 'load-error':
