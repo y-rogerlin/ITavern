@@ -197,11 +197,11 @@ async function main() {
     const count = await page.evaluate(() => window.__itavern.session.sessions.length);
     assert.equal(count, 1, 'reuse existing conversation for the same character');
     assert.equal((await api('/api/sessions')).items[0].messageCount, 1);
-    // New conversations do create a fresh session with a greeting.
+    // New conversations create a genuinely blank session: no character card, no greeting, and the composer is usable.
     await page.locator('.v-conv-head .btn', { hasText: '新会话' }).click();
-    await page.waitForFunction(() => window.__itavern.session.sessions.length === 2 && window.__itavern.session.messages.length === 1);
-    const fresh = await page.evaluate(() => ({ id: window.__itavern.session.activeId, first: window.__itavern.session.messages[0]?.candidates?.[0], count: window.__itavern.session.sessions.length }));
-    assert.notEqual(fresh.id, sessionId); assert.equal(fresh.first, '“雨下大了。你来得正好。”'); assert.equal(fresh.count, 2); freshSessionId = fresh.id;
+    await page.waitForFunction((id) => window.__itavern.session.sessions.length === 2 && window.__itavern.session.activeId !== id && window.__itavern.session.messages.length === 0, sessionId);
+    const fresh = await page.evaluate(() => ({ id: window.__itavern.session.activeId, first: window.__itavern.session.messages[0]?.candidates?.[0], count: window.__itavern.session.sessions.length, title: window.__itavern.session.activeSession?.title, charId: window.__itavern.session.activeSession?.charId, thread: document.querySelector('.thread-title')?.textContent || '', disabled: document.querySelector('#send-btn')?.disabled }));
+    assert.notEqual(fresh.id, sessionId); assert.equal(fresh.first, undefined); assert.equal(fresh.count, 2); assert.equal(fresh.title, '空白对话'); assert.equal(fresh.charId, null); assert.ok(fresh.thread.includes('空白对话')); freshSessionId = fresh.id;
     // Back to the original session for later chat-driven render tests and session title checks.
     await page.locator(`.v-conv-select[data-id="${sessionId}"]`).click(); await page.waitForFunction((id) => window.__itavern.session.activeId === id, sessionId);
     await page.waitForFunction(() => window.__itavern.session.messages.length === 1);
@@ -510,10 +510,10 @@ async function main() {
     await page.waitForFunction((id) => !window.__itavern.session.sessions.some((s) => s.id === id) && window.__itavern.session.sessions.length === 1, freshSessionId, { timeout: 8000 });
     await page.waitForFunction(() => (document.querySelector('.v-toast')?.innerText || '').includes('已删除会话'), null, { timeout: 4000 });
     await page.locator('.v-toast .btn', { hasText: '撤销' }).click();
-    await page.waitForFunction((id) => window.__itavern.session.sessions.length === 2 && window.__itavern.session.activeId === id && window.__itavern.session.messages.length === 1, freshSessionId, { timeout: 10000 });
-    const restored = await page.evaluate((id) => ({ greeting: window.__itavern.session.messages[0]?.candidates?.[0], role: window.__itavern.session.messages[0]?.role, count: window.__itavern.session.activeSession?.messageCount }), freshSessionId);
-    assert.equal(restored.role, 'assistant'); assert.equal(restored.greeting, '“雨下大了。你来得正好。”'); assert.equal(restored.count, 1);
-    const apiSessions = (await api('/api/sessions')).items; assert.ok(apiSessions.some((s) => s.id === freshSessionId && s.messageCount === 1));
+    await page.waitForFunction((id) => window.__itavern.session.sessions.length === 2 && window.__itavern.session.activeId === id && window.__itavern.session.messages.length === 0, freshSessionId, { timeout: 10000 });
+    const restored = await page.evaluate((id) => ({ count: window.__itavern.session.activeSession?.messageCount, title: window.__itavern.session.activeSession?.title, charId: window.__itavern.session.activeSession?.charId }), freshSessionId);
+    assert.equal(restored.count, 0); assert.equal(restored.title, '空白对话'); assert.equal(restored.charId, null);
+    const apiSessions = (await api('/api/sessions')).items; assert.ok(apiSessions.some((s) => s.id === freshSessionId && s.messageCount === 0 && s.charId === null));
     // switch back to the original session for later steps
     await page.locator(`.v-conv-select[data-id="${sessionId}"]`).click(); await page.waitForFunction((id) => window.__itavern.session.activeId === id, sessionId);
     await page.waitForFunction(() => window.__itavern.session.messages.length === 3);

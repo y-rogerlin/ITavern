@@ -22,7 +22,7 @@ export interface Usage { prompt_tokens?: number; completion_tokens?: number; tot
 export interface Message { id: string; sequence: number; role: 'user' | 'assistant' | 'system'; candidates: string[]; activeSwipe: number; included: boolean; usage?: Usage | null; stopped?: boolean; meta?: Record<string, unknown>; createdAt?: string; updatedAt?: string; streaming?: boolean; }
 export interface SessionPalette { accent: string; canvas: string; panel: string; text: string; source?: string; key?: string; }
 export interface SessionAppearance { kind?: string; background?: string; custom?: string; customBg?: string; dim?: number; palette?: SessionPalette | null; }
-export interface Session { id: string; charId: string; title: string; preview: string; pinned: boolean; presetId?: string | null; configId?: string | null; appearance?: SessionAppearance | null; memorySourceId?: string | null; messageCount: number; createdAt?: string; updatedAt?: string; }
+export interface Session { id: string; charId: string | null; title: string; preview: string; pinned: boolean; presetId?: string | null; configId?: string | null; directProviderId?: string | null; appearance?: SessionAppearance | null; memorySourceId?: string | null; messageCount: number; createdAt?: string; updatedAt?: string; }
 export interface Provider { id: string; name: string; template: string; kind?: ModelKind; baseUrl: string; apiKey: string; model: string; timeout: number; proxy: string; defaults?: Record<string, any>; extraParams?: JsonBag; extraHeaders?: Record<string, string>; connected?: boolean; createdAt?: string; updatedAt?: string; removedConfigs?: any[]; }
 export interface CustomTheme { accent: string; canvas: string; panel: string; text: string; }
 export interface UiBgPrefs { kind: string; custom: string; dim: number; opacity: number; blur: number; glass: number; }
@@ -62,5 +62,5 @@ export interface Bootstrap {
   importLog: ImportLog[]; stats: Stats; version?: string; authRequired?: boolean;
 }
 export interface ContextBlock { id: string; kind: string; label: string; tokens: number; preview: string; }
-export interface ContextData { sessionId: string; messages: { role: string; content: string }[]; blocks: ContextBlock[]; total: number; window: number; usedHistory: number; includedMessages: number; omittedMessages: number; memoryHits: MemoryHit[]; presetId?: string | null; presetParams: Record<string, any>; configId?: string | null; configName?: string | null; resolvedConfig?: any; effectiveParams?: Record<string, any>; }
+export interface ContextData { sessionId: string; messages: { role: string; content: string }[]; blocks: ContextBlock[]; total: number; window: number; usedHistory: number; includedMessages: number; omittedMessages: number; memoryHits: MemoryHit[]; presetId?: string | null; presetParams: Record<string, any>; configId?: string | null; configName?: string | null; modelSource?: 'config' | 'direct' | 'global' | null; directProviderId?: string | null; resolvedConfig?: any; effectiveParams?: Record<string, any>; }
 export interface BootstrapLike { loaded: boolean }

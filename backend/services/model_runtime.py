@@ -269,6 +269,28 @@ def public_resolved(resolved: dict[str, Any]) -> dict[str, Any]:
     return {k: copy.deepcopy(v) for k, v in resolved.items() if k not in ("apiKey",)}
 
 
+def resolve_direct_model(repo, provider_id: str, preset_id: str | None = None) -> dict[str, Any]:
+    """Resolve a saved chat model directly, optionally layering a chat preset; no saved config is required."""
+    provider = next((p for p in repo.list_providers() if p.get("id") == provider_id), None)
+    if not provider:
+        raise ModelRuntimeError("所选对话模型不存在或已被删除。", 404)
+    if (provider.get("kind") or "chat") != "chat":
+        raise ModelRuntimeError("直接使用模式只能选择对话类型的模型。", 400)
+    if not str(provider.get("baseUrl") or "").strip():
+        raise ModelRuntimeError(f"模型「{provider.get('name')}」缺少 Base URL。", 400)
+    if not str(provider.get("model") or "").strip():
+        raise ModelRuntimeError(f"模型「{provider.get('name')}」缺少模型 ID。", 400)
+    preset = None
+    if preset_id:
+        preset = repo.get_preset(preset_id)
+        if not preset:
+            raise ModelRuntimeError("所选预设不存在或已被删除。", 400)
+        if (preset.get("kind") or "chat") != "chat":
+            raise ModelRuntimeError("直接模型只能叠加对话类型的预设。", 400)
+    synthetic_preset = preset or {"id": None, "name": "模型默认参数", "kind": "chat", "params": {}, "extraParams": {}, "extraHeaders": {}}
+    return resolve_model_config(provider, synthetic_preset, None)
+
+
 def resolve_config_by_id(repo, config_id: str) -> dict[str, Any]:
     cfg = repo.get_config(config_id)
     if not cfg:

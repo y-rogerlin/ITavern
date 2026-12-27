@@ -1,6 +1,6 @@
 {
   "name": "lin-tavern",
-  "version": "1.2.1",
+  "version": "1.3.0",
   "private": true,
   "description": "ITavern — local-first AI roleplay and writing workbench with typed multi-model media, optional Stage plugin and isolated SillyTavern compatibility layer",
   "engines": {
@@ -49,7 +49,8 @@
     "test:auth-redirect": "node tools/auth-redirect-e2e.mjs",
     "test:ui-polish": "node tools/ui-polish-e2e.mjs",
     "test:plugin-drawer": "node tools/plugin-drawer-e2e.mjs",
-    "test:mobile": "node tools/mobile-layout-e2e.mjs"
+    "test:mobile": "node tools/mobile-layout-e2e.mjs",
+    "test:blank-direct": "node tools/blank-direct-chat-e2e.mjs"
   },
   "devDependencies": {
     "@types/markdown-it": "^14.2.0",

@@ -5,6 +5,7 @@ import { useSettingsStore } from '../../stores/settings';
 import { useToastStore } from '../../stores/toast';
 import { MODEL_KINDS, MODEL_KIND_META, emptyModelDefaults } from '../../constants/models';
 import { PROVIDERS } from '../../constants/providers';
+import { post } from '../../services/api';
 import ModelParamsEditor from './ModelParamsEditor.vue';
 
 const settings = useSettingsStore();
@@ -15,6 +16,8 @@ const addOpen = ref(false);
 const addTab = ref<'basic' | 'params' | 'extra' | 'headers'>('basic');
 const editTab = ref<'basic' | 'params' | 'extra' | 'headers'>('basic');
 const confirmDeleteId = ref<string | null>(null);
+const testing = ref<'' | 'add' | 'edit'>('');
+const testResult = ref<{ target: 'add' | 'edit'; ok: boolean; message: string; models: string[] } | null>(null);
 const models = computed(() => settings.providers.filter((p) => (p.kind || 'chat') === activeKind.value));
 const selected = computed<Provider | null>(() => models.value.find((p) => p.id === selectedId.value) || null);
 const kindCounts = computed(() => Object.fromEntries(MODEL_KINDS.map((k) => [k, settings.providers.filter((p) => (p.kind || 'chat') === k).length])) as Record<ModelKind, number>);
@@ -58,6 +61,7 @@ function parseObject(text: string, field: string, stringsOnly = false): Record<s
 function selectKind(kind: ModelKind) { activeKind.value = kind; addOpen.value = false; confirmDeleteId.value = null; selectedId.value = models.value[0]?.id || null; editTab.value = 'basic'; }
 watch(models, () => { if (!selectedId.value || !models.value.some((p) => p.id === selectedId.value)) selectedId.value = models.value[0]?.id || null; }, { immediate: true });
 watch(selected, (p) => {
+  testResult.value = null; testing.value = '';
   if (!p) return;
   Object.assign(edit, { kind: p.kind || 'chat', name: p.name || '', template: p.template || 'openai-compatible', baseUrl: p.baseUrl || '', apiKey: p.apiKey || '', model: p.model || '', timeout: Number(p.timeout || 120), proxy: p.proxy || '' });
   editDefaults.value = JSON.parse(JSON.stringify(p.defaults || {}));
@@ -69,7 +73,24 @@ function openAdd() {
   const kind = activeKind.value;
   Object.assign(draft, blankDraft(kind));
   draftDefaults.value = emptyModelDefaults(kind); draftExtra.value = {}; draftHeaders.value = {}; draftExtraText.value = '{}'; draftHeadersText.value = '{}';
-  addTab.value = 'basic'; addOpen.value = true; confirmDeleteId.value = null;
+  addTab.value = 'basic'; addOpen.value = true; confirmDeleteId.value = null; testResult.value = null; testing.value = '';
+}
+async function testConnection(target: 'add' | 'edit') {
+  if (testing.value) return;
+  const form = target === 'add' ? draft : edit;
+  if (!form.baseUrl.trim()) { toast.notify('测试连接前请填写 Base URL', { kind: 'error' }); return; }
+  if (!form.model.trim()) { toast.notify('测试连接前请填写模型 ID', { kind: 'error' }); return; }
+  testing.value = target; testResult.value = null;
+  try {
+    const res = await post<{ ok: boolean; error?: string; detail?: string; models?: string[] }>('/api/providers/test', { connection: {
+      baseUrl: form.baseUrl.trim(), apiKey: form.apiKey || '', model: form.model.trim(), timeout: Math.max(1, Math.min(3600, Math.round(Number(form.timeout) || 120))), proxy: form.proxy.trim(),
+    } });
+    const models = Array.isArray(res.models) ? res.models.slice(0, 5) : [];
+    testResult.value = { target, ok: !!res.ok, message: res.ok ? (res.detail || '连接成功') + (models.length ? ' · ' + models.join('、') : '') : (res.error || '连接失败'), models };
+    toast.notify(res.ok ? `连接成功：${form.name || form.model}` : `连接失败：${res.error || '请检查地址与密钥'}`, { kind: res.ok ? 'ok' : 'error' });
+  } catch (err) {
+    testResult.value = { target, ok: false, message: err instanceof Error ? err.message : String(err), models: [] };
+  } finally { testing.value = ''; }
 }
 function onTemplate(e: Event) {
   const id = (e.target as HTMLSelectElement).value;
@@ -113,7 +134,7 @@ async function removeModel(p: Provider) {
 <template>
   <div class="v-config-panel v-models-panel">
     <div class="v-config-panel-head">
-      <div><h2>模型</h2><p>按模型类型管理连接、协议参数与默认高级设置。一个模型可搭配多个同类型预设；对话与演出只使用「配置」里保存的模型+预设组合。</p></div>
+      <div><h2>模型</h2><p>按模型类型管理连接、协议参数与默认高级设置。「测试连接」直接验证当前表单（含未保存修改）。对话会可在顶部直接选择对话模型并可选叠加预设，或改用保存的完整配置；无需为每个会话重复创建配置。</p></div>
       <button class="btn btn-primary btn-sm" type="button" data-action="model-add" @click="openAdd">＋ 添加模型</button>
     </div>
     <div class="v-kind-tabs" role="tablist" aria-label="模型类型">
@@ -149,7 +170,7 @@ async function removeModel(p: Provider) {
         <label class="form-row"><span>自定义请求头（JSON 对象：名称 → 字符串）<small>作为模型默认请求头；例如 X-Custom: value</small></span><textarea v-model="draftHeadersText" class="textarea mono" data-model-field="extraHeaders" rows="7" spellcheck="false"></textarea></label>
         <div class="v-priority-banner">预设的「自定义请求头」按请求头名称（忽略大小写）覆盖模型值；Authorization 可由预设自定义，Host/Content-Length 等协议头禁止设置。</div>
       </div>
-      <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="model-save-new">保存模型</button><button class="btn btn-secondary btn-sm" type="button" @click="addOpen = false">取消</button></div>
+      <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="model-save-new">保存模型</button><button class="btn btn-secondary btn-sm" type="button" data-action="model-test-new" :disabled="!!testing" @click="testConnection('add')">{{ testing === 'add' ? '测试中…' : '测试连接' }}</button><button class="btn btn-secondary btn-sm" type="button" @click="addOpen = false">取消</button><span v-if="testResult?.target === 'add'" class="v-model-test-result" :class="testResult.ok ? 'is-ok' : 'is-error'" role="status" data-testid="model-test-new-result">{{ testResult.ok ? '✓ ' : '✗ ' }}{{ testResult.message }}</span><span class="foot-note">测试当前基础连接字段，含未保存修改</span></div>
     </form>
 
     <div class="v-models-layout">
@@ -188,7 +209,7 @@ async function removeModel(p: Provider) {
           <label class="form-row"><span>自定义请求头（模型默认 JSON）</span><textarea v-model="editHeadersText" class="textarea mono" data-model-edit-field="extraHeaders" rows="8" spellcheck="false"></textarea></label>
           <div class="v-priority-banner">预设请求头按名称忽略大小写覆盖模型默认头。</div>
         </div>
-        <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="button" data-action="model-save-edit" @click="saveEdit">保存模型高级设置</button><span class="foot-note">保存后配置实时生效；已开场演出保持开场时的参数快照。</span></div>
+        <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="button" data-action="model-save-edit" @click="saveEdit">保存模型高级设置</button><button class="btn btn-secondary btn-sm" type="button" data-action="model-test-edit" :disabled="!!testing" @click="testConnection('edit')">{{ testing === 'edit' ? '测试中…' : '测试连接' }}</button><span v-if="testResult?.target === 'edit'" class="v-model-test-result" :class="testResult.ok ? 'is-ok' : 'is-error'" role="status" data-testid="model-test-edit-result">{{ testResult.ok ? '✓ ' : '✗ ' }}{{ testResult.message }}</span><span class="foot-note">测试当前基础连接字段，含未保存修改；不会保存或切换当前配置。</span></div>
       </section>
       <section v-else class="v-model-editor empty-inline">{{ addOpen ? '' : `还没有${MODEL_KIND_META[activeKind].label}可编辑；点击右上角「添加模型」开始。` }}</section>
     </div>
@@ -237,5 +258,9 @@ async function removeModel(p: Provider) {
 .v-model-editor-head > div { display: flex; align-items: center; gap: 7px; flex-wrap: wrap; }
 .v-model-editor-head strong { color: var(--text-strong); font-size: 12.5px; }
 .v-model-editor-head small { color: var(--text-3); font-size: 10px; }
+.v-model-form-actions { flex-wrap: wrap; align-items: center; }
+.v-model-test-result { font-size: 11px; line-height: 1.55; overflow-wrap: anywhere; }
+.v-model-test-result.is-ok { color: var(--success, #70c78a); }
+.v-model-test-result.is-error { color: var(--danger, #f18b83); }
 @media (max-width: 860px) { .v-models-layout { grid-template-columns: 1fr; } .v-models-list { max-height: 190px; overflow-y: auto; } }
 </style>

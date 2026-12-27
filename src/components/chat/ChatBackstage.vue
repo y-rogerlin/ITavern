@@ -36,9 +36,11 @@ let seq = 0;
 const active = computed(() => session.activeSession);
 const char = computed(() => catalog.characters.find((c) => c.id === active.value?.charId) || null);
 const context = computed(() => chat.contextData);
-const config = computed(() => settings.chatConfigs.find((c) => c.id === (active.value?.configId || settings.activeChatConfig?.id)) || settings.activeChatConfig || null);
-const provider = computed(() => settings.providers.find((p) => p.id === config.value?.modelId) || null);
-const preset = computed(() => catalog.presets.find((p) => p.id === config.value?.presetId) || null);
+const config = computed(() => active.value?.directProviderId ? null : settings.chatConfigs.find((c) => c.id === (active.value?.configId || settings.activeChatConfig?.id)) || settings.activeChatConfig || null);
+const directProvider = computed(() => settings.providers.find((p) => p.id === active.value?.directProviderId) || null);
+const provider = computed(() => directProvider.value || settings.providers.find((p) => p.id === config.value?.modelId) || null);
+const preset = computed(() => catalog.presets.find((p) => p.id === (active.value?.directProviderId ? active.value?.presetId : config.value?.presetId)) || null);
+const modelDisplayName = computed(() => context.value?.resolvedConfig?.configName || config.value?.name || (directProvider.value ? directProvider.value.name + ' · 模型默认参数' : '未绑定有效配置'));
 const contextPct = computed(() => {
   const total = Number(context.value?.total || 0), window = Number(context.value?.window || 0);
   return window > 0 ? Math.min(100, Math.round(total / window * 100)) : 0;
@@ -89,7 +91,7 @@ const includedMessages = computed(() => Number(data.value?.messages?.included ??
 const totalMessages = computed(() => Number(data.value?.messages?.total ?? active.value?.messageCount ?? 0));
 const ctxBlocks = computed<any[]>(() => Array.isArray(context.value?.blocks) ? context.value.blocks : []);
 const memoryHits = computed<any[]>(() => Array.isArray(context.value?.memoryHits) ? context.value.memoryHits : []);
-const statusText = computed(() => chat.isStreaming ? '生成中' : settings.connected ? '就绪' : '未连接');
+const statusText = computed(() => chat.isStreaming ? '生成中' : context.value?.resolvedConfig ? '就绪' : '未选择模型');
 const MODE_LABELS: Record<string, string> = { send: '发送', regenerate: '重新生成', continue: '续写', chat: '对话', planner: '辅助规划' };
 const STATUS_LABELS: Record<string, string> = { ok: '成功', error: '失败', cancelled: '已取消', running: '进行中' };
 
@@ -144,7 +146,7 @@ defineExpose({ refresh });
           <div>
             <div class="v-chat-bs-eyebrow">CHAT BACKSTAGE · 设置与观测</div>
             <h2>对话后台</h2>
-            <p>{{ char?.name || '当前角色' }} · 模型调用、上下文观测与媒体自动化设置</p>
+            <p>{{ char?.name || '空白对话' }} · 模型调用、上下文观测与媒体自动化设置</p>
           </div>
           <div class="v-chat-bs-head-actions">
             <button class="v-chat-bs-icon" type="button" title="刷新" aria-label="刷新后台数据" :disabled="loading" @click="refresh()">↻</button>
@@ -178,11 +180,11 @@ defineExpose({ refresh });
             <section class="v-chat-bs-card">
               <h3>本轮模型</h3>
               <dl class="v-chat-bs-kv">
-                <dt>对话配置</dt><dd data-testid="backstage-config-name">{{ config?.name || '未绑定有效配置' }}</dd>
+                <dt>对话配置 / 模型来源</dt><dd data-testid="backstage-config-name">{{ modelDisplayName }}</dd>
                 <dt>模型</dt><dd>{{ provider?.model || '未找到模型' }}</dd>
                 <dt>供应商</dt><dd>{{ provider?.name || '—' }}</dd>
-                <dt>预设</dt><dd>{{ preset?.name || '—' }}<span v-if="preset?.kind" class="v-chat-bs-tag">{{ preset.kind }}</span></dd>
-                <dt>会话独立配置</dt><dd>{{ active?.configId ? '已固定为本会话配置' : '跟随全局当前对话配置' }}</dd>
+                <dt>预设</dt><dd>{{ preset?.name || '模型默认参数（未叠加预设）' }}<span v-if="preset?.kind" class="v-chat-bs-tag">{{ preset.kind }}</span></dd>
+                <dt>会话模型来源</dt><dd data-testid="backstage-model-source">{{ active?.directProviderId ? '直接使用对话模型' + (active?.presetId ? ' + 可选预设' : '') : active?.configId ? '已固定为本会话配置' : '跟随全局当前对话配置' }}</dd>
               </dl>
             </section>
             <section class="v-chat-bs-card">

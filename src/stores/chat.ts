@@ -69,10 +69,9 @@ export const useChatStore = defineStore('chat', () => {
     } finally { contextLoading.value = false; }
   }
 
-  function connectionPayload() {
-    const settings = useSettingsStore();
-    // Classic chat only needs a saved, valid chat configuration. Effective params/headers are resolved server-side.
-    return !!settings.activeChatConfig;
+  function connectionPayload(ctx: ContextData | null) {
+    // The backend resolves either a saved config, a direct chat model (+ optional preset), or legacy global fallback.
+    return !!ctx?.resolvedConfig && !!(ctx.configId || ctx.directProviderId);
   }
   function fail(message: string) {
     error.value = message;
@@ -139,7 +138,7 @@ export const useChatStore = defineStore('chat', () => {
   async function runStream(originSid: string, target: Message, ctx: ContextData, mode: 'send' | 'regenerate' | 'continue') {
     const session = useSessionStore();
     const settings = useSettingsStore();
-    if (!connectionPayload() || !ctx.configId) { target.streaming = false; if (streamingId.value === target.id) setBusy(null); throw new ApiError('请先在「配置 → 配置」中保存并激活一个有效的对话配置（模型 + 预设）'); }
+    if (!connectionPayload(ctx)) { target.streaming = false; if (streamingId.value === target.id) setBusy(null); throw new ApiError('当前会话没有可用的对话模型。请在顶部选择「直接使用对话模型」或「使用配置」。'); }
     const ctrl = new AbortController();
     streamAbort.value = ctrl;
     setBusy(target.id);
@@ -162,8 +161,9 @@ export const useChatStore = defineStore('chat', () => {
           useToastStore().notify('辅助规划暂不可用，已按普通纯文本继续：' + (err instanceof Error ? err.message : String(err)), { kind: 'info', ms: 5000 });
         }
       }
-      // Send only the config reference at request time: model advanced defaults + preset overrides resolve live on the backend.
-      await streamChat({ configId: ctx.configId, messages: outboundMessages, sessionId: origin.sid, messageId: target.id, mode }, {
+      // Send only a saved reference: model defaults + preset overrides resolve live on the backend; no keys reach the browser here.
+      const route = ctx.configId ? { configId: ctx.configId } : { directProviderId: ctx.directProviderId, presetId: ctx.presetId || null };
+      await streamChat({ ...route, messages: outboundMessages, sessionId: origin.sid, messageId: target.id, mode }, {
         onDelta: (delta) => appendCandidateDelta(target, delta),
         onUsage: (usage) => { target.usage = usage; },
         onReasoning: () => { /* reasoning can be surfaced later; display stays token-isolated */ },
@@ -208,7 +208,8 @@ export const useChatStore = defineStore('chat', () => {
     if (/^\/画(?:\s|$)/.test(rawText) && !drawPrompt) { fail('请在「/画」后填写画面描述，例如：/画 雨夜港口的灯塔'); return; }
     const sid = session.activeId;
     if (!sid) { fail('请先新建一个会话'); return; }
-    if (!connectionPayload()) { fail('尚未保存对话配置。请到「配置 → 配置」保存一个模型+预设组合并设为当前。'); return; }
+    if (!contextData.value || contextData.value.sessionId !== sid) await refreshContext().catch(() => null);
+    if (!connectionPayload(contextData.value)) { fail('当前会话没有可用的对话模型。请在顶部选择「直接使用对话模型」或「使用配置」。'); return; }
     error.value = '';
     let userMsg: Message | null = null;
     const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
@@ -255,7 +256,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!sid) return;
     const target = session.messages.find((m) => m.id === id);
     if (!target || target.role !== 'assistant') return;
-    if (!connectionPayload()) { fail('尚未保存有效的对话配置'); return; }
+    if (!connectionPayload(contextData.value)) { fail('当前会话没有可用的对话模型或配置'); return; }
     error.value = '';
     const oldLen = target.candidates.length;
     target.candidates.push('');
@@ -280,7 +281,7 @@ export const useChatStore = defineStore('chat', () => {
     if (!sid) return;
     const target = session.messages.find((m) => m.id === id);
     if (!target || target.role !== 'assistant') return;
-    if (!connectionPayload()) { fail('尚未保存有效的对话配置'); return; }
+    if (!connectionPayload(contextData.value)) { fail('当前会话没有可用的对话模型或配置'); return; }
     error.value = '';
     const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
     try {
@@ -385,16 +386,21 @@ export const useChatStore = defineStore('chat', () => {
   async function createConversation(charId?: string) {
     const session = useSessionStore();
     const catalog = useCatalogStore();
-    const cid = charId || session.activeSession?.charId || catalog.selectedCharacterId || catalog.characters[0]?.id;
-    if (!cid) { useToastStore().notify('请先新建角色或导入角色卡', { kind: 'error' }); return null; }
+    const cid = charId || null;
+    const character = cid ? catalog.characters.find((c) => c.id === cid) : null;
+    if (cid && !character) { useToastStore().notify('角色不存在', { kind: 'error' }); return null; }
     if (streamingId.value) stopGeneration();
     const settings = useSettingsStore();
     const configId = settings.activeChatConfig?.id || null;
-    const character = catalog.characters.find((c) => c.id === cid);
-    const created = await session.createSession({ charId: cid, title: character?.name || '未命名角色', configId });
+    const direct = !configId && !cid ? settings.providers.find((p) => (p.kind || 'chat') === 'chat' && p.baseUrl && p.model) : null;
+    const created = await session.createSession({
+      charId: cid, title: character?.name || '空白对话', configId,
+      ...(direct ? { directProviderId: direct.id, presetId: null } : {}),
+    });
     await session.selectSession(created.id);
     contextData.value = null;
-    await addGreeting(created.id, cid);
+    if (cid) await addGreeting(created.id, cid);
+    else refreshContext().catch(() => {});
     return created;
   }
   /** Legacy startChatForCharacter: reuse the most recent conversation with this character, else open a new one with its greeting. */

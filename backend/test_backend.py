@@ -243,7 +243,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(boot["importLog"], [])
         self.assertEqual(boot["stats"]["messages"], 0)
         self.assertIs(boot["authRequired"], False)
-        self.assertEqual(boot["version"], "1.2.1")
+        self.assertEqual(boot["version"], "1.3.0")
         s = boot["settings"]
         self.assertEqual(s["settings"]["msgSize"], 17)
         self.assertEqual(s["settings"]["theme"], "ink-copper")
@@ -659,8 +659,12 @@ class BackendTests(unittest.TestCase):
     # ==================================================================================
     def test_06_session_crud(self):
         char = self.make_char("会话角色")
-        status, obj = self.json_request("POST", "/api/sessions", {})
-        self.assertEqual(status, 400)
+        status, blank = self.json_request("POST", "/api/sessions", {})
+        self.assertEqual(status, 200)
+        self.assertIsNone(blank["charId"])
+        self.assertEqual(blank["title"], "空白对话")
+        self.assertEqual(blank["messageCount"], 0)
+        self.ok("DELETE", f"/api/sessions/{blank['id']}")
         status, obj = self.json_request("POST", "/api/sessions", {"charId": "nope"})
         self.assertEqual(status, 404)
         s = self.make_session(char["id"])
@@ -706,6 +710,59 @@ class BackendTests(unittest.TestCase):
     # ==================================================================================
     # Messages: pagination / patching / preview
     # ==================================================================================
+    def test_06b_blank_chat_direct_model_and_optional_preset(self):
+        direct = self.ok("POST", "/api/providers", {"name": "直接对话模型", "kind": "chat", "template": "openai-compatible", "baseUrl": self.upstream_base, "apiKey": "sk-direct-only", "model": "mock-direct-model", "timeout": 20, "proxy": "", "defaults": {"temperature": 0.31, "max_tokens": 123}})
+        image_model = self.ok("POST", "/api/providers", {"name": "图像模型", "kind": "image", "template": "openai-compatible", "baseUrl": self.upstream_base, "apiKey": "sk-image", "model": "mock-image", "timeout": 20, "proxy": ""})
+        preset = self.make_preset("直接模型可选预设", prompts=[{"name": "主指令", "role": "system", "enabled": True, "content": "只使用这个显式预设。"}], params={"temperature": 0.88, "top_p": 0.77, "max_tokens": 77, "context": 4096, "stream": True})
+        session = self.ok("POST", "/api/sessions", {"title": "空白对话", "directProviderId": direct["id"], "presetId": None})
+        self.assertIsNone(session["charId"])
+        self.assertIsNone(session["configId"])
+        self.assertEqual(session["directProviderId"], direct["id"])
+        self.assertEqual(session["title"], "空白对话")
+        blank_ctx = self.ok("POST", f"/api/sessions/{session['id']}/context", {})
+        self.assertEqual(blank_ctx["modelSource"], "direct")
+        self.assertIsNone(blank_ctx["configId"])
+        self.assertEqual(blank_ctx["directProviderId"], direct["id"])
+        self.assertEqual(blank_ctx["resolvedConfig"]["model"], "mock-direct-model")
+        self.assertEqual(blank_ctx["effectiveParams"]["temperature"], 0.31)
+        self.assertEqual(blank_ctx["effectiveParams"]["max_tokens"], 123)
+        self.assertIn("通用 AI 助手", blank_ctx["messages"][0]["content"])
+        self.assertNotIn("扮演", blank_ctx["messages"][0]["content"])
+
+        status, hdrs, data = self.request("POST", "/api/chat/completions", {"directProviderId": direct["id"], "presetId": None, "messages": blank_ctx["messages"], "sessionId": session["id"], "messageId": "m-direct-1"})
+        self.assertEqual(status, 200, data[:300]); self.assertIn("text/event-stream", hget(hdrs, "Content-Type"))
+        sent = MockUpstreamHandler.requests[-1]
+        self.assertEqual(hget(sent["headers"], "Authorization"), "Bearer sk-direct-only")
+        self.assertEqual(sent["payload"]["model"], "mock-direct-model")
+        self.assertEqual(sent["payload"]["temperature"], 0.31)
+        self.assertEqual(sent["payload"]["max_tokens"], 123)
+        self.assertTrue(any("通用 AI 助手" in str(m.get("content")) for m in sent["payload"]["messages"] if m.get("role") == "system"))
+        calls = self.ok("GET", f"/api/chat/backstage?sessionId={session['id']}")["calls"]
+        self.assertEqual(calls[-1]["model"], "mock-direct-model"); self.assertIsNone(calls[-1]["configId"]); self.assertEqual(calls[-1]["mode"], "chat")
+
+        with_preset = self.ok("PATCH", f"/api/sessions/{session['id']}", {"directProviderId": direct["id"], "presetId": preset["id"]})
+        self.assertEqual(with_preset["directProviderId"], direct["id"]); self.assertEqual(with_preset["presetId"], preset["id"])
+        preset_ctx = self.ok("POST", f"/api/sessions/{session['id']}/context", {})
+        self.assertEqual(preset_ctx["effectiveParams"]["temperature"], 0.88); self.assertEqual(preset_ctx["effectiveParams"]["max_tokens"], 77)
+        self.assertIn("只使用这个显式预设", preset_ctx["messages"][0]["content"])
+        status, _, _ = self.request("POST", "/api/chat/completions", {"directProviderId": direct["id"], "presetId": preset["id"], "messages": preset_ctx["messages"], "sessionId": session["id"]})
+        self.assertEqual(status, 200); sent = MockUpstreamHandler.requests[-1]
+        self.assertEqual(sent["payload"]["temperature"], 0.88); self.assertEqual(sent["payload"]["max_tokens"], 77)
+        self.assertEqual(hget(sent["headers"], "Authorization"), "Bearer sk-direct-only")
+
+        model_defaults = self.ok("PATCH", f"/api/sessions/{session['id']}", {"directProviderId": direct["id"], "presetId": None})
+        self.assertIsNone(model_defaults["presetId"])
+        defaults_ctx = self.ok("POST", f"/api/sessions/{session['id']}/context", {})
+        self.assertEqual(defaults_ctx["effectiveParams"]["temperature"], 0.31); self.assertEqual(defaults_ctx["effectiveParams"]["max_tokens"], 123)
+        cfg = self.ok("POST", "/api/configs", {"name": "显式完整配置", "modelId": direct["id"], "presetId": preset["id"]})
+        bound = self.ok("PATCH", f"/api/sessions/{session['id']}", {"configId": cfg["id"]})
+        self.assertEqual(bound["configId"], cfg["id"]); self.assertIsNone(bound["directProviderId"]); self.assertEqual(bound["presetId"], preset["id"])
+        self.assertEqual(self.ok("POST", f"/api/sessions/{session['id']}/context", {})["modelSource"], "config")
+        for bad in ({"directProviderId": image_model["id"]}, {"configId": cfg["id"], "directProviderId": direct["id"]}):
+            status, _ = self.json_request("PATCH", f"/api/sessions/{session['id']}", bad); self.assertEqual(status, 400)
+        status, _ = self.json_request("POST", "/api/sessions", {"directProviderId": image_model["id"]}); self.assertEqual(status, 400)
+        status, _ = self.json_request("POST", "/api/chat/completions", {"directProviderId": image_model["id"], "messages": [{"role": "user", "content": "hi"}]}); self.assertEqual(status, 400)
+
     def test_07_message_cursor_pagination_and_boundaries(self):
         char = self.make_char("分页角色")
         s = self.make_session(char["id"])

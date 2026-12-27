@@ -3,17 +3,15 @@ import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useChatStore } from '../../stores/chat';
 import { useChatMediaStore } from '../../stores/chatMedia';
 import { useSessionStore } from '../../stores/session';
-import { useSettingsStore } from '../../stores/settings';
 import { useToastStore } from '../../stores/toast';
 
 const chat = useChatStore();
 const media = useChatMediaStore();
 const session = useSessionStore();
-const settings = useSettingsStore();
 const toast = useToastStore();
 const count = computed(() => chat.contextData?.total ?? 0);
 const windowSize = computed(() => chat.contextData?.window ?? 8192);
-const canSend = computed(() => !!chat.composer.trim() && !chat.isStreaming && !!settings.activeChatConfig);
+const canSend = computed(() => !!chat.composer.trim() && !chat.isStreaming && !!chat.contextData?.resolvedConfig && !!(chat.contextData?.configId || chat.contextData?.directProviderId));
 const drawCommand = computed(() => /^\/画(?:\s|$)/.test(chat.composer.trim()));
 
 const composerInput = ref<HTMLTextAreaElement | null>(null);
@@ -314,7 +312,7 @@ onBeforeUnmount(() => {
           </button>
         </span>
         <span class="mono dim v-context-count">≈ {{ count ? count.toLocaleString() : '—' }} / {{ windowSize.toLocaleString() }} tokens</span>
-        <span v-if="!settings.connected" class="foot-note v-composer-off">未连接模型 · 先到设置测试连接</span>
+        <span v-if="!chat.contextData?.resolvedConfig || !(chat.contextData?.configId || chat.contextData?.directProviderId)" class="foot-note v-composer-off">当前会话未选择可用模型或配置</span>
         <span class="v-composer-spacer"></span>
         <button v-if="chat.isStreaming" id="stop-btn" class="btn btn-secondary btn-sm" type="button" @click="chat.stopGeneration()">停止生成</button>
         <button v-else id="send-btn" class="btn btn-primary btn-sm send-btn" type="button" :disabled="!canSend" @click="manualSend">发送</button>

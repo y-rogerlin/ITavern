@@ -346,9 +346,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.2.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.3.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.2.1", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.3.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -381,7 +381,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.2.1"
+                data["version"] = "1.3.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -1182,6 +1182,26 @@ class Handler(BaseHTTPRequestHandler):
                     cfg = REPO.get_config(config_ref) or {}
                     try:
                         failed_id = REPO.begin_chat_call(session_id=original.get("sessionId"), message_id=original.get("messageId"), mode=str(original.get("mode") or "chat"), config_id=config_ref, config_name=cfg.get("name") or "")
+                        self._chat_ledger_finish(failed_id, started, status="error", error=self._ledger_error(exc.message))
+                    except Exception:
+                        traceback.print_exc()
+                self._error(exc.status if isinstance(exc.status, int) and 400 <= exc.status < 600 else 400, exc.message, detail=exc.detail)
+                return
+        elif original.get("directProviderId"):
+            try:
+                resolved = mr.resolve_direct_model(REPO, str(original.get("directProviderId")), str(original.get("presetId") or "") or None)
+                params = dict(resolved.get("params") or {})
+                params["stream"] = bool(params.get("stream", True))
+                params["extraParams"] = resolved.get("extraParams") or {}
+                payload = {
+                    "connection": {"baseUrl": resolved["baseUrl"], "apiKey": resolved["apiKey"], "model": resolved["model"], "timeout": resolved["timeout"], "proxy": resolved.get("proxy") or "", "extraHeaders": resolved.get("extraHeaders") or {}},
+                    "params": params, "messages": original.get("messages"),
+                }
+                ledger_meta.update({"config_name": resolved.get("configName") or "直接模型", "model": resolved.get("model") or "", "provider_id": resolved.get("providerId"), "provider_name": resolved.get("providerName") or "", "preset_id": resolved.get("presetId"), "preset_name": resolved.get("presetName") or "模型默认参数", "stream": bool(params["stream"])})
+            except mr.ModelRuntimeError as exc:
+                if original.get("sessionId"):
+                    try:
+                        failed_id = REPO.begin_chat_call(session_id=original.get("sessionId"), message_id=original.get("messageId"), mode=str(original.get("mode") or "chat"), config_name="直接模型解析失败")
                         self._chat_ledger_finish(failed_id, started, status="error", error=self._ledger_error(exc.message))
                     except Exception:
                         traceback.print_exc()

@@ -1,0 +1,73 @@
+#!/usr/bin/env node
+/** v1.3 real Edge: blank default conversations, direct model with optional preset, saved config alternative and unsaved connection tests. */
+import assert from 'node:assert/strict';
+import fs from 'node:fs'; import os from 'node:os'; import path from 'node:path'; import http from 'node:http'; import net from 'node:net';
+import { fileURLToPath } from 'node:url'; import { spawn } from 'node:child_process'; import { chromium } from 'playwright-core';
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((p) => fs.existsSync(p));
+const sleep = (ms) => new Promise((r) => setTimeout(r, ms)); const results = []; const failures = []; const pageErrors = []; const consoleErrors = []; const requests = [];
+let backend, upstream, browser, base; const tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'itavern-blank-direct-')); const dataDir = path.join(tempDir, 'data'); const shots = path.join(ROOT, 'screenshots'); fs.mkdirSync(shots, { recursive: true });
+async function step(name, fn) { const t0 = Date.now(); try { await fn(); results.push(1); console.log(`  ✓ ${name} (${Date.now() - t0}ms)`); } catch (err) { failures.push(name + ': ' + (err?.message || err)); console.log(`  ✗ ${name}\n    ${String(err?.stack || err).split('\n').slice(0, 6).join('\n    ')}`); } }
+async function waitUntil(fn, timeout = 12000, interval = 60, label = 'condition') { const end = Date.now() + timeout; let last; while (Date.now() < end) { try { last = await fn(); if (last) return last; } catch (e) { last = e; } await sleep(interval); } throw new Error(`Timeout waiting for ${label}: ${last?.message || last}`); }
+const freePort = () => new Promise((res, rej) => { const s = net.createServer(); s.listen(0, '127.0.0.1', () => { const p = s.address().port; s.close(() => res(p)); }); s.on('error', rej); });
+async function api(p, opts = {}) { const r = await fetch(base + p, { ...opts, headers: { 'Content-Type': 'application/json', ...(opts.headers || {}) } }); const text = await r.text(); let data; try { data = text ? JSON.parse(text) : {}; } catch { data = { raw: text }; } if (!r.ok) throw new Error(`${p} -> ${r.status}: ${text.slice(0, 220)}`); return data; }
+
+async function main() {
+  if (!EDGE) throw new Error('No Edge executable'); const uport = await freePort();
+  upstream = http.createServer((req, res) => { const chunks = []; req.on('data', (c) => chunks.push(c)); req.on('end', async () => { requests.push({ method: req.method, url: req.url, auth: req.headers.authorization || '', payload: req.method === 'POST' ? JSON.parse(Buffer.concat(chunks).toString() || '{}') : null });
+    if (req.method === 'GET' && req.url.endsWith('/models')) { const body = JSON.stringify({ data: [{ id: 'mock-direct-7b' }] }); res.writeHead(200, { 'Content-Type': 'application/json', 'Content-Length': Buffer.byteLength(body) }); res.end(body); return; }
+    if (req.method === 'POST' && req.url.endsWith('/chat/completions')) { res.writeHead(200, { 'Content-Type': 'text/event-stream; charset=utf-8', Connection: 'close' }); for (const piece of ['空白对话也能', '正常收到回复。']) { res.write('data: ' + JSON.stringify({ choices: [{ delta: { content: piece } }] }) + '\n\n'); await sleep(70); } res.write('data: ' + JSON.stringify({ choices: [], usage: { prompt_tokens: 21, completion_tokens: 9, total_tokens: 30 } }) + '\n\n'); res.write('data: [DONE]\n\n'); res.end(); return; }
+    res.writeHead(404); res.end('{}'); }); });
+  await new Promise((r) => upstream.listen(uport, '127.0.0.1', r)); const port = await freePort(); base = `http://127.0.0.1:${port}/`;
+  backend = spawn(process.env.PYTHON || 'python', ['-m', 'backend.main', '--host', '127.0.0.1', '--port', String(port), '--data-dir', dataDir, '--site-dir', path.join(ROOT, 'dist')], { cwd: ROOT, env: { ...process.env, LIN_TAVERN_DATA_DIR: dataDir, LIN_TAVERN_AUTH_REQUIRED: '0', LIN_TAVERN_STAGE_MAINTENANCE: '0', LIN_TAVERN_CHAT_MEDIA_WORKER: '0', PYTHONIOENCODING: 'utf-8' }, stdio: 'ignore' });
+  await waitUntil(async () => (await fetch(base + 'api/health')).ok, 15000, 100, 'backend');
+  const model = await api('/api/providers', { method: 'POST', body: JSON.stringify({ name: '直连测试模型', template: 'openai-compatible', kind: 'chat', baseUrl: `http://127.0.0.1:${uport}/v1`, apiKey: 'sk-only-server', model: 'mock-direct-7b', timeout: 15, proxy: '', defaults: { stream: true, temperature: 0.31, max_tokens: 123, context: 4096 }, extraParams: {}, extraHeaders: {} }) });
+  const preset = await api('/api/presets', { method: 'POST', body: JSON.stringify({ name: '可选剧情预设', kind: 'chat', params: { temperature: 0.88, top_p: 0.77, max_tokens: 77, context: 4096, stream: true }, prompts: [{ name: '显式预设指令', role: 'system', enabled: true, content: 'DIRECT_PRESET_ONLY 这是用户选择的预设。' }], extraParams: {}, extraHeaders: {} }) });
+  const config = await api('/api/configs', { method: 'POST', body: JSON.stringify({ name: '完整聊天配置', modelId: model.id, presetId: preset.id }) });
+  await api(`/api/configs/${config.id}/activate`, { method: 'POST', body: JSON.stringify({ connected: true }) });
+  browser = await chromium.launch({ headless: true, executablePath: EDGE, args: ['--disable-background-networking'] }); const page = await browser.newPage({ viewport: { width: 1440, height: 900 } }); page.setDefaultTimeout(14000); page.on('pageerror', (e) => pageErrors.push(String(e))); page.on('console', (m) => { if (m.type() === 'error' && !m.text().includes('favicon')) consoleErrors.push(m.text()); });
+  await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.waitForFunction(() => window.__itavern?.app?.loaded === true);
+
+  await step('1. 无任何会话时保持窗口界面，点击新会话创建真正无角色无开场白空白对话', async () => {
+    assert.equal(await page.locator('.v-chat-layout:not(.is-fullscreen) .v-conv-sidebar').isVisible(), true); assert.equal(await page.locator('.v-chat-empty').isVisible(), true);
+    await page.locator('.v-conv-head .btn', { hasText: '新会话' }).click(); await waitUntil(async () => (await page.evaluate(() => window.__itavern.session.sessions.length)) === 1 && await page.evaluate(() => !!window.__itavern.chat.contextData?.resolvedConfig), 10000, 80, 'blank session ready');
+    const s = await page.evaluate(() => ({ id: window.__itavern.session.activeId, charId: window.__itavern.session.activeSession.charId, title: window.__itavern.session.activeSession.title, messages: window.__itavern.session.messages.length, thread: document.querySelector('.thread-title')?.innerText, source: window.__itavern.chat.contextData.modelSource }));
+    assert.equal(s.charId, null); assert.equal(s.title, '空白对话'); assert.equal(s.messages, 0); assert.ok(s.thread.includes('空白对话')); assert.equal(s.source, 'config'); const raw = (await api('/api/sessions')).items[0]; assert.equal(raw.charId, null); assert.equal(raw.messageCount, 0);
+  });
+
+  await step('2. 顶部在「使用配置 / 直接使用对话模型」之间切换；直接模型默认不叠加预设并使用模型自身参数', async () => {
+    const select = page.locator('[data-chat-config-select]'); const options = await select.locator('option').allInnerTexts(); assert.ok(options.some((x) => x.startsWith('配置 · 完整聊天配置'))); assert.ok(options.some((x) => x.startsWith('模型 · 直连测试模型')));
+    await select.selectOption(`model:${model.id}`); await waitUntil(async () => (await page.evaluate(() => window.__itavern.session.activeSession.directProviderId)) === model.id && (await page.evaluate(() => window.__itavern.chat.contextData?.resolvedConfig?.model)) === 'mock-direct-7b', 8000, 70, 'direct model selected');
+    const s = await page.evaluate(() => window.__itavern.session.activeSession); assert.equal(s.configId, null); assert.equal(s.presetId, null); assert.equal(s.charId, null);
+    const ctx = await page.evaluate(() => window.__itavern.chat.contextData); assert.equal(ctx.modelSource, 'direct'); assert.equal(ctx.effectiveParams.temperature, 0.31); assert.equal(ctx.effectiveParams.max_tokens, 123); assert.ok(ctx.messages[0].content.includes('通用 AI 助手')); assert.ok(!ctx.messages[0].content.includes('DIRECT_PRESET_ONLY'));
+    assert.equal(await page.locator('[data-chat-direct-preset]').count(), 1); assert.equal(await page.locator('[data-chat-direct-preset]').inputValue(), '');
+  });
+
+  await step('3. 给直接模型叠加可选预设并真实发送：上游收到模型、密钥仅服务端、预设参数与显式提示词；无角色开场白且标题保持空白对话', async () => {
+    await page.locator('[data-chat-direct-preset]').selectOption(preset.id); await waitUntil(async () => (await page.evaluate(() => window.__itavern.session.activeSession.presetId)) === preset.id && (await page.evaluate(() => window.__itavern.chat.contextData?.effectiveParams?.temperature)) === 0.88, 8000, 70, 'direct preset applied');
+    const before = requests.length; await page.locator('#composer-input').fill('你好，直接回答我。'); await page.locator('#send-btn').click(); await waitUntil(async () => (await page.locator('.v-message.role-assistant').allInnerTexts()).some((t) => t.includes('正常收到回复')), 10000, 80, 'direct streamed reply'); await waitUntil(async () => requests.some((r) => r.method === 'POST' && r.url.endsWith('/chat/completions')), 5000, 60, 'upstream chat'); const sent = requests.slice(before).find((r) => r.method === 'POST'); assert.equal(sent.auth, 'Bearer sk-only-server'); assert.equal(sent.payload.model, 'mock-direct-7b'); assert.equal(sent.payload.temperature, 0.88); assert.equal(sent.payload.max_tokens, 77); assert.ok(sent.payload.messages[0].content.includes('DIRECT_PRESET_ONLY')); assert.equal(JSON.stringify(sent.payload).includes('sk-only-server'), false);
+    const s = await page.evaluate(() => ({ session: window.__itavern.session.activeSession, msgs: window.__itavern.session.messages.map((m) => [m.role, m.candidates[m.activeSwipe]]) })); assert.equal(s.session.title, '空白对话'); assert.equal(s.session.charId, null); assert.equal(s.msgs.length, 2); assert.equal(s.msgs[0][0], 'user'); assert.equal(s.msgs[1][0], 'assistant'); assert.ok(s.msgs[1][1].includes('正常收到回复'));
+    await page.screenshot({ path: path.join(shots, 'v1.3-blank-direct-chat.png') });
+  });
+
+  await step('4. 移除预设回到模型默认参数，再切回完整配置；调用账本与上下文来源一致', async () => {
+    await page.locator('[data-chat-direct-preset]').selectOption(''); await waitUntil(async () => (await page.evaluate(() => window.__itavern.chat.contextData?.effectiveParams?.temperature)) === 0.31, 7000, 70, 'model defaults restored'); assert.equal(await page.locator('[data-chat-direct-preset]').inputValue(), '');
+    await page.locator('[data-chat-config-select]').selectOption(`config:${config.id}`); await waitUntil(async () => (await page.evaluate(() => window.__itavern.chat.contextData?.modelSource)) === 'config', 7000, 70, 'config selected'); let s = await page.evaluate(() => window.__itavern.session.activeSession); assert.equal(s.configId, config.id); assert.equal(s.directProviderId, null); assert.equal(s.presetId, preset.id);
+    const ctx = await page.evaluate(() => window.__itavern.chat.contextData); assert.equal(ctx.effectiveParams.temperature, 0.88); const calls = await waitUntil(async () => { const d = await api(`/api/chat/backstage?sessionId=${s.id}`); return d.calls.length >= 1 ? d.calls : null; }, 6000, 70, 'call ledger'); assert.equal(calls[0].model, 'mock-direct-7b'); assert.equal(calls[0].configId, null); assert.equal(calls[0].presetId, preset.id);
+  });
+
+  await step('5. 模型编辑界面测试连接：使用当前表单字段访问真实 /models，显示成功结果且不保存/不激活', async () => {
+    await page.evaluate(() => { window.__itavern.app.setView('config'); window.__itavern.app.configTab = 'models'; }); await page.waitForSelector('[data-action="model-test-edit"]'); const before = requests.length;
+    await page.locator('[data-action="model-test-edit"]').click(); await waitUntil(async () => (await page.locator('[data-testid="model-test-edit-result"]').innerText()).includes('连接成功'), 8000, 70, 'edit connection success'); assert.equal(requests.length, before + 1); assert.equal(requests.at(-1).method, 'GET'); assert.equal(requests.at(-1).url, '/v1/models'); assert.equal(requests.at(-1).auth, 'Bearer sk-only-server'); assert.equal((await page.locator('[data-testid="model-test-edit-result"]').getAttribute('class')).includes('is-ok'), true);
+  });
+
+  await step('6. 添加模型界面测试连接：未保存草稿也能测通，但模型数量、配置及活动选择完全不变', async () => {
+    const countBefore = (await api('/api/providers')).items.length; const configsBefore = (await api('/api/configs')).items.length; await page.locator('[data-action="model-add"]').click(); await page.locator('[data-model-field="name"]').fill('未保存测试草稿'); await page.locator('[data-model-field="baseUrl"]').fill(`http://127.0.0.1:${uport}/v1`); await page.locator('[data-model-field="apiKey"]').fill('sk-draft-not-saved'); await page.locator('[data-model-field="model"]').fill('mock-draft-model'); const before = requests.length;
+    await page.locator('[data-action="model-test-new"]').click(); await waitUntil(async () => (await page.locator('[data-testid="model-test-new-result"]').innerText()).includes('连接成功'), 8000, 70, 'draft connection success'); assert.ok((await page.locator('[data-testid="model-test-new-result"]').innerText()).includes('mock-direct-7b')); const sent = requests.slice(before); assert.equal(sent.length, 1); assert.equal(sent[0].method, 'GET'); assert.equal(sent[0].auth, 'Bearer sk-draft-not-saved'); assert.equal((await api('/api/providers')).items.length, countBefore); assert.equal((await api('/api/configs')).items.length, configsBefore); assert.equal((await api('/api/settings')).activeConfigId, config.id); assert.equal((await page.evaluate(() => window.__itavern.catalog.providers || window.__itavern.settings.providers)).some((p) => p.name === '未保存测试草稿'), false);
+    await page.screenshot({ path: path.join(shots, 'v1.3-model-test-connection.png') });
+  });
+
+  await step('7. 无密钥/页面泄漏与全程错误检查', async () => { const html = await page.content(); assert.equal(html.includes('sk-only-server') || html.includes('sk-draft-not-saved'), false); assert.deepEqual(pageErrors, []); assert.deepEqual(consoleErrors, []); });
+}
+try { await main(); } catch (err) { failures.push('fatal: ' + (err?.stack || err)); console.error(err); } finally { try { await browser?.close(); } catch {} try { backend?.kill(); } catch {} try { upstream?.close(); } catch {} try { fs.rmSync(tempDir, { recursive: true, force: true }); } catch {} }
+const passed = results.length; console.log(`\nITavern blank/direct/model-test Edge E2E: ${passed}/${passed + failures.length} steps passed`); if (failures.length) { console.log('FAILURES:\n' + failures.join('\n')); console.log('PAGE ERRORS', pageErrors, 'CONSOLE ERRORS', consoleErrors); process.exit(1); }

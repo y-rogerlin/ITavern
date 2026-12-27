@@ -30,6 +30,16 @@ const bgKinds = [{ id: 'none', label: '无背景' }, { id: 'harbor', label: '港
 
 const active = computed(() => session.activeSession);
 const char = computed(() => catalog.characters.find((c) => c.id === active.value?.charId) || null);
+const chatProviders = computed(() => settings.providers.filter((p) => (p.kind || 'chat') === 'chat' && p.baseUrl && p.model));
+const chatPresets = computed(() => catalog.presets.filter((p) => (p.kind || 'chat') === 'chat'));
+const threadTitle = computed(() => char.value?.name || active.value?.title || '空白对话');
+const modelSourceValue = computed(() => {
+  const current = active.value;
+  if (!current) return '';
+  if (current.configId) return `config:${current.configId}`;
+  if (current.directProviderId) return `model:${current.directProviderId}`;
+  return chat.contextData?.modelSource === 'global' ? 'global' : '';
+});
 const filteredSessions = computed(() => {
   const q = convQuery.value.trim().toLowerCase();
   return session.sessions.filter((s) => !q || (s.title || '').toLowerCase().includes(q) || (s.preview || '').toLowerCase().includes(q));
@@ -97,15 +107,29 @@ async function saveSessionMeta() {
   await session.updateSession(active.value.id, { title: editTitle.value.trim(), pinned: editPinned.value });
   sessionSettingsOpen.value = false;
 }
-async function onConfigChange(e: Event) {
+async function onModelSourceChange(e: Event) {
   if (!active.value) return;
-  const configId = (e.target as HTMLSelectElement).value || null;
-  if (!configId) return;
+  const value = (e.target as HTMLSelectElement).value;
+  if (!value || value === 'global') return;
   try {
-    await session.updateSession(active.value.id, { configId });
-    toast.notify('本会话配置已切换（实时解析该配置的模型+预设）');
-    chat.refreshContext().catch(() => {});
-  } catch (err) { toast.notify('切换配置失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); chat.refreshContext().catch(() => {}); }
+    if (value.startsWith('config:')) {
+      await session.updateSession(active.value.id, { configId: value.slice(7) });
+      toast.notify('本会话改用所选配置（模型与预设）');
+    } else if (value.startsWith('model:')) {
+      await session.updateSession(active.value.id, { directProviderId: value.slice(6), presetId: null });
+      toast.notify('本会话直接使用所选对话模型，按模型默认参数调用');
+    }
+    await chat.refreshContext();
+  } catch (err) { toast.notify('切换对话模型失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); chat.refreshContext().catch(() => {}); }
+}
+async function onDirectPresetChange(e: Event) {
+  if (!active.value?.directProviderId) return;
+  const presetId = (e.target as HTMLSelectElement).value || null;
+  try {
+    await session.updateSession(active.value.id, { directProviderId: active.value.directProviderId, presetId });
+    toast.notify(presetId ? '已为直接模型叠加所选预设' : '已切换为模型默认参数');
+    await chat.refreshContext();
+  } catch (err) { toast.notify('切换预设失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); chat.refreshContext().catch(() => {}); }
 }
 async function setBgKind(kind: string) {
   await chat.updateSessionAppearance((a) => ({ ...a, kind, background: kind, palette: null, customBg: kind === 'custom' ? (a.customBg || a.custom || '') : (a.customBg || ''), dim: a.dim ?? 0.68 }));
@@ -173,13 +197,22 @@ async function removeSession() {
           <button v-if="chat.fullscreen" class="v-text-btn v-fullscreen-convs-btn" type="button" data-testid="chat-conv-toggle" :aria-expanded="!!chat.mobileConvsOpen" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
           <button v-if="!chat.fullscreen" class="v-text-btn v-mobile-convs-btn" type="button" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
           <div class="v-thread-title-group">
-            <strong class="thread-title">{{ char?.name || '未知角色' }}<span v-if="char?.version" class="version">{{ char.version }}</span><span v-if="chat.fullscreen" class="v-chat-live-state" :class="{ live: chat.isStreaming, idle: !settings.connected }" data-testid="chat-live-state"><i></i>{{ chat.isStreaming ? '生成中' : settings.connected ? '就绪' : '未连接' }}</span></strong>
-            <span class="v-thread-sub">{{ active.title === char?.name ? (active.preview || '还没有消息') : active.title }}</span>
+            <strong class="thread-title">{{ threadTitle }}<span v-if="char?.version" class="version">{{ char.version }}</span><span v-if="chat.fullscreen" class="v-chat-live-state" :class="{ live: chat.isStreaming, idle: !chat.contextData?.resolvedConfig }" data-testid="chat-live-state"><i></i>{{ chat.isStreaming ? '生成中' : chat.contextData?.resolvedConfig ? '就绪' : '未选择模型' }}</span></strong>
+            <span class="v-thread-sub">{{ !char || active.title === char?.name ? (active.preview || '还没有消息') : active.title }}</span>
           </div>
           <div class="v-thread-actions">
-            <select class="select v-preset-select" aria-label="本会话配置" data-chat-config-select :value="active.configId || settings.activeChatConfig?.id || ''" @change="onConfigChange">
-              <option v-if="!settings.chatConfigs.length" value="">未保存配置 · 请到「配置」创建</option>
-              <option v-for="c in settings.chatConfigs" :key="c.id" :value="c.id" :disabled="!c.valid">{{ c.name }}{{ c.isDefault ? ' · 默认' : '' }}{{ c.valid ? '' : '（失效）' }}</option>
+            <select class="select v-preset-select" aria-label="本会话模型来源" data-chat-config-select :value="modelSourceValue" @change="onModelSourceChange">
+              <option v-if="!modelSourceValue || modelSourceValue === 'global'" value="global">{{ settings.activeChatConfig ? '跟随全局 · ' + settings.activeChatConfig.name : '请选择对话模型或配置' }}</option>
+              <optgroup label="使用配置（模型 + 预设）">
+                <option v-for="c in settings.chatConfigs" :key="c.id" :value="'config:' + c.id" :disabled="!c.valid">配置 · {{ c.name }}{{ c.isDefault ? ' · 默认' : '' }}{{ c.valid ? '' : '（失效）' }}</option>
+              </optgroup>
+              <optgroup label="直接使用对话模型">
+                <option v-for="p in chatProviders" :key="p.id" :value="'model:' + p.id">模型 · {{ p.name }}（{{ p.model }}）</option>
+              </optgroup>
+            </select>
+            <select v-if="active.directProviderId" class="select v-preset-select v-direct-preset-select" aria-label="直接模型叠加预设（可选）" data-chat-direct-preset :value="active.presetId || ''" @change="onDirectPresetChange">
+              <option value="">模型默认参数（不叠加预设）</option>
+              <option v-for="p in chatPresets" :key="p.id" :value="p.id">预设 · {{ p.name }}</option>
             </select>
             <button class="btn btn-secondary btn-sm v-chat-action-secondary" type="button" title="本轮上下文 F2" @click="chat.inspectorOpen = !chat.inspectorOpen">上下文</button>
             <button class="btn btn-secondary btn-sm v-chat-backstage-btn" :class="{ 'is-active': chat.backstageOpen }" type="button" data-testid="chat-backstage-toggle" :aria-expanded="chat.backstageOpen" @click="chat.backstageOpen = !chat.backstageOpen">后台</button>
@@ -209,7 +242,7 @@ async function removeSession() {
       <div class="overlay-scrim" @click="sessionSettingsOpen = false"></div>
       <aside class="overlay-drawer v-session-drawer" role="dialog" aria-modal="true" aria-label="会话设置">
         <header class="overlay-head">
-          <div><div class="overlay-title">会话设置</div><div class="overlay-sub">{{ char?.name }} · {{ active.messageCount.toLocaleString() }} 条消息</div></div>
+          <div><div class="overlay-title">会话设置</div><div class="overlay-sub">{{ char?.name || '空白对话' }} · {{ active.messageCount.toLocaleString() }} 条消息</div></div>
           <button class="icon-btn" type="button" aria-label="关闭会话设置" @click="sessionSettingsOpen = false">×</button>
         </header>
         <div class="drawer-body">

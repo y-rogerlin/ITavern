@@ -869,8 +869,10 @@ class Repo:
         sid = str(snap.get("id") or "")
         if not sid:
             raise ValueError("session snapshot requires id")
-        cid = str(snap.get("charId") or snap.get("characterId") or default_char or "")
-        if not cid or not conn.execute("SELECT 1 FROM characters WHERE id=?", (cid,)).fetchone():
+        raw_cid = snap.get("charId") or snap.get("characterId")
+        explicit_blank = "charId" in snap or "characterId" in snap
+        cid = str(raw_cid) if raw_cid else (None if explicit_blank else (str(default_char) if default_char else None))
+        if cid and not conn.execute("SELECT 1 FROM characters WHERE id=?", (cid,)).fetchone():
             raise KeyError("character not found")
         if conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
             return False
@@ -884,9 +886,16 @@ class Repo:
         config_link = snap.get("configId")
         if config_link and not conn.execute("SELECT 1 FROM configs WHERE id=?", (config_link,)).fetchone():
             config_link = None
+        direct_link = snap.get("directProviderId")
+        if direct_link:
+            direct_row = conn.execute("SELECT kind FROM providers WHERE id=?", (direct_link,)).fetchone()
+            if not direct_row or (direct_row["kind"] or "chat") != "chat":
+                direct_link = None
+        if config_link:
+            direct_link = None
         conn.execute(
-            "INSERT INTO sessions(id,character_id,title,preview,pinned,preset_id,config_id,appearance_json,memory_source_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
-            (sid, cid, str(snap.get("title") or "新会话"), str(snap.get("preview") or ""), 1 if _truthy(snap.get("pinned")) else 0, preset_link, config_link or None, jdumps(appearance) if isinstance(appearance, dict) and appearance else None, None, created, updated),
+            "INSERT INTO sessions(id,character_id,title,title_locked,preview,pinned,preset_id,config_id,direct_provider_id,appearance_json,memory_source_id,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (sid, cid, str(snap.get("title") or ("空白对话" if cid is None else "新会话")), 1 if cid is None or snap.get("titleLocked") else 0, str(snap.get("preview") or ""), 1 if _truthy(snap.get("pinned")) else 0, preset_link, config_link or None, direct_link or None, jdumps(appearance) if isinstance(appearance, dict) and appearance else None, None, created, updated),
         )
         for m in snap.get("memorySources") or []:
             if isinstance(m, dict):
@@ -1527,7 +1536,8 @@ class Repo:
     # ---------------- sessions / messages ----------------
     def _session_from_row(self, conn, row) -> dict:
         cnt = conn.execute("SELECT COUNT(*) FROM messages WHERE session_id=?", (row["id"],)).fetchone()[0]
-        return {"id": row["id"], "charId": row["character_id"], "title": row["title"], "preview": row["preview"], "pinned": bool(row["pinned"]), "presetId": row["preset_id"], "configId": row["config_id"] if "config_id" in row.keys() else None, "appearance": _loads(row["appearance_json"], None), "memorySourceId": row["memory_source_id"], "messageCount": cnt, "createdAt": row["created_at"], "updatedAt": row["updated_at"]}
+        keys = row.keys()
+        return {"id": row["id"], "charId": row["character_id"], "title": row["title"], "preview": row["preview"], "pinned": bool(row["pinned"]), "presetId": row["preset_id"], "configId": row["config_id"] if "config_id" in keys else None, "directProviderId": row["direct_provider_id"] if "direct_provider_id" in keys else None, "appearance": _loads(row["appearance_json"], None), "memorySourceId": row["memory_source_id"], "messageCount": cnt, "createdAt": row["created_at"], "updatedAt": row["updated_at"]}
 
     def list_sessions(self) -> list[dict]:
         with self.db() as conn:
@@ -1542,22 +1552,26 @@ class Repo:
     def create_session(self, data: dict) -> dict:
         if not isinstance(data, dict):
             raise ValueError("session payload must be an object")
-        cid = data.get("charId")
-        if not cid:
-            raise ValueError("charId is required")
+        cid = data.get("charId") or None
+        config_id = data.get("configId") or None
+        direct_provider_id = data.get("directProviderId") or None
+        if config_id and direct_provider_id:
+            raise ValueError("会话只能选择「使用配置」或「直接使用对话模型」其中一种来源")
         now = now_iso()
         sid = str(data.get("id") or new_id("conv"))
         with self.db() as conn:
-            character = conn.execute("SELECT name FROM characters WHERE id=?", (cid,)).fetchone()
-            if not character:
+            character = conn.execute("SELECT name FROM characters WHERE id=?", (cid,)).fetchone() if cid else None
+            if cid and not character:
                 raise KeyError("character not found")
             requested_title = str(data.get("title") or "").strip()
-            auto_title = requested_title in ("", "新会话") or requested_title == str(character["name"] or "").strip()
-            title = str(character["name"] or "").strip() or "未命名角色" if auto_title else requested_title
+            auto_title = requested_title in ("", "新会话") or (character is not None and requested_title == str(character["name"] or "").strip())
+            if cid is None:
+                title = requested_title if requested_title and requested_title != "新会话" else "空白对话"
+            else:
+                title = (str(character["name"] or "").strip() or "未命名角色") if auto_title else requested_title
             if conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
                 raise ValueError("session already exists")
             with transaction(conn):
-                config_id = data.get("configId") or None
                 preset_id = data.get("presetId")
                 if config_id:
                     cfg = conn.execute("SELECT * FROM configs WHERE id=?", (config_id,)).fetchone()
@@ -1568,30 +1582,62 @@ class Repo:
                     if not pg or not pgg or pg["kind"] != "chat" or pgg["kind"] != "chat":
                         raise ValueError("经典对话只能选择由「对话」模型与「对话」预设组成的配置")
                     preset_id = cfg["preset_id"]
-                # Legacy explicit preset ids are stored verbatim (build_context falls back if missing); config ids must exist.
-                conn.execute("INSERT INTO sessions(id,character_id,title,title_locked,preview,pinned,preset_id,config_id,appearance_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?)", (sid, cid, title, 0 if auto_title else 1, "", 1 if data.get("pinned") else 0, preset_id, config_id, jdumps(data.get("appearance")) if data.get("appearance") else None, now, now))
+                elif direct_provider_id:
+                    pg = conn.execute("SELECT kind, base_url, model FROM providers WHERE id=?", (direct_provider_id,)).fetchone()
+                    if not pg or (pg["kind"] or "chat") != "chat":
+                        raise ValueError("直接使用模式只能选择对话类型的模型")
+                    if not str(pg["base_url"] or "").strip() or not str(pg["model"] or "").strip():
+                        raise ValueError("所选对话模型缺少 Base URL 或模型 ID")
+                    if preset_id:
+                        pgg = conn.execute("SELECT kind FROM presets WHERE id=?", (preset_id,)).fetchone()
+                        if not pgg or (pgg["kind"] or "chat") != "chat":
+                            raise ValueError("直接模型只能叠加对话类型的预设")
+                    else:
+                        preset_id = None
+                conn.execute("INSERT INTO sessions(id,character_id,title,title_locked,preview,pinned,preset_id,config_id,direct_provider_id,appearance_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)", (sid, cid, title, 1 if cid is None or not auto_title else 0, "", 1 if data.get("pinned") else 0, preset_id, config_id, direct_provider_id, jdumps(data.get("appearance")) if data.get("appearance") else None, now, now))
             return self._session_from_row(conn, conn.execute("SELECT * FROM sessions WHERE id=?", (sid,)).fetchone())
 
     def update_session(self, sid: str, data: dict) -> dict | None:
         if not isinstance(data, dict):
             raise ValueError("session patch must be an object")
-        fields = {"title": "title", "preview": "preview", "pinned": "pinned", "presetId": "preset_id", "configId": "config_id", "memorySourceId": "memory_source_id"}
         sets, args = [], []
+        config_given = "configId" in data
+        direct_given = "directProviderId" in data
+        preset_given = "presetId" in data
+        if data.get("configId") and data.get("directProviderId"):
+            raise ValueError("会话只能选择「使用配置」或「直接使用对话模型」其中一种来源")
+        if data.get("configId"):
+            cfg = self.get_config(str(data["configId"]))
+            if not cfg or not cfg.get("valid"):
+                raise ValueError(cfg.get("error") if cfg else "所选配置不存在")
+            if cfg.get("kind") != "chat":
+                raise ValueError("经典对话只能选择类型为「对话」的配置")
+            sets.extend(["config_id=?", "preset_id=?", "direct_provider_id=?"]); args.extend([cfg["id"], cfg["presetId"], None])
+        elif direct_given and data.get("directProviderId"):
+            provider_id = str(data["directProviderId"])
+            provider = next((p for p in self.list_providers() if p.get("id") == provider_id), None)
+            if not provider or (provider.get("kind") or "chat") != "chat":
+                raise ValueError("直接使用模式只能选择对话类型的模型")
+            if not str(provider.get("baseUrl") or "").strip() or not str(provider.get("model") or "").strip():
+                raise ValueError("所选对话模型缺少 Base URL 或模型 ID")
+            preset_value = data.get("presetId") if preset_given else None
+            if preset_value:
+                preset = self.get_preset(str(preset_value))
+                if not preset or (preset.get("kind") or "chat") != "chat":
+                    raise ValueError("直接模型只能叠加对话类型的预设")
+            sets.extend(["config_id=?", "direct_provider_id=?", "preset_id=?"]); args.extend([None, provider_id, preset_value or None])
+        elif config_given and not data.get("configId") and not direct_given:
+            sets.append("config_id=?"); args.append(None)
+        elif preset_given:
+            if data.get("presetId"):
+                preset = self.get_preset(str(data["presetId"]))
+                if preset is not None and (preset.get("kind") or "chat") != "chat":
+                    raise ValueError("会话只能叠加对话类型的预设")
+            sets.append("preset_id=?"); args.append(data.get("presetId") or None)
+        fields = {"title": "title", "preview": "preview", "pinned": "pinned", "memorySourceId": "memory_source_id"}
         for k, col in fields.items():
             if k in data:
                 v = (1 if data[k] else 0) if k == "pinned" else data[k]
-                if k == "configId":
-                    if v:
-                        cfg = self.get_config(str(v))
-                        if not cfg or not cfg.get("valid"):
-                            raise ValueError(cfg.get("error") if cfg else "所选配置不存在")
-                        if cfg.get("kind") != "chat":
-                            raise ValueError("经典对话只能选择类型为「对话」的配置")
-                        sets.append("preset_id=?"); args.append(cfg["presetId"])
-                    else:
-                        v = None
-                if k == "presetId" and "configId" in data:
-                    continue
                 sets.append(f"{col}=?"); args.append(v)
                 if k == "title":
                     sets.append("title_locked=?"); args.append(1)
@@ -1974,14 +2020,18 @@ class Repo:
             if not session:
                 raise KeyError("session not found")
             char_row = conn.execute("SELECT * FROM characters WHERE id=?", (session["character_id"],)).fetchone()
+            blank_session = char_row is None
             if char_row is not None:
                 char = self._char_from_row(conn, char_row)
             else:
-                char = {"name": "角色", "description": "", "personality": "", "scenario": "", "firstMes": "", "alternateGreetings": [], "mesExample": "", "systemPrompt": "", "postHistoryInstructions": "", "creatorNotes": "", "tags": [], "bookIds": []}
-            char_name = char.get("name") or "角色"
+                char = {"name": "通用助手", "description": "", "personality": "", "scenario": "", "firstMes": "", "alternateGreetings": [], "mesExample": "", "systemPrompt": "", "postHistoryInstructions": "", "creatorNotes": "", "tags": [], "bookIds": []}
+            char_name = char.get("name") or "通用助手"
             preset_row = None
             active_config = None
             resolved_config = None
+            model_source = None
+            direct_provider_id = session["direct_provider_id"] if "direct_provider_id" in session.keys() else None
+            direct_requested = bool(direct_provider_id)
             def load_chat_config(cid):
                 nonlocal active_config, resolved_config
                 if not cid:
@@ -1999,22 +2049,36 @@ class Repo:
                 active_config = {"id": crow["id"], "name": crow["name"]}
                 resolved_config = self._config_enriched(crow)
                 return crow
-            crow = load_chat_config(session["config_id"] if "config_id" in session.keys() else None)
-            if crow is None:
-                # Sessions without a bound config follow the active chat configuration live when compatible
-                # (no legacy preset override, or the legacy preset matches this active config's preset).
+            crow = None if direct_requested else load_chat_config(session["config_id"] if "config_id" in session.keys() else None)
+            if direct_requested:
+                try:
+                    direct_resolved = mr.resolve_direct_model(self, str(direct_provider_id), session["preset_id"])
+                except mr.ModelRuntimeError:
+                    direct_resolved = None
+                if direct_resolved is not None:
+                    resolved_config = {"resolved": direct_resolved}
+                    active_config = {"id": None, "name": direct_resolved.get("configName") or "直接模型"}
+                    model_source = "direct"
+                want_preset = session["preset_id"]
+            elif crow is not None:
+                want_preset = crow["preset_id"]
+                model_source = "config" if active_config else None
+            else:
+                # Legacy sessions without either explicit source follow the global active chat configuration live.
                 active_cid = settings.get("activeConfigId")
                 if active_cid:
                     arow = conn.execute("SELECT preset_id FROM configs WHERE id=?", (active_cid,)).fetchone()
                     if arow and (not session["preset_id"] or session["preset_id"] == arow["preset_id"]):
                         crow = load_chat_config(active_cid)
-            if crow is not None:
-                want_preset = crow["preset_id"]
-            else:
-                want_preset = session["preset_id"] or settings.get("presets", {}).get("defaultId")
+                        if crow is not None:
+                            model_source = "global"
+                if crow is not None:
+                    want_preset = crow["preset_id"]
+                else:
+                    want_preset = session["preset_id"] or settings.get("presets", {}).get("defaultId")
             if want_preset:
                 preset_row = conn.execute("SELECT * FROM presets WHERE id=?", (want_preset,)).fetchone()
-            if preset_row is None and crow is None:
+            if preset_row is None and crow is None and not direct_requested:
                 preset_row = conn.execute("SELECT * FROM presets WHERE kind='chat' ORDER BY is_default DESC, updated_at DESC, name COLLATE NOCASE, id LIMIT 1").fetchone()
             preset = self._preset_from_row(conn, preset_row) if preset_row is not None else None
             prompts = preset["prompts"] if preset else []
@@ -2052,7 +2116,7 @@ class Repo:
             if not preset and not prompts:
                 # last-resort fallback without any preset
                 fallback_parts: list[tuple[str, str, str]] = []
-                base = content_of(char.get("systemPrompt")) or f"你正在扮演{char_name}。"
+                base = content_of(char.get("systemPrompt")) or ("你是一个友善、可靠的通用 AI 助手。请直接、自然地回应用户；不要自称是某个角色，也不要编造角色设定。" if blank_session else f"你正在扮演{char_name}。")
                 fallback_parts.append(("system", "角色系统提示", base))
                 char_text = "\n".join(x for x in [content_of(char.get("description")), content_of(char.get("personality")), content_of(char.get("scenario")), content_of(char.get("mesExample"))] if x)
                 if char_text:
@@ -2290,6 +2354,9 @@ class Repo:
                 "effectiveParams": params,
                 "configId": active_config.get("id") if active_config else None,
                 "configName": active_config.get("name") if active_config else None,
+                "modelSource": model_source,
+                "directProviderId": direct_provider_id if direct_requested else None,
+                "presetId": preset.get("id") if preset else None,
                 "resolvedConfig": mr.public_resolved(resolved_config["resolved"]) if resolved_config and resolved_config.get("resolved") else None,
             }
 

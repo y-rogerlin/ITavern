@@ -109,7 +109,7 @@ export const useSessionStore = defineStore('session', () => {
   async function patchMessage(sid: string, id: string, data: Partial<Message>) { const m = await patch<Message>(`/api/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(id)}`, data); if (activeId.value === sid && messagesSessionId.value === sid) replaceMessage(m); return m; }
   async function deleteMessageApi(sid: string, id: string) { return (await del<{ removed: Message }>(`/api/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(id)}`)).removed; }
   async function restoreMessageApi(sid: string, data: Message) { return await post<Message>(`/api/sessions/${encodeURIComponent(sid)}/messages/restore`, data); }
-  async function createSession(data: { charId: string; title?: string; presetId?: string | null; configId?: string | null }) {
+  async function createSession(data: { charId?: string | null; title?: string; presetId?: string | null; configId?: string | null; directProviderId?: string | null }) {
     const s = await post<Session>('/api/sessions', data);
     sessions.value.unshift(s);
     sortSessions();
