@@ -2,15 +2,11 @@
 import { computed, onMounted, ref, watch } from 'vue';
 import { usePluginsStore, type InstalledPlugin, type AvailablePlugin, type StCompatRecord, type StCompatIssue } from '../../stores/plugins';
 import { useToastStore } from '../../stores/toast';
-import { useAppStore } from '../../stores/app';
-
-const app = useAppStore();
 const plugins = usePluginsStore();
 const activePanel = ref<'installed' | 'install'>('installed');
 const panelChosen = ref(false);
 const installedCount = computed(() => plugins.items.length + plugins.stItems.length);
 function setPanel(panel: 'installed' | 'install') { activePanel.value = panel; panelChosen.value = true; }
-function closeDrawer() { app.setView('chat'); }
 watch([() => plugins.loaded, () => plugins.stLoaded], ([nativeLoaded, stLoaded]) => {
   if (!panelChosen.value && nativeLoaded && stLoaded) activePanel.value = installedCount.value ? 'installed' : 'install';
 }, { immediate: true });
@@ -297,19 +293,15 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 </script>
 
 <template>
-  <div class="v-pl-drawer-layer" data-testid="plugin-center">
-    <button class="v-pl-drawer-scrim" type="button" aria-label="关闭插件抽屉" @click="closeDrawer"></button>
-    <section class="v-plugins-view v-plugin-bottom-drawer" role="dialog" aria-modal="true" aria-labelledby="v-pl-drawer-title">
-      <div class="v-pl-drawer-grip" aria-hidden="true"><i></i></div>
-      <header class="view-header v-pl-drawer-head">
+  <div class="view v-plugins-view v-plugin-inline" data-testid="plugin-center">
+      <header class="view-header v-pl-inline-head">
         <div class="view-heading">
-          <h1 id="v-pl-drawer-title" class="view-title">插件</h1>
+          <h1 class="view-title">插件</h1>
           <span class="view-count">{{ headerSummary }}</span>
-          <span class="view-sub">底部抽屉 · 管理已安装与发现安装分开</span>
+          <span class="view-sub">管理已安装与发现安装分开 · 启停即时生效</span>
         </div>
         <div class="view-actions">
           <button class="btn btn-secondary btn-sm" type="button" :disabled="plugins.loading" data-action="plugin-refresh" @click="refresh">{{ plugins.loading || plugins.stLoading ? '同步中…' : '刷新列表' }}</button>
-          <button class="icon-btn v-pl-drawer-close" type="button" title="关闭插件" aria-label="关闭插件" data-action="plugin-drawer-close" @click="closeDrawer">×</button>
         </div>
       </header>
       <nav class="v-pl-panel-tabs" role="tablist" aria-label="插件视图">
@@ -678,7 +670,6 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
           </template>
         </div>
       </div>
-    </section>
   </div>
 </template>
 
@@ -846,15 +837,10 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 
 
 /* v3.2 bottom-sheet workspace with distinct installed and installation panels. */
-.v-pl-drawer-layer { position: fixed; inset: 0; z-index: 170; display: flex; align-items: flex-end; justify-content: center; }
-.v-pl-drawer-scrim { position: absolute; inset: 0; width: 100%; height: 100%; margin: 0; padding: 0; border: 0; background: rgba(5, 6, 8, .66); -webkit-backdrop-filter: blur(4px); backdrop-filter: blur(4px); cursor: default; }
-.v-plugins-view.v-plugin-bottom-drawer { position: relative; display: flex; flex-direction: column; width: min(1200px, calc(100vw - 28px)); height: min(86dvh, 940px); max-height: calc(100dvh - 18px); border: 1px solid rgba(255, 231, 208, .15); border-bottom: 0; border-radius: 18px 18px 0 0; background: #151413; box-shadow: 0 -22px 80px rgba(0,0,0,.62), 0 -1px 0 rgba(255,255,255,.04) inset; overflow: hidden; animation: vPlDrawerUp .24s cubic-bezier(.2,.8,.2,1); }
-.v-pl-drawer-grip { flex: none; height: 15px; display: flex; align-items: center; justify-content: center; background: #181615; }
-.v-pl-drawer-grip i { display: block; width: 38px; height: 4px; border-radius: 999px; background: rgba(255, 226, 198, .2); }
-.v-pl-drawer-head { flex: none; padding: 10px 24px 14px; border-bottom: 1px solid var(--line); background: linear-gradient(100deg, rgba(218,112,44,.065), transparent 42%); }
-.v-pl-drawer-head .view-title { font-size: 21px; }
-.v-pl-drawer-close { width: 32px; height: 32px; display: inline-flex; align-items: center; justify-content: center; padding: 0; font-size: 18px; }
-.v-pl-panel-tabs { flex: none; display: flex; gap: 8px; padding: 12px 24px 0; background: #151413; }
+.v-plugins-view.v-plugin-inline { display: flex; flex-direction: column; height: 100%; min-height: 0; background: #131211; overflow: hidden; }
+.v-pl-inline-head { flex: none; padding: 14px clamp(16px, 2.2vw, 30px); border-bottom: 1px solid var(--line); background: linear-gradient(100deg, rgba(218,112,44,.065), transparent 42%); }
+.v-pl-inline-head .view-title { font-size: 21px; }
+.v-pl-panel-tabs { flex: none; display: flex; gap: 8px; padding: 12px clamp(16px, 2.2vw, 30px) 0; background: #151413; }
 .v-pl-panel-tab { position: relative; display: flex; align-items: center; gap: 10px; flex: 1 1 0; min-width: 0; padding: 10px 13px; border: 1px solid var(--line-2); border-radius: 10px 10px 0 0; background: rgba(255,255,255,.018); color: var(--text-2); text-align: left; cursor: pointer; transition: background .16s, border-color .16s, color .16s; }
 .v-pl-panel-tab > span:nth-child(2) { display: flex; flex-direction: column; gap: 2px; min-width: 0; }
 .v-pl-panel-tab strong { color: inherit; font-size: 12.5px; font-weight: 600; }
@@ -868,20 +854,12 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 .v-pl-panel-tab.active .v-pl-tab-glyph { border-color: rgba(236,150,95,.45); color: var(--accent-hover); }
 .v-pl-syncbar { flex: none; height: 2px; overflow: hidden; background: rgba(255,255,255,.04); }
 .v-pl-syncbar i { display: block; width: 34%; height: 100%; background: linear-gradient(90deg, transparent, var(--accent), #ffd4ac, transparent); animation: vPlSyncbar 1.05s linear infinite; }
-.v-pl-drawer-layer .v-pl-scroll { padding-top: 15px; padding-bottom: 34px; background: radial-gradient(900px 300px at 18% -8%, rgba(218,112,44,.07), transparent 68%), linear-gradient(180deg, #151413, #12110f); }
-.v-pl-install-intro { display: flex; flex-direction: column; gap: 4px; padding: 13px 15px; border: 1px solid var(--line-2); border-radius: 10px; background: rgba(255,255,255,.025); }
-.v-pl-install-intro strong { color: var(--text-strong); font-size: 13px; }
-.v-pl-install-intro p { margin: 0; color: var(--text-3); font-size: 10.5px; line-height: 1.65; }
-.v-pl-drawer-layer .v-pl-section .v-pl-sec-index { display: none; }
-.v-pl-drawer-layer .v-pl-sec-title h2 { font-size: 14px; }
-@keyframes vPlDrawerUp { from { transform: translateY(34px); opacity: 0; } to { transform: translateY(0); opacity: 1; } }
+.v-plugins-view .v-pl-sec-title h2 { font-size: 14px; }
+.v-plugins-view .v-pl-scroll { background: radial-gradient(900px 320px at 18% -8%, rgba(218, 112, 44, .07), transparent 68%), linear-gradient(180deg, #151413, var(--surface-canvas)); }
 @keyframes vPlSyncbar { from { transform: translateX(-110%); } to { transform: translateX(310%); } }
-@media (max-width: 680px) { .v-pl-drawer-head, .v-pl-panel-tabs { padding-left: 14px; padding-right: 14px; } .v-pl-panel-tab { padding: 9px 10px; gap: 7px; } .v-pl-panel-tab small { display: none; } .v-plugins-view.v-plugin-bottom-drawer { width: 100%; border-left: 0; border-right: 0; border-radius: 15px 15px 0 0; } }
-
-/* Mobile touch targets and inset-safe bottom sheet; desktop sizing stays untouched. */
-.v-plugins-view.v-plugin-bottom-drawer { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
+@media (max-width: 680px) { .v-pl-inline-head, .v-pl-panel-tabs { padding-left: 14px; padding-right: 14px; } .v-pl-panel-tab { padding: 9px 10px; gap: 7px; } .v-pl-panel-tab small { display: none; } }
+.v-plugins-view.v-plugin-inline { padding-left: env(safe-area-inset-left, 0px); padding-right: env(safe-area-inset-right, 0px); padding-bottom: env(safe-area-inset-bottom, 0px); }
 @media (max-width: 760px) {
-  .v-pl-drawer-close { width: 44px; height: 44px; }
   .v-pl-panel-tab { min-height: 44px; }
   .v-plugins-view .btn { min-height: 44px; }
   .v-pl-actions .btn { height: auto; }

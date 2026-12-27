@@ -56,7 +56,6 @@ function onKey(e: KeyboardEvent) {
   if (e.key === 'Escape') {
     if (app.commandOpen) { app.commandOpen = false; return; }
     if (app.settingsOpen) { app.settingsOpen = false; return; }
-    if (app.view === 'plugins') { app.setView('chat'); return; }
     if (app.view === 'chat' && chat.backstageOpen) { chat.backstageOpen = false; return; }
     if (chat.fullscreen) { chat.fullscreen = false; return; }
     if (chat.isStreaming && document.activeElement?.closest('.v-composer')) { chat.stopGeneration(); return; }
