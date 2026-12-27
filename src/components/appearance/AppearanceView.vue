@@ -16,6 +16,7 @@ const paletteInput = ref<HTMLInputElement | null>(null);
 const uiBgInput = ref<HTMLInputElement | null>(null);
 const convBgInput = ref<HTMLInputElement | null>(null);
 const paletteBusy = ref(false);
+const uiBgBusy = ref(false);
 const convPaletteBusy = ref(false);
 const section = ref<'typography' | 'appearance'>('appearance');
 
@@ -55,19 +56,23 @@ function resetCustom() {
   toast.notify('已恢复默认自定义色盘');
 }
 function choosePaletteImage() { paletteInput.value?.click(); }
+async function applyImageBackground(file: File): Promise<{ dark: boolean }> {
+  // Decode both outputs before mutating prefs so a failed upload never leaves a half-applied background or palette.
+  const [extracted, data] = await Promise.all([extractPaletteFromImage(file), imageFileToDataUrl(file, 1920)]);
+  settings.prefs.theme = 'custom';
+  settings.prefs.customTheme = { ...extracted.colors };
+  settings.updateUiBg({ custom: data, kind: 'custom' });
+  settings.apply();
+  return extracted;
+}
 async function onPaletteFile(e: Event) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0];
   input.value = '';
-  if (!file) return;
-  if (paletteBusy.value) return;
+  if (!file || paletteBusy.value) return;
   paletteBusy.value = true;
   try {
-    const [extracted, data] = await Promise.all([extractPaletteFromImage(file), imageFileToDataUrl(file, 1920)]);
-    settings.prefs.customTheme = { ...extracted.colors };
-    settings.prefs.theme = 'custom';
-    settings.prefs.uiBg = { ...settings.prefs.uiBg, custom: data, kind: 'custom' };
-    settings.scheduleSave(80);
+    const extracted = await applyImageBackground(file);
     toast.notify(`已从图片生成配色并设为界面背景（图片${extracted.dark ? '偏暗' : '偏亮'}）`, { kind: 'ok' });
   } catch (err) { toast.notify('图片取色失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); }
   finally { paletteBusy.value = false; }
@@ -77,12 +82,13 @@ function chooseUiBg() { uiBgInput.value?.click(); }
 async function onUiBgFile(e: Event) {
   const input = e.target as HTMLInputElement;
   const file = input.files?.[0]; input.value = '';
-  if (!file) return;
+  if (!file || uiBgBusy.value) return;
+  uiBgBusy.value = true;
   try {
-    const data = await imageFileToDataUrl(file, 1920);
-    settings.updateUiBg({ custom: data, kind: 'custom' });
-    toast.notify('已更新软件界面背景');
+    const extracted = await applyImageBackground(file);
+    toast.notify(`已更新软件界面背景，并同步生成全局配色（图片${extracted.dark ? '偏暗' : '偏亮'}）`, { kind: 'ok' });
   } catch (err) { toast.notify((err instanceof Error ? err.message : String(err)) || '图片处理失败', { kind: 'error' }); }
+  finally { uiBgBusy.value = false; }
 }
 function setUiBgNumber(key: 'dim' | 'opacity' | 'blur' | 'glass', e: Event) { settings.updateUiBg({ [key]: Number((e.target as HTMLInputElement).value) }); }
 function toggleRender(key: 'jsonRender' | 'htmlRender', value: boolean) {
@@ -173,7 +179,7 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
             </button>
           </div>
           <button class="palette-image-upload" type="button" :disabled="paletteBusy" @click="choosePaletteImage">
-            <span><strong>{{ paletteBusy ? '正在取色…' : '从图片自动取色' }}</strong><small>判断图片明暗，生成背景色、面板色、强调色与文字色，并设为软件界面背景（≤12MB）</small></span><span class="mono">上传图片</span>
+            <span><strong>{{ paletteBusy ? '正在取色…' : '从图片自动取色' }}</strong><small>提取图片主色与明暗，同步生成背景色、面板色、强调色和文字色，并设为软件界面背景（≤12MB）</small></span><span class="mono">上传图片</span>
           </button>
           <div v-if="settings.prefs.theme === 'custom'" class="custom-palette v-custom-palette">
             <div class="custom-palette-head"><span class="field-label">自定义色盘</span><button class="btn btn-secondary btn-sm" type="button" @click="resetCustom">恢复默认色盘</button></div>
@@ -187,10 +193,10 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
             <button class="bg-option" :class="{ active: uiBg.kind === 'none' }" type="button" @click="setUiBgKind('none')"><span class="bg-thumb bg-none">□</span><span class="bg-option-name">无背景</span></button>
             <button class="bg-option" :class="{ active: uiBg.kind === 'harbor' }" type="button" @click="setUiBgKind('harbor')"><span class="bg-thumb bg-harbor"></span><span class="bg-option-name">港雾</span></button>
             <button class="bg-option" :class="{ active: uiBg.kind === 'letter' }" type="button" @click="setUiBgKind('letter')"><span class="bg-thumb bg-letter"></span><span class="bg-option-name">信笺</span></button>
-            <button class="bg-option" :class="{ active: uiBg.kind === 'custom' }" type="button" title="上传图片" @click="chooseUiBg"><span class="bg-thumb bg-custom" :style="uiBg.custom ? { backgroundImage: `url(${uiBg.custom})` } : {}">{{ uiBg.custom ? '' : '＋' }}</span><span class="bg-option-name">{{ uiBg.custom ? '更换图片' : '上传图片' }}</span></button>
+            <button class="bg-option" :class="{ active: uiBg.kind === 'custom' }" type="button" title="上传图片并自动同步全局配色" :disabled="uiBgBusy" @click="chooseUiBg"><span class="bg-thumb bg-custom" :style="uiBg.custom ? { backgroundImage: `url(${uiBg.custom})` } : {}">{{ uiBg.custom ? '' : '＋' }}</span><span class="bg-option-name">{{ uiBgBusy ? '取色同步中…' : uiBg.custom ? '更换图片并配色' : '上传图片并配色' }}</span></button>
           </div>
           <div class="v-appearance-bg-controls" data-appearance="bg-controls">
-            <div class="appearance-subtitle">背景与面板层次 · 选择软件界面背景后可调（默认 压暗 58% / 面板不透明度 80% / 背景模糊 0px / 面板毛玻璃 0px）</div>
+            <div class="appearance-subtitle">背景与面板层次 · 更换背景图片会自动重新取色并同步全局配色；下方滑块可继续微调层次（默认 压暗 58% / 面板不透明度 80% / 背景模糊 0px / 面板毛玻璃 0px）</div>
             <div class="setting-row"><label for="ui-bg-dim">压暗 <small class="mono">{{ Math.round(Number(uiBg.dim) * 100) }}%</small></label><input id="ui-bg-dim" type="range" min="0" max="0.85" step="0.02" :value="uiBg.dim" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('dim', $event)" /><output class="mono">{{ Math.round(Number(uiBg.dim) * 100) }}%</output></div>
             <div class="setting-row"><label for="ui-bg-opacity">面板不透明度 <small class="mono">{{ Math.round(Number(uiBg.opacity) * 100) }}%</small></label><input id="ui-bg-opacity" type="range" min="0.55" max="1" step="0.01" :value="uiBg.opacity" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('opacity', $event)" /><output class="mono">{{ Math.round(Number(uiBg.opacity) * 100) }}%</output></div>
             <div class="setting-row"><label for="ui-bg-blur">背景模糊 <small class="mono">{{ Math.round(Number(uiBg.blur)) }}px</small></label><input id="ui-bg-blur" type="range" min="0" max="24" step="1" :value="uiBg.blur" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('blur', $event)" /><output class="mono">{{ Math.round(Number(uiBg.blur)) }}px</output></div>
