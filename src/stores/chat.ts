@@ -37,7 +37,7 @@ export const useChatStore = defineStore('chat', () => {
   const contextData = ref<ContextData | null>(null);
   const contextLoading = ref(false);
   const inspectorOpen = ref(true);
-  const fullscreen = ref(true);
+  const fullscreen = ref(false);
   const backstageOpen = ref(false);
   const backstageTab = ref<'overview' | 'calls' | 'media' | 'automation'>('overview');
   const mobileConvsOpen = ref(false);

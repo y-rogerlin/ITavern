@@ -38,15 +38,16 @@ async function main() {
   });
 
   await step('会话标题使用角色卡名「晴汐」，最新消息仍作为小字预览，消息内不贴新会话占位', async () => {
-    if (!(await page.locator('.v-conv-sidebar').isVisible().catch(() => false))) await page.locator('[data-testid="chat-conv-toggle"]').click();
+    await page.waitForSelector('.v-chat-layout:not(.is-fullscreen) .v-conv-sidebar');
+    assert.equal(await page.locator('#app.is-chat-immersive').count(), 0, 'desktop workspace opens windowed by default');
     await page.waitForSelector('.v-conv-row .v-conv-title'); await waitUntil(async () => (await page.locator('.v-conv-title').innerText()).includes('晴汐'), 7000, 70, 'character-named session');
     assert.equal((await page.locator('.v-conv-title').allInnerTexts()).join('|'), '晴汐'); assert.equal(await page.locator('.v-conv-preview').innerText(), '行，那就不聊聊烦心事了。我这边刚泡了杯茶。');
     const stored = await page.evaluate(async () => (await (await fetch('/api/sessions')).json()).items[0]); assert.equal(stored.title, '晴汐'); assert.match(stored.preview, /泡了杯茶/);
-    if (await page.locator('.v-fullscreen-conv-scrim').isVisible().catch(() => false)) await page.locator('.v-fullscreen-conv-scrim').click({ position: { x: 600, y: 400 } }); await waitUntil(async () => !(await page.locator('.v-conv-sidebar').isVisible().catch(() => false)), 3000, 60, 'session drawer closed');
+    assert.equal(await page.locator('.v-conv-sidebar').isVisible(), true, 'normal conversation sidebar stays docked instead of behaving like a fullscreen drawer');
   });
 
-  await step('退出全屏后左上角为 CSS 字母标识 IT，不含 img 品牌图片；页面没有请求品牌位图', async () => {
-    await page.locator('[data-testid="chat-fullscreen-toggle"]').click(); await page.waitForFunction(() => getComputedStyle(document.querySelector('.topbar')).display !== 'none');
+  await step('正常窗口模式左上角为 CSS 字母标识 IT，不含 img 品牌图片；页面没有请求品牌位图', async () => {
+    await page.waitForSelector('.v-chat-layout:not(.is-fullscreen)'); await page.waitForFunction(() => getComputedStyle(document.querySelector('.topbar')).display !== 'none');
     assert.equal(await page.locator('.brand .brand-mark img').count(), 0); assert.equal(await page.locator('.brand .brand-glyph').innerText(), 'IT'); assert.equal(await page.locator('.brand-name').innerText(), 'ITavern');
     const style = await page.locator('.brand-glyph').evaluate((el) => { const s = getComputedStyle(el); return { display: s.display, color: s.color, bg: s.backgroundImage, w: s.width, h: s.height }; }); assert.ok(['flex', 'inline-flex'].includes(style.display)); assert.equal(style.w, '29px'); assert.ok(style.bg.includes('linear-gradient'));
   });

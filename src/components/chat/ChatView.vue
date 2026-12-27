@@ -67,6 +67,8 @@ async function ensureAutoPalette() {
 
 watch(() => [session.activeId, active.value?.appearance?.kind, active.value?.appearance?.background, active.value?.appearance?.customBg, active.value?.appearance?.custom, active.value?.appearance?.palette?.source, active.value?.appearance?.palette?.key], () => { ensureAutoPalette(); }, { immediate: true });
 watch(() => session.activeId, (id) => { if (id) chat.refreshContext().catch(() => {}); });
+// Fullscreen is an explicit choice for an open conversation; an empty workspace must always keep host navigation.
+watch(active, (current) => { if (!current && chat.fullscreen) chat.fullscreen = false; }, { immediate: true });
 onMounted(() => { if (session.activeId) chat.refreshContext().catch(() => {}); });
 
 async function newConversation() {

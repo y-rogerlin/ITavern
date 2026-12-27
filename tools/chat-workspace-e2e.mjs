@@ -73,8 +73,15 @@ async function main() {
   const page = await context.newPage(); page.setDefaultTimeout(12000);
   page.on('pageerror', (e) => pageErrors.push(String(e))); page.on('console', (m) => { if (m.type() === 'error') consoleErrors.push(m.text()); });
 
-  await step('首次进入经典聊天默认占满视口：宿主顶栏隐藏、无侧栏/上下文栏阻挡、顶栏精简且对话工作区 100dvh', async () => {
+  await step('首次进入经典聊天默认保持正常工作台；显式点击全屏后才占满视口并隐藏宿主顶栏/侧栏', async () => {
     await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.waitForFunction(() => window.__itavern?.app?.loaded === true, null, { timeout: 16000 });
+    await page.waitForSelector('.v-chat-layout:not(.is-fullscreen) .v-conv-sidebar'); await page.waitForSelector('.v-thread-bg.has-bg');
+    assert.equal(await page.locator('#app.is-chat-immersive').count(), 0, 'classic chat must not default to immersive mode');
+    assert.notEqual(await page.locator('.topbar').evaluate((el) => getComputedStyle(el).display), 'none', 'host navigation remains visible on entry');
+    assert.equal(await page.locator('.v-conv-sidebar').isVisible(), true, 'normal conversation sidebar remains available by default');
+    assert.equal((await page.locator('[data-testid="chat-fullscreen-toggle"]').innerText()).trim(), '全屏', 'entry exposes an explicit enter-fullscreen action');
+    await sleep(220); assert.equal(await page.locator('.v-chat-layout.is-fullscreen').count(), 0, 'mode stays windowed without user action');
+    await page.locator('[data-testid="chat-fullscreen-toggle"]').click();
     await page.waitForSelector('.v-chat-layout.is-fullscreen .v-thread'); await page.waitForSelector('.v-thread-bg.has-bg');
     const geo = await page.evaluate(() => {
       const layout = document.querySelector('.v-chat-layout').getBoundingClientRect(), thread = document.querySelector('.v-thread').getBoundingClientRect();
@@ -162,7 +169,7 @@ async function main() {
     const img = block.locator('img'); await img.waitFor({ state: 'visible' }); await waitUntil(async () => img.evaluate((el) => el.complete && el.naturalWidth > 0), 6000, 60, 'inline image decoded'); const src = await img.getAttribute('src'); assert.ok(src?.startsWith('/api/chat/media/') && src.endsWith('/content')); const fetched = await fetch(new URL(src, base)); assert.equal(fetched.status, 200); assert.equal(fetched.headers.get('content-type'), 'image/png'); assert.ok(Buffer.from(await fetched.arrayBuffer()).equals(generatedImage), 'inline image bytes equal upstream output');
     const jobId = await block.getAttribute('data-media-job-id'); const job = (await api(`/api/chat/media?sessionId=${s1.id}`)).items.find((j) => j.id === jobId); assert.equal(job.status, 'ready'); assert.equal(job.kind, 'image'); assert.equal(job.configId, mediaConfigs.image.id); assert.equal(job.model, 'mock-image'); assert.equal(job.prompt, '暮色港口的铜灯，安静的氛围'); assert.equal(job.blockId, await block.getAttribute('data-media-block-id'));
     const storedBlock = (await api(`/api/chat/blocks?sessionId=${s1.id}`)).blocks.find((b) => b.id === job.blockId); assert.equal(storedBlock.targetMessageId, assistantId); assert.equal(storedBlock.slot, 'inline'); assert.equal(storedBlock.anchor, 'end'); assert.equal(storedBlock.ownerType, 'message'); assert.equal((await assistant.innerText()).includes('暮色里，铜灯亮了一下。'), true, 'media block never alters canonical assistant text');
-    await page.reload({ waitUntil: 'domcontentloaded' }); await page.waitForFunction(() => window.__itavern?.app?.loaded === true, null, { timeout: 16000 }); await page.waitForSelector('.v-chat-layout.is-fullscreen'); await waitUntil(async () => (await page.locator(`.v-message[data-message-id="${assistantId}"] [data-testid="message-media-block"][data-media-kind="image"][data-media-status="ready"]`).count()) === 1, 10000, 90, 'inline image restored inside same saved message'); assert.equal(await page.locator('.v-conv-sidebar').count(), 0); assert.equal(await page.locator('#composer-input').inputValue(), ''); assert.equal(await page.locator('[data-testid="chat-media-bindings"]').count(), 0);
+    await page.reload({ waitUntil: 'domcontentloaded' }); await page.waitForFunction(() => window.__itavern?.app?.loaded === true, null, { timeout: 16000 }); await page.waitForSelector('.v-chat-layout:not(.is-fullscreen) .v-thread'); assert.equal(await page.locator('#app.is-chat-immersive').count(), 0, 'reload returns to normal windowed mode, never automatic fullscreen'); await page.locator('[data-testid="chat-fullscreen-toggle"]').click(); await page.waitForSelector('.v-chat-layout.is-fullscreen'); await waitUntil(async () => (await page.locator(`.v-message[data-message-id="${assistantId}"] [data-testid="message-media-block"][data-media-kind="image"][data-media-status="ready"]`).count()) === 1, 10000, 90, 'inline image restored inside same saved message'); assert.equal(await page.locator('.v-conv-sidebar').count(), 0); assert.equal(await page.locator('#composer-input').inputValue(), ''); assert.equal(await page.locator('[data-testid="chat-media-bindings"]').count(), 0);
   });
 
   await step('B 朗读成为助手消息功能：同一消息内先出现语音占位，再原位变为音频播放器；正文、上下文与输入框不变', async () => {
@@ -213,7 +220,18 @@ async function main() {
     await page.locator('#composer-input').fill('这是语音转写的测试文本。不要自动发送'); await waitUntil(async () => (await page.locator('[data-testid="voice-autosend-countdown"]').count()) === 0, 1500, 50, 'editing cancels countdown'); await sleep(3400); assert.equal(upstreamRequests.length, chatBefore, 'editing cancels auto send'); assert.equal(await page.locator('.v-message.role-user').count(), userBefore); assert.equal(await page.locator('#composer-input').inputValue(), '这是语音转写的测试文本。不要自动发送');
     await input.setInputFiles({ name: '确认发送.webm', mimeType: 'audio/webm', buffer: Buffer.from('VOICE-AUTOSEND-CONFIRM') }); await waitUntil(async () => (await page.locator('#composer-input').inputValue()) === '这是语音转写的测试文本。', 8000, 70, 'second transcript replaces draft'); await waitUntil(async () => (await page.locator('[data-testid="voice-autosend-countdown"]').count()) === 1, 1500, 50, 'second countdown visible'); assert.equal(upstreamRequests.length, chatBefore); await waitUntil(async () => upstreamRequests.length === chatBefore + 1, 7000, 80, 'auto-send fired exactly once'); await waitUntil(async () => (await page.locator('.v-message.role-user').allInnerTexts()).some((t) => t.includes('这是语音转写的测试文本。')), 6000, 70, 'sent transcript persisted'); await waitUntil(async () => (await page.locator('.v-message.role-assistant').last().innerText()).includes('铜灯亮了一下'), 8000, 80, 'text reply after auto-send'); await sleep(600);
     assert.equal(upstreamRequests.length, chatBefore + 1); assert.equal(await page.locator('#composer-input').inputValue(), ''); assert.equal(await page.locator('[data-testid="voice-autosend-countdown"]').count(), 0); assert.equal(mediaRequests.length, mediaBefore + 2, 'two uploads each made one STT request only'); assert.ok(mediaRequests.slice(mediaBefore).every((r) => r.kind === 'stt')); assert.equal(await page.locator('.v-message.role-user').count(), userBefore + 1); assert.equal(await page.locator('.v-message.role-assistant').last().locator('[data-testid="message-media-block"]').count(), 0, 'no auto media when both switches are off');
-    assert.deepEqual(pageErrors, []); assert.equal(consoleErrors.filter((e) => !e.includes('favicon')).length, 0, consoleErrors.join('\n'));
+    assert.deepEqual(pageErrors, []);
+  });
+
+  await step('空会话不吞界面：进入全屏后删除最后一个会话，自动退出沉浸并恢复宿主导航、会话栏与引导入口', async () => {
+    if (!(await page.locator('.v-chat-layout.is-fullscreen').count())) { await page.locator('[data-testid="chat-fullscreen-toggle"]').click(); await page.waitForSelector('.v-chat-layout.is-fullscreen'); }
+    const all = (await api('/api/sessions')).items; assert.ok(all.length >= 1); for (const row of all) await api(`/api/sessions/${row.id}`, { method: 'DELETE' });
+    await page.evaluate(() => window.__itavern.app.refresh());
+    await page.waitForSelector('.v-chat-layout:not(.is-fullscreen) .v-thread'); await page.waitForFunction(() => getComputedStyle(document.querySelector('.topbar')).display !== 'none');
+    assert.equal(await page.locator('#app.is-chat-immersive').count(), 0, 'empty workspace must never remain immersive'); assert.equal(await page.locator('.v-conv-sidebar').isVisible(), true, 'normal session sidebar remains visible without sessions'); assert.equal(await page.locator('[data-testid="chat-fullscreen-toggle"]').count(), 0, 'no fullscreen toggle without an active conversation');
+    const bodyText = await page.locator('body').innerText(); for (const label of ['ITavern', '角色库', '导入', '插件']) assert.ok(bodyText.includes(label), `host navigation remains available: ${label}`); assert.ok(bodyText.includes('还没有会话') && bodyText.includes('去角色库'), 'empty guidance remains visible in the windowed workspace');
+    await page.screenshot({ path: path.join(shots, 'v1.2.1-empty-chat-windowed.png') });
+    assert.equal(consoleErrors.filter((e) => !e.includes('favicon')).length, 0, consoleErrors.join('\n')); assert.deepEqual(pageErrors, []);
   });
 }
 
