@@ -8,6 +8,7 @@ import mimetypes
 import os
 import pathlib
 import re
+import socket
 import ssl
 import sys
 import time
@@ -21,6 +22,7 @@ ROOT = pathlib.Path(__file__).resolve().parent.parent
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from server import auth as legacy_auth, upstream
+from backend import native_auth as native_auth_mode
 from backend.database.repo import Repo
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
@@ -66,7 +68,11 @@ class Handler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
 
     def log_message(self, fmt, *args):
-        sys.stdout.write("[itavern] %s %s\n" % (self.address_string(), fmt % args))
+        line = fmt % args
+        gate = getattr(getattr(self, "server", None), "native_auth", None)
+        if gate is not None:
+            line = gate.redact(line)
+        sys.stdout.write("[itavern] %s %s\n" % (self.address_string(), line))
         sys.stdout.flush()
 
     # ---------- plumbing ----------
@@ -314,7 +320,7 @@ class Handler(BaseHTTPRequestHandler):
         return True
 
     def _route_st_compat_put(self, path: str):
-        if not AUTH.guard(self, is_api=True):
+        if not self._guard(is_api=True):
             return
         if not path.startswith(ST_COMPAT_API_PREFIX):
             self._error(404, "api not found")
@@ -337,6 +343,44 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "api not found")
         return True
 
+    # ---------- native-mode gate ----------
+    def _drain_rejected_body(self, limit: int = 1024 * 1024) -> None:
+        # Windows resets a socket closed with unread request bytes, which can hide the 401/404 response.
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except (TypeError, ValueError):
+            return
+        if length <= 0 or length > limit:
+            return
+        remaining = length
+        while remaining > 0:
+            chunk = self.rfile.read(min(65536, remaining))
+            if not chunk:
+                break
+            remaining -= len(chunk)
+
+    def _native_preflight(self, path: str) -> bool:
+        gate = getattr(self.server, "native_auth", None)
+        if gate is None:
+            return True
+        if path == "/api/health":
+            return True
+        if not gate.authorized(self.headers):
+            self._drain_rejected_body()
+            self._error(401, "native authentication required", code="native_auth_required")
+            return False
+        if not path.startswith("/api/"):
+            self._drain_rejected_body()
+            self._error(404, "not found")
+            return False
+        return True
+
+    def _guard(self, is_api: bool = False) -> bool:
+        # In native mode every route has already passed _native_preflight; browser cookies/CSRF do not apply.
+        if getattr(self.server, "native_auth", None) is not None:
+            return True
+        return AUTH.guard(self, is_api=is_api)
+
     # ---------- dispatch ----------
     def do_HEAD(self):
         self.do_GET()
@@ -344,9 +388,16 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         parsed = urlsplit(self.path)
         path = parsed.path
+        if not self._native_preflight(path):
+            return
         try:
             if path == "/api/health":
-                if not AUTH.enabled or AUTH.is_authenticated(self):
+                native_gate = getattr(self.server, "native_auth", None)
+                if native_gate is not None:
+                    health_ok = native_gate.authorized(self.headers)
+                else:
+                    health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
+                if health_ok:
                     self._json(200, {"ok": True, "app": "itavern", "version": "1.5.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
                     self._json(200, {"ok": True, "app": "itavern", "version": "1.5.1", "auth": "required"})
@@ -359,7 +410,7 @@ class Handler(BaseHTTPRequestHandler):
             # serve only integrity-verified static files from an enabled installed extension; settings/API stay gated.
             if path.startswith(ST_COMPAT_ASSET_PREFIX) or path.startswith(ST_THIRD_PARTY_ASSET_PREFIX) or path in ST_VIRTUAL_MODULES:
                 self._serve_st_compat_asset(path); return
-            if not AUTH.guard(self, is_api=path.startswith("/api/")):
+            if not self._guard(is_api=path.startswith("/api/")):
                 return
             if path == "/api/export":
                 raw_flag = parse_qs(parsed.query).get("includeSecrets", ["0"])[0].strip().lower()
@@ -645,7 +696,7 @@ class Handler(BaseHTTPRequestHandler):
             AUTH.handle_login_post(self); return
         if path == "/logout":
             AUTH.handle_logout(self); return
-        if not AUTH.guard(self, is_api=True):
+        if not self._guard(is_api=True):
             return
         if self._route_st_compat_post(path):
             return
@@ -882,7 +933,7 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "api not found")
 
     def _route_patch(self, path: str):
-        if not AUTH.guard(self, is_api=True):
+        if not self._guard(is_api=True):
             return
         if path.startswith(ST_COMPAT_API_PREFIX):
             self._route_st_compat_put(path)
@@ -966,7 +1017,7 @@ class Handler(BaseHTTPRequestHandler):
         self._error(404, "api not found")
 
     def _route_delete(self, path: str):
-        if not AUTH.guard(self, is_api=True):
+        if not self._guard(is_api=True):
             return
         if self._route_st_compat_delete(path):
             return
@@ -1071,18 +1122,26 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         path = urlsplit(self.path).path
+        if not self._native_preflight(path):
+            return
         self._safe(lambda: self._route_post(path))
 
     def do_PATCH(self):
         path = urlsplit(self.path).path
+        if not self._native_preflight(path):
+            return
         self._safe(lambda: self._route_patch(path))
 
     def do_PUT(self):
         path = urlsplit(self.path).path
+        if not self._native_preflight(path):
+            return
         self._safe(lambda: self._route_st_compat_put(path))
 
     def do_DELETE(self):
         path = urlsplit(self.path).path
+        if not self._native_preflight(path):
+            return
         self._safe(lambda: self._route_delete(path))
 
     # ---------- stage SSE bridge ----------
@@ -1336,9 +1395,16 @@ class PluginHTTPServer(ThreadingHTTPServer):
         super().server_close()
 
 
+class PluginHTTPServerV6(PluginHTTPServer):
+    address_family = socket.AF_INET6
+
+
 def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | None = None, data_dir: str | None = None, auth_enabled: bool | None = None,
                   plugins_dir: str | None = None, package_dir: str | None = None, tls_cert: str | None = None, tls_key: str | None = None):
     global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER, SUMMARY_ADAPTER, CHAT_MEDIA, CHAT_ORCHESTRATOR
+    native_gate = native_auth_mode.resolve()
+    if native_gate is not None and not native_auth_mode.is_loopback_bind_host(host):
+        raise native_auth_mode.NativeAuthError("native mode only binds loopback hosts: 127.0.0.1 or ::1")
     if data_dir:
         REPO = Repo(data_dir)
     REPO.init()
@@ -1351,7 +1417,8 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | Non
     if auth_enabled is not None:
         AUTH.enabled = bool(auth_enabled)
     STAGE = None
-    server = PluginHTTPServer((host, port), Handler)
+    server = (PluginHTTPServerV6 if host == "::1" else PluginHTTPServer)((host, port), Handler)
+    server.native_auth = native_gate  # type: ignore[attr-defined]
     server.daemon_threads = True
     cert = tls_cert or os.environ.get("LIN_TAVERN_TLS_CERT") or ""
     key = tls_key or os.environ.get("LIN_TAVERN_TLS_KEY") or ""
