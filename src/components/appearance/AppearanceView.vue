@@ -44,7 +44,7 @@ const customFields = [['accent', '强调色'], ['canvas', '背景色'], ['panel'
 function openTypography() { section.value = 'typography'; }
 function openGlobalAppearance() { section.value = 'appearance'; setScope('global'); }
 function openConversation(s: any) { section.value = 'appearance'; setScope('conversation', s.id); }
-function resetTypography() { settings.prefs.msgSize = 17; settings.prefs.msgLeading = 1.75; settings.scheduleSave(); toast.notify('已恢复默认排印：17px / 1.75'); }
+function resetTypography() { settings.prefs.msgSize = 17; settings.prefs.msgLeading = 1.75; settings.scheduleSave(); toast.notify('已恢复默认字体'); }
 function setTheme(id: string) { settings.setTheme(id); }
 function updateColor(key: 'accent' | 'canvas' | 'panel' | 'text', e: Event) {
   const value = (e.target as HTMLInputElement).value.toUpperCase();
@@ -53,7 +53,7 @@ function updateColor(key: 'accent' | 'canvas' | 'panel' | 'text', e: Event) {
 function resetCustom() {
   settings.prefs.customTheme = { ...DEFAULT_CUSTOM_THEME };
   settings.setTheme('custom');
-  toast.notify('已恢复默认自定义色盘');
+  toast.notify('色盘已重置');
 }
 function choosePaletteImage() { paletteInput.value?.click(); }
 async function applyImageBackground(file: File): Promise<{ dark: boolean }> {
@@ -75,7 +75,7 @@ async function healLegacyBackgroundPalette() {
     settings.prefs.theme = 'custom';
     settings.updateUiBg({ paletteSynced: true });
     settings.apply();
-    toast.notify('已根据已保存的背景图片补齐全局配色');
+    toast.notify('背景配色已同步');
   } catch { /* keep the existing appearance retryable on the next visit */ }
 }
 onMounted(() => { void healLegacyBackgroundPalette(); });
@@ -87,7 +87,7 @@ async function onPaletteFile(e: Event) {
   paletteBusy.value = true;
   try {
     const extracted = await applyImageBackground(file);
-    toast.notify(`已从图片生成配色并设为界面背景（图片${extracted.dark ? '偏暗' : '偏亮'}）`, { kind: 'ok' });
+    toast.notify('背景与配色已更新', { kind: 'ok' });
   } catch (err) { toast.notify('图片取色失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); }
   finally { paletteBusy.value = false; }
 }
@@ -100,7 +100,7 @@ async function onUiBgFile(e: Event) {
   uiBgBusy.value = true;
   try {
     const extracted = await applyImageBackground(file);
-    toast.notify(`已更新软件界面背景，并同步生成全局配色（图片${extracted.dark ? '偏暗' : '偏亮'}）`, { kind: 'ok' });
+    toast.notify('背景与配色已更新', { kind: 'ok' });
   } catch (err) { toast.notify((err instanceof Error ? err.message : String(err)) || '图片处理失败', { kind: 'error' }); }
   finally { uiBgBusy.value = false; }
 }
@@ -155,7 +155,7 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
       <div class="view-heading">
         <h1 class="view-title">外观</h1>
         <span class="view-count">{{ headerSummary }}</span>
-        <span class="view-sub">字体排印 · 全局配色与界面背景 · 单会话背景与自动配色</span>
+        <span class="view-sub">字体 · 配色 · 背景</span>
       </div>
       <div class="view-actions">
         <button v-if="section === 'appearance'" class="btn btn-secondary" type="button" :disabled="scope === 'conversation' && !hasConvOverride" @click="resetAppearance">重置{{ scope === 'global' ? '全局外观' : '会话背景' }}</button>
@@ -173,20 +173,20 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
       </aside>
       <section v-if="section === 'typography'" class="main-pane appearance-main v-appearance-main">
         <div class="appearance-content v-typography-panel">
-          <div class="appearance-section-title">对话阅读排印</div>
+          <div class="appearance-section-title">对话阅读排印<HelpTip text="界面使用 IBM Plex Sans / Noto Sans SC，正文使用 Noto Serif SC。字号和行高仅作用于对话正文，自动保存。" /></div>
           <div class="setting-row"><label for="setting-msg-size">正文字号</label><input id="setting-msg-size" type="range" min="14" max="20" step="1" :value="settings.prefs.msgSize" @input="settings.updatePref('msgSize', Number(($event.target as HTMLInputElement).value))" /><output class="mono">{{ settings.prefs.msgSize }}px</output></div>
           <div class="setting-row"><label for="setting-msg-leading">行高</label><input id="setting-msg-leading" type="range" min="1.5" max="2.1" step="0.05" :value="settings.prefs.msgLeading" @input="settings.updatePref('msgLeading', Number(($event.target as HTMLInputElement).value))" /><output class="mono">{{ Number(settings.prefs.msgLeading).toFixed(2) }}</output></div>
           <div class="type-preview">
             <div class="field-label">阅读预览 · Noto Serif SC</div>
             <div class="message-text">雨从傍晚下到深夜。档案馆只亮着柜台的一盏铜灯，沈知微把一封泛黄的信推到你面前，指尖在邮戳上停了停。<br /><br />“雨停之前，你最好别打开那封信。”</div>
           </div>
-          <div class="settings-hint">界面使用 IBM Plex Sans / Noto Sans SC；消息正文使用 Noto Serif SC；数字与 tokens 使用 IBM Plex Mono。字号与行高只作用于对话正文，修改后即时生效并自动保存。</div>
+
           <div class="settings-actions"><button class="btn btn-secondary btn-sm" type="button" @click="resetTypography">恢复默认（17px / 1.75）</button></div>
         </div>
       </section>
       <section v-else-if="scope === 'global'" class="main-pane appearance-main v-appearance-main">
         <div class="appearance-content">
-          <div class="appearance-section-title">全局配色</div>
+          <div class="appearance-section-title">全局配色<HelpTip text="色盘即时生效并写入本机。图片背景会压缩为 JPEG 保存，上传上限 12MB。" /></div>
           <div class="theme-grid v-theme-grid">
             <button v-for="t in themeCards" :key="t.id" class="theme-card" :class="{ active: settings.prefs.theme === t.id }" type="button" @click="setTheme(t.id)">
               <span class="theme-swatches"><i v-for="c in t.swatches" :key="c" :style="{ background: c }"></i></span>
@@ -194,7 +194,7 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
             </button>
           </div>
           <button class="palette-image-upload" type="button" :disabled="paletteBusy" @click="choosePaletteImage">
-            <span><strong>{{ paletteBusy ? '正在取色…' : '从图片自动取色' }}</strong><small>提取图片主色与明暗，同步生成背景色、面板色、强调色和文字色，并设为软件界面背景（≤12MB）</small></span><span class="mono">上传图片</span>
+            <span><strong>{{ paletteBusy ? '正在取色…' : '从图片自动取色' }}</strong><small>自动配色并设为背景 · ≤12MB</small></span><span class="mono">上传图片</span>
           </button>
           <div v-if="settings.prefs.theme === 'custom'" class="custom-palette v-custom-palette">
             <div class="custom-palette-head"><span class="field-label">自定义色盘</span><button class="btn btn-secondary btn-sm" type="button" @click="resetCustom">恢复默认色盘</button></div>
@@ -211,19 +211,19 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
             <button class="bg-option" :class="{ active: uiBg.kind === 'custom' }" type="button" title="上传图片并自动同步全局配色" :disabled="uiBgBusy" @click="chooseUiBg"><span class="bg-thumb bg-custom" :style="uiBg.custom ? { backgroundImage: `url(${uiBg.custom})` } : {}">{{ uiBg.custom ? '' : '＋' }}</span><span class="bg-option-name">{{ uiBgBusy ? '取色同步中…' : uiBg.custom ? '更换图片并配色' : '上传图片并配色' }}</span></button>
           </div>
           <div class="v-appearance-bg-controls" data-appearance="bg-controls">
-            <div class="appearance-subtitle">背景与面板层次 · 更换背景图片会自动重新取色并同步全局配色；下方滑块可继续微调层次（默认 压暗 58% / 面板不透明度 80% / 背景模糊 0px / 面板毛玻璃 0px）</div>
+            <div class="appearance-subtitle">背景与面板层次<HelpTip text="默认压暗 58%、面板不透明度 80%、模糊和毛玻璃 0px。更换背景图片会重新取色并同步全局配色。" /></div>
             <div class="setting-row"><label for="ui-bg-dim">压暗 <small class="mono">{{ Math.round(Number(uiBg.dim) * 100) }}%</small></label><input id="ui-bg-dim" type="range" min="0" max="0.85" step="0.02" :value="uiBg.dim" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('dim', $event)" /><output class="mono">{{ Math.round(Number(uiBg.dim) * 100) }}%</output></div>
             <div class="setting-row"><label for="ui-bg-opacity">面板不透明度 <small class="mono">{{ Math.round(Number(uiBg.opacity) * 100) }}%</small></label><input id="ui-bg-opacity" type="range" min="0.55" max="1" step="0.01" :value="uiBg.opacity" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('opacity', $event)" /><output class="mono">{{ Math.round(Number(uiBg.opacity) * 100) }}%</output></div>
             <div class="setting-row"><label for="ui-bg-blur">背景模糊 <small class="mono">{{ Math.round(Number(uiBg.blur)) }}px</small></label><input id="ui-bg-blur" type="range" min="0" max="24" step="1" :value="uiBg.blur" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('blur', $event)" /><output class="mono">{{ Math.round(Number(uiBg.blur)) }}px</output></div>
             <div class="setting-row"><label for="ui-bg-glass">面板毛玻璃 <small class="mono">{{ Math.round(Number(uiBg.glass)) }}px</small></label><input id="ui-bg-glass" type="range" min="0" max="24" step="1" :value="uiBg.glass" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('glass', $event)" /><output class="mono">{{ Math.round(Number(uiBg.glass)) }}px</output></div>
           </div>
           <div class="appearance-inline-row">
-            <span class="field-label">消息显示与回复</span>
-            <label class="setting-switch-row compact"><span class="setting-switch-copy"><strong>JSON 渲染</strong><small>只影响显示</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.jsonRender" aria-label="JSON 渲染" @change="toggleRender('jsonRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.jsonRender ? '开' : '关' }}</span></label>
-            <label class="setting-switch-row compact"><span class="setting-switch-copy"><strong>HTML 渲染</strong><small>只影响显示 · 已净化不安全标签</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.htmlRender" aria-label="HTML 渲染" @change="toggleRender('htmlRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.htmlRender ? '开' : '关' }}</span></label>
-            <label class="setting-switch-row compact" data-testid="reply-options-setting"><span class="setting-switch-copy"><strong>回复选项</strong><small>助手回复后自动给 4 个快捷回复 · 仅填入输入框</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.replyOptions" aria-label="回复选项" @change="toggleRender('replyOptions', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.replyOptions ? '开' : '关' }}</span></label>
+            <span class="field-label">消息显示与回复<HelpTip text="HTML 渲染会先净化脚本、事件属性和危险 URL。回复选项开启后，每条最终助手回复会额外调用一次当前对话模型生成 4 条短建议，仅填入输入框。" /></span>
+            <label class="setting-switch-row compact"><span class="setting-switch-copy"><strong>JSON 渲染</strong></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.jsonRender" aria-label="JSON 渲染" @change="toggleRender('jsonRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.jsonRender ? '开' : '关' }}</span></label>
+            <label class="setting-switch-row compact"><span class="setting-switch-copy"><strong>HTML 渲染</strong></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.htmlRender" aria-label="HTML 渲染" @change="toggleRender('htmlRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.htmlRender ? '开' : '关' }}</span></label>
+            <label class="setting-switch-row compact" data-testid="reply-options-setting"><span class="setting-switch-copy"><strong>回复选项</strong><small>回复后生成 · 仅填入</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.replyOptions" aria-label="回复选项" @change="toggleRender('replyOptions', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.replyOptions ? '开' : '关' }}</span></label>
           </div>
-          <div class="read-note">色盘即时生效并自动写入本机 SQLite；图片背景会压缩为 JPEG 保存在设置中。HTML 渲染先净化脚本、事件属性与危险 URL，默认关闭。回复选项开启后会在助手回复完成时额外调用一次当前对话模型，仅生成短回复建议，默认关闭。</div>
+
         </div>
       </section>
       <section v-else class="main-pane appearance-main v-appearance-main">
@@ -246,7 +246,7 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
             <code v-if="convPalette">{{ convPalette.accent }} · {{ convPalette.canvas }} · {{ convPalette.panel }} · {{ convPalette.text }}</code>
             <button v-if="convKind === 'custom'" class="btn btn-secondary btn-sm" type="button" :disabled="convPaletteBusy" @click="chooseConvBg">{{ convPalette ? '更换图片并重新取色' : '重新取色' }}</button>
           </div>
-          <div class="read-note">单会话背景只保存在该会话的 appearance 字段中，即时写入 SQLite；不影响全局界面背景与其他会话。选择上传图片后会自动取色，生成该会话专属的对话框、输入区与强调色配色，并持久化在会话外观中。</div>
+          <div class="read-note">仅作用于当前会话。换图后自动取色。<HelpTip text="背景和专属配色保存在该会话中，不影响全局界面与其他会话。" /></div>
         </div>
         <div v-else class="empty-block tall"><strong>暂无会话</strong><p>导入角色卡和预设并开始对话后，可在这里设置单会话背景。</p></div>
       </section>

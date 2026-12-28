@@ -313,7 +313,7 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
         <div class="v-pl-inner">
         <div class="v-pl-notice" role="note">
           <span class="v-pl-notice-icon" aria-hidden="true">!</span>
-          <p><strong>插件是可选的，核心应用不包含任何插件界面。</strong>插件后端代码会以与本应用相同的权限运行，请仅安装你信任的官方安装包。停用或卸载插件不会删除其业务数据（例如剧情记录），重新安装并启用后可继续使用。</p>
+          <p><strong>原生插件以应用权限运行，请仅安装可信包。</strong>停用或卸载保留业务数据。<HelpTip text="核心应用不包含插件界面。重新安装并启用后，剧情记录等业务数据可继续使用。" /></p>
         </div>
         <div v-if="actionError || plugins.error" class="v-pl-alert" role="alert">
           <span class="v-pl-alert-icon" aria-hidden="true">!</span>
@@ -339,7 +339,7 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             <span class="v-pl-empty-glyph" aria-hidden="true">拼</span>
             <div>
               <strong>{{ plugins.loading && !plugins.loaded ? '正在读取已安装插件…' : '尚未安装任何插件' }}</strong>
-              <p>当前是纯核心工作台，顶栏不会出现「剧情」。请切换到「安装插件」选择官方包，或导入本地安装包。</p>
+              <p>当前仅使用核心功能，可到「安装插件」安装。</p>
             </div>
           </div>
 
@@ -402,7 +402,7 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 
               <div v-if="confirmId === p.id" class="v-pl-confirm" role="alert">
                 <strong>确认卸载「{{ nameOf(p) }}」？</strong>
-                <span>将移除插件文件与界面{{ p.id === 'stage' ? '，顶栏「剧情」随即消失' : '' }}；剧情记录等业务数据会保留。再次点击「确认卸载」继续。</span>
+                <span>将移除插件文件与入口{{ p.id === 'stage' ? '（剧情）' : '' }}，业务数据保留。再次点击确认。</span>
               </div>
             </article>
           </div>
@@ -421,7 +421,7 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             <span class="v-pl-empty-glyph" aria-hidden="true">适</span>
             <div>
               <strong>{{ plugins.stLoading && !plugins.stLoaded ? '正在读取兼容扩展…' : '尚未安装 SillyTavern 兼容扩展' }}</strong>
-              <p>这里只列出已安装的兼容扩展，与原生插件互不影响。当前没有已安装的兼容扩展；请切换到「安装插件」粘贴 GitHub 仓库链接，安装并通过前置检查后即可启用。</p>
+              <p>当前没有已安装的兼容扩展。到「安装插件」粘贴 GitHub 链接。</p>
             </div>
           </div>
 
@@ -526,13 +526,13 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
           </template>
           <template v-else>
             <div class="v-pl-install-intro" data-testid="plugin-install-panel">
-              <strong>安装新插件</strong><p>下方分别为：SillyTavern 兼容扩展链接安装、官方可选原生插件、本地原生安装包。已安装的内容请切换到「已安装」管理。</p>
+              <strong>安装新插件</strong><p>SillyTavern 兼容扩展 · 原生插件 · 本地安装包</p>
             </div>
             <section class="v-pl-section v-st-section v-st-section-install" aria-labelledby="v-pl-st-title">
               <div class="v-pl-sec-head"><div class="v-pl-sec-title"><span class="v-pl-sec-index" aria-hidden="true">01</span><h2 id="v-pl-st-title">安装 SillyTavern 兼容扩展</h2><span class="tag">GitHub</span></div><span class="v-pl-sec-hint">实验性 · 独立沙箱 · 固定提交</span></div>
           <div class="v-pl-notice v-st-notice" role="note">
             <span class="v-pl-notice-icon" aria-hidden="true">!</span>
-            <p><strong>兼容扩展是第三方 JavaScript，与官方原生插件彼此独立。</strong>它们隔离在独立沙箱中运行，无法注入本应用主界面，也无法访问宿主 DOM 或凭据。这里仅支持可静态兼容的 SillyTavern 扩展子集，并非所有 ST 扩展都能运行；仅接受 GitHub 仓库链接，安装时固定到具体提交，不会运行 npm 脚本、安装钩子或子模块。请仅安装你信任的来源。</p>
+            <p><strong>实验性兼容，仅支持部分第三方扩展。</strong>仅从可信 GitHub 仓库安装。<HelpTip text="兼容扩展与原生插件独立，运行在隔离沙箱中，不能直接访问宿主 DOM 或凭据。仅支持可静态兼容的 ST 扩展子集；安装会固定到具体提交，不运行 npm、安装钩子或子模块。" /></p>
           </div>
           <div v-if="stActionError || plugins.stError" class="v-pl-alert v-st-alert" role="alert">
             <span class="v-pl-alert-icon" aria-hidden="true">!</span>
@@ -545,7 +545,7 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
           <form class="v-st-install" @submit.prevent="installSt">
             <div class="v-st-install-copy">
               <strong>从 GitHub 仓库安装</strong>
-              <p>解析仓库快照并执行静态前置检查。存在阻断项时仍会安装但保持停用，安装后会切到「已安装」并列出需解决的兼容问题；可选填分支、标签或提交，留空使用默认分支。</p>
+              <p>锁定提交并做静态检查；有问题会安装但停用。<HelpTip text="分支、标签或提交可选，留空使用默认分支。存在阻断项时仍可安装查看问题，但需解决后才能启用。" /></p>
             </div>
             <div class="v-st-install-row">
               <label class="v-st-field is-url">

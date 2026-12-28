@@ -110,7 +110,7 @@ async function removePrompt() {
 <template>
   <div class="v-config-panel v-presets-panel">
     <div class="v-config-panel-head">
-      <div><h2>预设</h2><p>对话预设有提示词栈；所有类型预设都可定义类型化参数覆盖、自定义参数与自定义请求头，<strong>同名字段永远优先于模型高级设置</strong>，未填写的字段继承模型。</p></div>
+      <div><h2>预设</h2><p>参数与提示词预设。<HelpTip text="对话预设包含提示词栈；所有类型都可覆盖参数、自定义参数与请求头。同名字段优先于模型，未填写的字段继承模型。" /></p></div>
       <button class="btn btn-primary btn-sm" type="button" data-action="preset-add" @click="addOpen = !addOpen">＋ 新建预设</button>
     </div>
     <form v-if="addOpen" class="v-preset-create" data-preset-create @submit.prevent="createNew">
@@ -128,7 +128,7 @@ async function removePrompt() {
           <span class="v-preset-row-main"><strong>{{ p.name }}</strong><small>{{ MODEL_KIND_META[(p.kind || 'chat') as ModelKind]?.label }} · {{ (p.kind || 'chat') === 'chat' ? p.prompts.length + ' 个提示词块' : Object.keys(p.params || {}).length + ' 项参数覆盖' }}</small></span>
           <span v-if="p.isDefault" class="tag accent">默认</span>
         </button>
-        <div v-if="!visible.length" class="empty-inline">该类型还没有预设。可点击「新建预设」，或到导入页导入。</div>
+        <div v-if="!visible.length" class="empty-inline">还没有预设，可新建或导入。</div>
       </aside>
       <section v-if="selected" class="v-preset-editor" data-preset-editor>
         <div class="v-preset-head">
@@ -161,16 +161,16 @@ async function removePrompt() {
             <div class="v-prompt-editor-actions"><button class="btn btn-primary btn-sm" type="button" data-action="prompt-save" @click="savePrompt">保存提示词</button><button class="btn btn-secondary btn-sm btn-delete" type="button" data-action="prompt-delete" @click="removePrompt">删除提示词</button><button class="btn btn-secondary btn-sm" type="button" @click="promptIndex = null">关闭</button></div>
           </div>
         </div>
-        <div v-else class="v-service-preset-note">该预设属于「{{ meta.label }}」类型，没有对话提示词栈；它作为参数覆盖层与对应类型模型组成配置。</div>
-        <div class="v-preset-section-title">类型化参数覆盖 <span class="foot-note">留空＝继承模型高级设置；填写＝覆盖模型值</span></div>
+        <div v-else class="v-service-preset-note">「{{ meta.label }}」预设作为参数覆盖层使用。</div>
+        <div class="v-preset-section-title">类型化参数覆盖<HelpTip text="留空继承模型高级设置；填写则覆盖模型值。" /></div>
         <ModelParamsEditor v-model="draftParams" :kind="kind" override scope="preset" />
         <div class="v-preset-json-grid">
-          <label class="form-row"><span>自定义参数覆盖（JSON 对象）<small>同名键覆盖模型自定义参数；预设优先</small></span><textarea v-model="draftExtraText" class="textarea mono" data-preset-extra rows="6" spellcheck="false"></textarea></label>
-          <label class="form-row"><span>自定义请求头覆盖（JSON 对象）<small>同名头忽略大小写覆盖模型；预设优先</small></span><textarea v-model="draftHeadersText" class="textarea mono" data-preset-headers rows="6" spellcheck="false"></textarea></label>
+          <label class="form-row"><span>自定义参数覆盖（JSON）<HelpTip text="同名键覆盖模型自定义参数；预设优先。" /></span><textarea v-model="draftExtraText" class="textarea mono" data-preset-extra rows="6" spellcheck="false"></textarea></label>
+          <label class="form-row"><span>自定义请求头覆盖（JSON）<HelpTip text="同名请求头忽略大小写覆盖模型；预设优先。" /></span><textarea v-model="draftHeadersText" class="textarea mono" data-preset-headers rows="6" spellcheck="false"></textarea></label>
         </div>
-        <div class="v-preset-save-row"><button class="btn btn-primary btn-sm" type="button" data-action="preset-save-overrides" @click="saveOverrides">保存预设参数与覆盖</button><span class="foot-note">经典对话与新建演出立即使用新值；已开场演出保留开场快照。</span></div>
+        <div class="v-preset-save-row"><button class="btn btn-primary btn-sm" type="button" data-action="preset-save-overrides" @click="saveOverrides">保存预设参数与覆盖</button></div>
       </section>
-      <section v-else class="v-preset-editor empty-inline">还没有预设。导入 SillyTavern 预设或点击「新建预设」创建。</section>
+      <section v-else class="v-preset-editor empty-inline">还没有预设，可导入或新建。</section>
     </div>
   </div>
 </template>

@@ -46,37 +46,33 @@ function onBool(f: ModelField, e: Event) {
 <template>
   <div class="v-param-editor" :data-kind="kind">
     <template v-for="f in fields" :key="f.key">
-      <label v-if="f.type === 'bool'" class="v-param-field v-param-bool" :title="f.hint || ''">
-        <span>{{ f.label }}</span>
+      <label v-if="f.type === 'bool'" class="v-param-field v-param-bool">
+        <span>{{ f.label }}<HelpTip v-if="f.hint" :text="f.hint" /></span>
         <select v-if="override" class="select" :data-param-scope="scope" :data-param-kind="kind" :data-param-key="f.key" :value="boolValue(f)" @change="onBool(f, $event)">
           <option value="">跟随模型高级设置</option><option value="true">开启（覆盖）</option><option value="false">关闭（覆盖）</option>
         </select>
         <input v-else type="checkbox" :data-param-scope="scope" :data-param-kind="kind" :data-param-key="f.key" :checked="raw(f.key) === true" @change="setKey(f.key, ($event.target as HTMLInputElement).checked)" />
-        <small v-if="f.hint">{{ f.hint }}</small>
       </label>
-      <label v-else-if="f.type === 'select'" class="v-param-field" :title="f.hint || ''">
-        <span>{{ f.label }}</span>
+      <label v-else-if="f.type === 'select'" class="v-param-field">
+        <span>{{ f.label }}<HelpTip v-if="f.hint" :text="f.hint" /></span>
         <select class="select" :data-param-scope="scope" :data-param-kind="kind" :data-param-key="f.key" :value="textValue(f)" @change="onText(f, $event)">
           <option v-if="override" value="">跟随模型高级设置</option>
           <option v-for="o in f.options" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
-        <small v-if="f.hint">{{ f.hint }}</small>
       </label>
-      <label v-else-if="f.type === 'textarea'" class="v-param-field v-param-wide" :title="f.hint || ''">
-        <span>{{ f.label }}</span>
+      <label v-else-if="f.type === 'textarea'" class="v-param-field v-param-wide">
+        <span>{{ f.label }}<HelpTip v-if="f.hint" :text="f.hint" /></span>
         <textarea class="textarea" rows="2" :data-param-scope="scope" :data-param-kind="kind" :data-param-key="f.key" :placeholder="override ? '留空跟随模型高级设置' : (f.placeholder || '')" :value="textValue(f)" @input="onText(f, $event)"></textarea>
-        <small v-if="f.hint">{{ f.hint }}</small>
       </label>
-      <label v-else class="v-param-field" :title="f.hint || ''">
-        <span>{{ f.label }}</span>
+      <label v-else class="v-param-field">
+        <span>{{ f.label }}<HelpTip v-if="f.hint" :text="f.hint" /></span>
         <input class="input mono" :type="f.type === 'number' ? 'number' : 'text'" :list="f.datalist ? 'params-dl-' + kind + '-' + f.key : undefined" :min="f.min" :max="f.max" :step="f.step" :data-param-scope="scope" :data-param-kind="kind" :data-param-key="f.key" :value="textValue(f)" :placeholder="override ? '跟随模型高级设置' : (f.placeholder || '')" @input="onText(f, $event)" />
         <datalist v-if="f.datalist" :id="'params-dl-' + kind + '-' + f.key"><option v-for="d in f.datalist" :key="d" :value="d"></option></datalist>
-        <small v-if="f.hint">{{ f.hint }}</small>
       </label>
     </template>
-    <div v-if="override && !Object.keys(modelValue || {}).length" class="foot-note v-param-inherit-note">当前预设未覆盖任何类型化参数，全部继承模型高级设置。</div>
-    <div v-else-if="override && Object.keys(modelValue || {}).length" class="foot-note v-param-inherit-note">已覆盖：{{ Object.keys(modelValue).join('、') }}（同名字段优先于模型高级设置，其余继承模型）。</div>
-    <div v-else class="foot-note v-param-inherit-note">{{ meta.invokeHint }}</div>
+    <div v-if="override && !Object.keys(modelValue || {}).length" class="foot-note v-param-inherit-note">全部继承模型高级设置。</div>
+    <div v-else-if="override && Object.keys(modelValue || {}).length" class="foot-note v-param-inherit-note">已覆盖：{{ Object.keys(modelValue).join('、') }}<HelpTip text="同名字段优先于模型高级设置，其余继承模型。" /></div>
+    <div v-else class="foot-note v-param-inherit-note">用途与试调用<HelpTip :text="meta.invokeHint" /></div>
   </div>
 </template>
 
@@ -85,11 +81,9 @@ function onBool(f: ModelField, e: Event) {
 .v-param-field { display: flex; flex-direction: column; gap: 3px; min-width: 0; color: var(--text-2); font-size: 10.5px; }
 .v-param-field > span { color: var(--text-3); font-size: 10px; }
 .v-param-field .input, .v-param-field .select { height: 30px; font-size: 11px; }
-.v-param-field small { color: var(--text-3); font-size: 9.3px; line-height: 1.45; }
 .v-param-wide { grid-column: 1 / -1; }
 .v-param-bool { display: grid; grid-template-columns: 1fr auto; align-items: center; gap: 4px 8px; padding: 6px 8px; border: 1px solid var(--line); background: var(--surface-canvas); }
 .v-param-bool > span { color: var(--text-2); font-size: 10.5px; }
 .v-param-bool input { accent-color: var(--accent); width: 15px; height: 15px; }
-.v-param-bool small { grid-column: 1 / -1; }
 .v-param-inherit-note { grid-column: 1 / -1; margin: 0; }
 </style>

@@ -50,7 +50,7 @@ function clearRecordingTimer() { if (recordingTimer) { clearInterval(recordingTi
 function cancelAutoSend(notify = false) {
   if (autoSendTimer) { clearInterval(autoSendTimer); autoSendTimer = null; }
   autoSendCountdown.value = 0; autoSendText.value = '';
-  if (notify) toast.notify('已取消语音自动发送，转写保留在输入框');
+  if (notify) toast.notify('已取消自动发送');
 }
 function insertAtCaret(text: string) {
   const current = chat.composer;
@@ -78,7 +78,7 @@ function appendTranscript(text: string) {
     const snapshot = clean;
     autoSendText.value = snapshot;
     autoSendCountdown.value = 3;
-    toast.notify('语音转写完成，3 秒后自动发送；修改输入即可取消', { kind: 'info', ms: 3300, actionLabel: '取消自动发送', action: () => cancelAutoSend(true) });
+    toast.notify('3 秒后发送 · 编辑即取消', { kind: 'info', ms: 3300, actionLabel: '取消', action: () => cancelAutoSend(true) });
     autoSendTimer = setInterval(() => {
       autoSendCountdown.value -= 1;
       if (autoSendCountdown.value > 0) return;
@@ -89,7 +89,7 @@ function appendTranscript(text: string) {
     return;
   }
   insertAtCaret(clean);
-  toast.notify('转写结果已插入输入框，可编辑后再发送');
+  toast.notify('已转写到输入框');
 }
 watch(() => chat.composer, (value) => {
   if (autoSendTimer && value.trim() !== autoSendText.value.trim()) cancelAutoSend(false);
@@ -135,7 +135,7 @@ function stopMic() {
 async function toggleRecording() {
   if (recording.value) { stopMic(); return; }
   if (!hasSttBinding.value) {
-    toast.notify('请先在对话后台「媒体与自动化」绑定可用的语音转文字模型', { kind: 'error' });
+    toast.notify('请先绑定语音转文字模型', { kind: 'error' });
     void chat.openMediaSettings();
     return;
   }
@@ -185,7 +185,7 @@ async function toggleRecording() {
     recording.value = false;
     micStream.value?.getTracks().forEach((t) => t.stop());
     micStream.value = null;
-    toast.notify('无法访问麦克风，可点击上传已有音频文件', { kind: 'error' });
+    toast.notify('无法访问麦克风，可上传音频', { kind: 'error' });
   }
 }
 function blobToDataUrl(blob: Blob) {
@@ -200,7 +200,7 @@ async function uploadAudio(blob: Blob, mime: string, filename: string, sid?: str
   if (!blob.size) { toast.notify('录音内容为空', { kind: 'error' }); return; }
   if (blob.size > 24 * 1024 * 1024) { toast.notify('录音文件不能超过 24 MB', { kind: 'error' }); return; }
   if (!hasSttBinding.value) {
-    toast.notify('请先在对话后台「媒体与自动化」绑定可用的语音转文字模型', { kind: 'error' });
+    toast.notify('请先绑定语音转文字模型', { kind: 'error' });
     void chat.openMediaSettings();
     return;
   }
@@ -209,14 +209,14 @@ async function uploadAudio(blob: Blob, mime: string, filename: string, sid?: str
     const audioBase64 = await blobToDataUrl(blob);
     const job = await media.submit({ kind: 'stt', audioBase64, mimeType: mime, filename, ...(sid ? { sessionId: sid } : {}) });
     pendingTranscripts.add(job.id);
-    if (!job.sessionId || job.sessionId === session.activeId) toast.notify('语音已提交，正在后台转写');
+    if (!job.sessionId || job.sessionId === session.activeId) toast.notify('正在转写');
   } catch (err) {
     toast.notify('上传录音失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' });
   } finally { uploadingAudio.value = Math.max(0, uploadingAudio.value - 1); }
 }
 function pickAudio() {
   if (!hasSttBinding.value) {
-    toast.notify('请先在对话后台「媒体与自动化」绑定可用的语音转文字模型', { kind: 'error' });
+    toast.notify('请先绑定语音转文字模型', { kind: 'error' });
     void chat.openMediaSettings();
     return;
   }
@@ -269,7 +269,7 @@ onBeforeUnmount(() => {
     </div>
     <div v-if="chat.authorNoteOn" class="v-author-note">
       <label for="author-note-input">作者注</label>
-      <input id="author-note-input" v-model="chat.authorNote" class="input" type="text" placeholder="只影响本轮上下文，不显示为消息；会随上下文估算计入" />
+      <input id="author-note-input" v-model="chat.authorNote" class="input" type="text" placeholder="本轮有效，不计入正文" />
     </div>
     <div v-if="settings.prefs.replyOptions && (replyOptions.loading || replyOptions.options.length || replyOptions.error)" class="v-reply-options" data-testid="reply-options" aria-label="回复选项">
       <span class="v-reply-options-label">回复选项</span>
@@ -289,7 +289,7 @@ onBeforeUnmount(() => {
         v-model="chat.composer"
         class="v-composer-textarea"
         rows="2"
-        placeholder="写下一句，或按住 Shift+Enter 换行…（输入 /画 画面描述 可内嵌生图）"
+        placeholder="输入消息，Shift+Enter 换行" aria-description="输入 /画 加画面描述可在回复内嵌生图"
         spellcheck="false"
         @select="rememberCaret"
         @click="rememberCaret"

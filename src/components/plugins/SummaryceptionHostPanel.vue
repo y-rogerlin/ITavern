@@ -56,7 +56,7 @@ watch(() => props.sessionId, () => { notice.value = ''; refresh(); });
       <div><strong>ITavern 原生摘要</strong><span class="sc-badge">实验性 · 单轮</span></div>
       <button class="btn btn-secondary btn-sm" type="button" :disabled="!!busy" @click="refresh">刷新状态</button>
     </header>
-    <p class="sc-note">这是由 ITavern 主机管理的摘要闭环，不是官方插件内部引擎。下方官方设置面板保持禁用；这里显式绑定独立文字模型后，新的助手回复提交时自动生成一次摘要，并在后续对话中作为标明“不可信历史记忆”的片段注入。需要额外模型费用；不会修改正文或原生记忆库。</p>
+    <p class="sc-note">ITavern 主机托管，需绑定独立文字模型并另付模型费用；官方设置保持禁用。<HelpTip text="这是由 ITavern 主机管理的摘要闭环，不是官方插件内部引擎。显式启用并绑定后，新的助手回复提交时会自动生成一次摘要，并在后续对话中作为标明「不可信历史记忆」的片段注入；不会修改正文或原生记忆库。" /></p>
     <div v-if="error" class="sc-alert" role="alert">{{ error }}</div>
     <p v-if="notice" class="sc-notice" role="status">{{ notice }}</p>
     <div class="sc-form">
@@ -83,7 +83,7 @@ watch(() => props.sessionId, () => { notice.value = ''; refresh(); });
         <div class="sc-session-meta">生成于 {{ session.generatedAt || '—' }} · {{ session.model || '—' }} · {{ session.chars }} 字符 · 来源 {{ session.sourceMessageCount }} 条消息</div>
         <pre class="sc-summary" data-sc-summary>{{ session.summary }}</pre>
       </template>
-      <p v-else class="sc-empty">当前会话尚无摘要。启用并发送新的助手回复，或点击「立即摘要当前会话」。</p>
+      <p v-else class="sc-empty">尚无摘要。启用后发送新的助手回复，或点击「立即摘要当前会话」。</p>
       <p v-if="session.generating" class="sc-working" role="status">当前会话摘要正在生成…</p>
       <p v-if="session.lastError" class="sc-last-error" role="alert">上次摘要失败：{{ session.lastError }}（已保留旧摘要，聊天不受影响）</p>
     </div>

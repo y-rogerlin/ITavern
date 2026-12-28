@@ -146,7 +146,7 @@ defineExpose({ refresh });
           <div>
             <div class="v-chat-bs-eyebrow">CHAT BACKSTAGE · 设置与观测</div>
             <h2>对话后台</h2>
-            <p>{{ char?.name || '空白对话' }} · 模型调用、上下文观测与媒体自动化设置</p>
+            <p>{{ char?.name || '空白对话' }} · 用量与自动化</p>
           </div>
           <div class="v-chat-bs-head-actions">
             <button class="v-chat-bs-icon" type="button" title="刷新" aria-label="刷新后台数据" :disabled="loading" @click="refresh()">↻</button>
@@ -174,7 +174,7 @@ defineExpose({ refresh });
               <div class="v-chat-bs-budget">
                 <div class="v-chat-bs-row"><span>上下文预算占用</span><strong>{{ contextPct }}%</strong></div>
                 <div class="v-chat-bs-meter" role="meter" :aria-valuenow="contextPct" aria-valuemin="0" aria-valuemax="100"><i :style="{ width: contextPct + '%' }"></i></div>
-                <small>按后端实际下发的上下文估算；窗口来源为当前模型预设。聊天暂无独立费用上限；媒体自动化的次数预算与冷却由后端强制生效。</small>
+                <small>按实际下发上下文估算<HelpTip text="窗口来源为当前模型预设。聊天暂无独立费用上限；媒体自动化的次数预算与冷却由后端强制生效。" /></small>
               </div>
             </section>
             <section class="v-chat-bs-card">
@@ -193,8 +193,8 @@ defineExpose({ refresh });
               <div v-if="ctxBlocks.length" class="v-chat-bs-blocks">
                 <div v-for="(b, i) in ctxBlocks.slice(0, 8)" :key="i"><span>{{ b.kind || b.role || 'block' }}</span><strong>{{ b.label || b.name || '上下文片段' }}</strong><small>{{ b.tokens || b.text?.length || 0 }} tokens</small></div>
               </div>
-              <p v-else class="v-chat-bs-empty">尚无上下文快照。打开一个会话或发送一条消息后会显示实际组装结果。</p>
-              <p class="v-chat-bs-note">此处只显示结构和计数，不展示系统提示、角色秘密或完整记忆正文。</p>
+              <p v-else class="v-chat-bs-empty">发送消息后显示实际上下文。</p>
+              <p class="v-chat-bs-note">仅显示结构与计数。</p>
             </section>
           </template>
 
@@ -226,14 +226,14 @@ defineExpose({ refresh });
               <div class="v-bs-media-sub" data-testid="chat-tool-assist-settings">
                 <label class="v-bs-media-check"><input v-model="toolEnabled" type="checkbox" data-testid="chat-tool-assist-toggle" /><span>启用辅助生图规划（可选、默认关闭）</span></label>
                 <label class="v-bs-media-field"><span>规划文本模型</span><select v-model="plannerId" class="select" :disabled="!toolEnabled" data-testid="chat-planner-select"><option :value="null">未选择</option><option v-for="c in mediaStore.planners" :key="c.id" :value="c.id">{{ c.name }}</option></select></label>
-                <p>开启后每轮仅在主回复前最多调用 1 次规划模型；只允许提出一次生图，由宿主校验并异步执行，失败自动降级纯文本。不会自动朗读或转写。</p>
+                <p>每轮最多 1 次规划，只可提议生图。<HelpTip text="规划在主回复前调用，仅允许 image.generate；由宿主校验参数与预算后异步执行，失败自动降级为纯文本。" /></p>
               </div>
               <div class="v-bs-media-sub v-bs-media-auto" data-testid="chat-automation-settings">
                 <strong class="v-bs-media-subtitle">可选自动化 · 默认全部关闭</strong>
-                <label class="v-bs-media-check"><input v-model="autoIllustrate" type="checkbox" data-testid="chat-auto-illustrate" :disabled="!editBindings.image" /><span>自动配图：每个新助手回复生成一张（冷却 {{ mediaStore.automation.autoImageMinIntervalSeconds }} 秒，每会话上限 {{ mediaStore.automation.maxAutoImagesPerSession }} 张）</span></label>
-                <label class="v-bs-media-check"><input v-model="autoNarrate" type="checkbox" data-testid="chat-auto-narrate" :disabled="!editBindings.tts" /><span>自动朗读：每个新助手回复生成语音，不自动播放（每会话上限 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次）</span></label>
-                <label class="v-bs-media-check"><input v-model="voiceAutoSend" type="checkbox" data-testid="chat-voice-auto-send" :disabled="!editBindings.stt" /><span>语音自动发送：转写插入输入框后倒计时 3 秒发送，可取消；编辑输入会取消本次发送</span></label>
-                <p>自动媒体仅由已保存的助手消息异步触发，后端按来源消息去重并强制预算/冷却；不会自动生成文本或修改正文。自动生成的图片与语音会直接嵌入对应回复，语音不会自动播放。</p>
+                <label class="v-bs-media-check"><input v-model="autoIllustrate" type="checkbox" data-testid="chat-auto-illustrate" :disabled="!editBindings.image" /><span>自动配图 <small>冷却 {{ mediaStore.automation.autoImageMinIntervalSeconds }}s · 每会话 {{ mediaStore.automation.maxAutoImagesPerSession }} 张</small></span></label>
+                <label class="v-bs-media-check"><input v-model="autoNarrate" type="checkbox" data-testid="chat-auto-narrate" :disabled="!editBindings.tts" /><span>自动朗读 <small>每会话 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次 · 不自动播放</small></span></label>
+                <label class="v-bs-media-check"><input v-model="voiceAutoSend" type="checkbox" data-testid="chat-voice-auto-send" :disabled="!editBindings.stt" /><span>语音自动发送 <small>3 秒倒计时 · 编辑即取消</small></span></label>
+                <p>仅由新回复异步触发，去重并执行预算。<HelpTip text="自动生成的图片或语音会内嵌到对应回复，不修改正文；语音不会自动播放。" /></p>
               </div>
               <div class="v-bs-media-foot">
                 <span v-if="!mediaStore.options.image.length && !mediaStore.options.tts.length && !mediaStore.options.stt.length">还没有可用的生图、TTS 或 STT 配置，请先到「配置」工作区保存对应模型与预设。</span>
@@ -241,7 +241,7 @@ defineExpose({ refresh });
               </div>
             </section>
             <div class="v-chat-bs-statrow"><span>媒体任务 <strong>{{ mediaJobs.length }}</strong></span><span>已完成 <strong>{{ mediaJobs.filter(j => j.status === 'ready').length }}</strong></span><span>进行中 <strong>{{ mediaJobs.filter(j => ['pending','generating'].includes(j.status)).length }}</strong></span><span>失败 <strong>{{ mediaJobs.filter(j => j.status === 'failed').length }}</strong></span></div>
-            <div v-if="!mediaJobs.length" class="v-chat-bs-empty" data-testid="backstage-media-empty">这个会话还没有媒体任务。在输入框点击麦克风或回形针即可语音输入；在助手消息下点击朗读生成语音；在输入框输入「/画 画面描述」即可内嵌生图。</div>
+            <div v-if="!mediaJobs.length" class="v-chat-bs-empty" data-testid="backstage-media-empty">还没有媒体任务。用输入框的麦克风、回形针或「/画」生成。</div>
             <template v-else><article v-for="job in mediaJobs" :key="job.id" class="v-chat-bs-call" :data-media-kind="job.kind" :data-media-status="job.status" :data-media-job-id="job.id">
               <header><span class="v-chat-bs-call-mode">{{ MEDIA_KINDS[job.kind] || job.kind }}<template v-if="job.automation"> · 自动</template></span><span class="v-chat-bs-call-status" :class="job.status === 'ready' ? 'is-ok' : job.status === 'failed' ? 'is-error' : job.status === 'cancelled' ? 'is-cancelled' : 'is-running'">{{ MEDIA_STATUS[job.status] || job.status }}</span><time>{{ fmtClock(job.createdAt) }}</time></header>
               <strong class="v-chat-bs-call-model">{{ job.model || '未知模型' }}<small v-if="job.configName"> · {{ job.configName }}</small></strong>
@@ -250,18 +250,18 @@ defineExpose({ refresh });
               <div v-if="job.error && job.status !== 'cancelled'" class="v-chat-bs-call-error">{{ job.error }}</div>
               <div class="v-chat-bs-media-actions"><button v-if="['failed','cancelled'].includes(job.status)" type="button" data-action="media-retry" @click="retryMedia(job)">重试</button><button v-if="['pending','generating'].includes(job.status)" type="button" data-action="media-cancel" @click="cancelMedia(job)">取消</button><span v-if="job.status === 'ready' && job.contentUrl">附件只通过登录接口读取，不进入文本上下文</span></div>
             </article></template>
-            <p class="v-chat-bs-note">任务由核心后台 worker 异步执行，失败自动重试至上限；重试/取消只影响该媒体任务，不修改文本消息或重放模型调用。刷新或重启后可恢复待处理任务。生图与朗读结果直接内嵌在对应消息中，角色卡与画廊素材显示在对话流末尾。</p>
+            <p class="v-chat-bs-note">异步执行，不影响正文。<HelpTip text="失败自动重试至上限；重试或取消只影响该任务，不修改文本或重放聊天。刷新或重启后可恢复任务；图片与语音内嵌到消息，角色卡与画廊素材显示在对话流末尾。" /></p>
           </template>
 
           <template v-else>
             <section v-if="mediaStore.tools.enabled || autoEnabled" class="v-chat-bs-card" data-testid="backstage-automation-assisted">
               <h3>{{ autoEnabled ? '媒体自动化' : '辅助规划' }} · 已开启</h3>
-              <dl class="v-chat-bs-kv"><template v-if="mediaStore.tools.enabled"><dt>规划模型</dt><dd>{{ plannerName }}</dd><dt>允许动作</dt><dd>仅 image.generate，由宿主校验参数与预算后异步入队</dd></template><dt>自动配图</dt><dd>{{ mediaStore.automation.autoIllustrate ? '开启 · 每个新回复最多一张，冷却与次数预算生效' : '关闭' }}</dd><dt>自动朗读</dt><dd>{{ mediaStore.automation.autoNarrate ? '开启 · 生成语音附件但不自动播放' : '关闭' }}</dd><dt>语音自动发送</dt><dd>{{ mediaStore.automation.voiceAutoSend ? '开启 · 转写后倒计时3秒，可取消或编辑取消' : '关闭' }}</dd><dt>次数上限</dt><dd>每会话自动配图 {{ mediaStore.automation.maxAutoImagesPerSession }} 张、自动朗读 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次；按来源消息去重</dd><dt>失败策略</dt><dd>自动任务失败或超预算不回滚已保存正文；可在「媒体与自动化」页签中随时关闭</dd></dl>
+              <dl class="v-chat-bs-kv"><template v-if="mediaStore.tools.enabled"><dt>规划模型</dt><dd>{{ plannerName }}</dd><dt>允许动作</dt><dd>仅生图<HelpTip text="只允许 image.generate，由宿主校验参数与预算后异步入队。" /></dd></template><dt>自动配图</dt><dd>{{ mediaStore.automation.autoIllustrate ? '开启' : '关闭' }}</dd><dt>自动朗读</dt><dd>{{ mediaStore.automation.autoNarrate ? '开启' : '关闭' }}</dd><dt>语音自动发送</dt><dd>{{ mediaStore.automation.voiceAutoSend ? '开启' : '关闭' }}</dd><dt>次数上限</dt><dd>配图 {{ mediaStore.automation.maxAutoImagesPerSession }} 张 · 朗读 {{ mediaStore.automation.maxAutoSpeechPerSession }} 次<HelpTip text="按来源消息去重。自动任务失败或超预算不回滚已保存正文；可在「媒体与自动化」中关闭。" /></dd></dl>
               <div class="v-chat-bs-chips"><span v-if="mediaStore.tools.enabled">辅助规划：开启</span><span>自动配图：{{ mediaStore.automation.autoIllustrate ? '开启' : '关闭' }}</span><span>自动朗读：{{ mediaStore.automation.autoNarrate ? '开启' : '关闭' }}</span><span>语音自动发送：{{ mediaStore.automation.voiceAutoSend ? '开启' : '关闭' }}</span><span>本页：状态总览</span></div>
               <div class="v-bs-media-foot v-bs-media-foot-end"><button type="button" class="btn btn-secondary btn-sm" data-action="open-media-settings" @click="tab = 'media'">前往媒体与自动化设置</button></div>
             </section>
             <section v-else class="v-chat-bs-placeholder" data-testid="backstage-automation-placeholder">
-              <span class="v-chat-bs-placeholder-glyph">规</span><h3>自动化策略尚未启用</h3><p>当前只有显式发送一条消息才调用主对话模型。请到「媒体与自动化」页签绑定模型、选择规划文本模型，并按需开启自动配图、自动朗读或语音自动发送；自动化默认全部关闭。</p>
+              <span class="v-chat-bs-placeholder-glyph">规</span><h3>自动化未启用</h3><p>到「媒体与自动化」绑定模型并按需开启。</p>
               <div class="v-chat-bs-chips"><span>当前：纯手动</span><span>本页：状态总览</span><span>无隐藏模型调用</span></div>
               <button type="button" class="btn btn-secondary btn-sm v-bs-media-go" data-action="open-media-settings" @click="tab = 'media'">前往媒体与自动化设置</button>
             </section>

@@ -83,7 +83,7 @@ async function reindex() {
       <div class="view-heading">
         <h1 class="view-title">记忆</h1>
         <span class="view-count mono">{{ catalog.memorySources.length }} 份资料 · {{ totalChunks }} 块 · {{ indexedCount }} 已索引</span>
-        <span class="view-sub">关键词检索与上下文注入分离 · 修改即时保存</span>
+        <span class="view-sub">关键词检索 · 修改即时保存</span>
       </div>
       <div class="view-actions">
         <button class="btn btn-secondary" type="button" @click="openNote">＋ 新建笔记</button>
@@ -94,17 +94,16 @@ async function reindex() {
       <aside class="memory-sidebar v-memory-sidebar">
         <div class="memory-side-head"><div class="side-title">资料库 <span class="side-total mono">{{ catalog.memorySources.length }}</span></div></div>
         <div class="source-list">
-          <div v-if="!catalog.memorySources.length" class="empty-block"><strong>还没有记忆资料</strong><p>点击「新建笔记」写一条可检索资料，或在导入页上传 Markdown / 文本文件。</p></div>
+          <div v-if="!catalog.memorySources.length" class="empty-block"><strong>还没有记忆资料</strong><p>新建笔记，或从导入页上传文本。</p></div>
           <button v-for="s in catalog.memorySources" :key="s.id" class="source-item" :class="{ active: detail?.id === s.id }" type="button" @click="openSource(s.id)">
             <span class="source-top"><span class="source-title">{{ s.name }}</span><span class="source-type">{{ s.type }}</span></span>
             <span class="source-scope">{{ scopeLabel(s.scopeKey) }} · {{ s.chunkCount }} 块</span>
             <span class="status-text" :class="{ warn: s.status !== '已索引' }"><i class="sq" :class="s.status === '已索引' ? 'ok' : 'warn'"></i>{{ s.status }}{{ s.status !== '已索引' && s.progress != null ? ' · ' + s.progress + '%' : '' }}</span>
           </button>
         </div>
-        <div class="sidebar-foot">作用域：当前会话 / 当前角色 / 全局</div>
       </aside>
       <section class="main-pane memory-main v-memory-main">
-        <div class="retrieval-head"><h2 class="pane-title">检索测试</h2><span class="foot-note">会话级检索需要先在左侧对话中打开一个会话；角色与全局按当前会话归属判断。</span></div>
+        <div class="retrieval-head"><h2 class="pane-title">检索测试<HelpTip text="会话级检索需要先打开一个会话；角色与全局资料按当前会话归属判断。" /></h2></div>
         <div class="retrieval-search">
           <div class="search-box wide"><input id="memory-query" v-model="query" type="text" placeholder="例如：钟楼的钟为什么停过？" autocomplete="off" @keydown.enter="runSearch" /></div>
           <button class="btn btn-primary" type="button" :disabled="catalog.memorySearching" @click="runSearch">{{ catalog.memorySearching ? '检索中…' : '检索' }}</button>
@@ -119,13 +118,13 @@ async function reindex() {
         </div>
         <div class="result-summary">
           <span v-if="query.trim()">命中 <strong class="mono">{{ hits.length }}</strong> 条 · Top K {{ settings.memoryCfg.topK }} · 阈值 {{ Number(settings.memoryCfg.threshold).toFixed(2) }}</span>
-          <span v-else>输入问题后开始检索。当前会话：{{ session.activeSession?.title || '未打开' }}</span>
+          <span v-else>当前会话：{{ session.activeSession?.title || '未打开' }}</span>
           <span class="tag mem">关键词评分</span>
         </div>
         <div class="table-wrap v-memory-results">
           <div v-if="!hits.length" class="empty-block tall">
             <strong>{{ catalog.memoryResults.length || query.trim() ? '没有达到阈值的记忆块' : '还没有检索结果' }}</strong>
-            <p>尝试降低阈值、增加 Top K、勾选更多范围，或换一个更贴近资料原文的关键词。</p>
+            <p>试试降低阈值、扩大范围或换个关键词。</p>
           </div>
           <table v-else class="data-table memory-table v-table">
             <thead><tr><th style="width:38px">#</th><th>资料 / 摘录</th><th style="width:66px">块号</th><th style="width:76px">范围</th><th style="width:70px">得分</th></tr></thead>
@@ -169,13 +168,13 @@ async function reindex() {
             <button class="btn btn-secondary btn-sm" type="button" @click="confirmDeleteSource = false">取消</button>
           </div>
         </div>
-        <footer class="drawer-foot"><span class="foot-note">被上下文命中的资料块会注入 chatHistory 前的长期记忆区</span><button class="btn btn-secondary btn-delete" type="button" @click="confirmDeleteSource = true">删除资料</button></footer>
+        <footer class="drawer-foot"><span class="foot-note">命中块会进入长期记忆区<HelpTip text="被上下文命中的资料块会注入 chatHistory 前的长期记忆区。" /></span><button class="btn btn-secondary btn-delete" type="button" @click="confirmDeleteSource = true">删除资料</button></footer>
       </aside>
     </div>
     <div v-if="noteOpen" class="overlay-layer">
       <div class="overlay-scrim" @click="noteOpen = false"></div>
       <aside class="overlay-drawer v-memory-note-drawer" role="dialog" aria-modal="true" aria-label="新建记忆笔记">
-        <header class="overlay-head"><div><div class="overlay-title">新建记忆笔记</div><div class="overlay-sub">保存即按段落切分并建立关键词索引</div></div><button class="icon-btn" type="button" aria-label="关闭新建笔记" @click="noteOpen = false">×</button></header>
+        <header class="overlay-head"><div><div class="overlay-title">新建记忆笔记</div><div class="overlay-sub">保存后自动分段索引</div></div><button class="icon-btn" type="button" aria-label="关闭新建笔记" @click="noteOpen = false">×</button></header>
         <form class="drawer-form" @submit.prevent="submitNote">
           <div class="drawer-body">
             <label class="form-row"><span>资料名称</span><input v-model="noteForm.name" class="input" type="text" maxlength="80" required placeholder="例如：旧港值更簿" /></label>
@@ -185,10 +184,10 @@ async function reindex() {
             </div>
             <label v-if="noteForm.scopeKey === 'character'" class="form-row"><span>归属角色</span><select v-model="noteForm.characterId" class="select"><option value="">选择角色…</option><option v-for="c in catalog.characters" :key="c.id" :value="c.id">{{ c.name }}</option></select></label>
             <label v-if="noteForm.scopeKey === 'chat'" class="form-row"><span>归属会话</span><select v-model="noteForm.sessionId" class="select"><option value="">选择会话…</option><option v-for="s in session.sessions" :key="s.id" :value="s.id">{{ s.title }}</option></select></label>
-            <label class="form-row"><span>内容 <small>约 {{ tokens(noteForm.content).toLocaleString() }} tokens · 每个空行/标记标题分段</small></span><textarea v-model="noteForm.content" class="textarea" rows="12" required placeholder="写入希望角色在相关对话中回忆起的设定、事实或资料…"></textarea></label>
-            <div class="read-note">全局资料需要勾选检索范围「全局」才会命中；角色 / 会话资料按归属自动限定。注入记忆会占用上下文窗口预算。</div>
+            <label class="form-row"><span>内容 <small>约 {{ tokens(noteForm.content).toLocaleString() }} tokens</small><HelpTip text="每个空行或标记标题会作为一个分段。" /></span><textarea v-model="noteForm.content" class="textarea" rows="12" required placeholder="输入希望角色记住的资料…"></textarea></label>
+            <div class="read-note">注入记忆会占用上下文预算。<HelpTip text="全局资料需勾选检索范围「全局」才会命中；角色 / 会话资料按归属自动限定。" /></div>
           </div>
-          <footer class="drawer-foot"><span class="foot-note">无遥测 · 保存到本机 SQLite</span><div class="drawer-foot-actions"><button class="btn btn-secondary" type="button" @click="noteOpen = false">取消</button><button class="btn btn-primary" type="submit">保存并索引</button></div></footer>
+          <footer class="drawer-foot"><span class="foot-note">保存到本机</span><div class="drawer-foot-actions"><button class="btn btn-secondary" type="button" @click="noteOpen = false">取消</button><button class="btn btn-primary" type="submit">保存并索引</button></div></footer>
         </form>
       </aside>
     </div>

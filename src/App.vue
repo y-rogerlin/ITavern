@@ -95,7 +95,7 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
         <button class="cmd-trigger" type="button" title="命令板 Ctrl+K" @click="app.commandOpen = true">
           <span class="v-keycap">⌘</span><span class="cmd-label">命令</span><span class="kbd">Ctrl K</span>
         </button>
-        <button class="connection" :class="{ 'is-on': settings.connected }" type="button" title="当前对话配置 · 点击进入配置工作区" data-topbar-config @click="openConfig('configs')">
+        <button class="connection" :class="{ 'is-on': settings.connected }" type="button" title="当前对话配置 · 点击打开配置" data-topbar-config @click="openConfig('configs')">
           <span class="sq" :class="settings.connected ? 'ok' : 'muted'"></span><span class="conn-label">{{ connectedLabel }}</span>
         </button>
         <button class="icon-btn" type="button" title="设置" aria-label="设置" @click="app.settingsOpen = true; app.settingsTab = 'data'">⚙</button>
@@ -112,7 +112,7 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
         <h1>无法连接 ITavern 后端</h1>
         <p>{{ app.error }}</p>
         <pre>python -m backend.main --port 8765</pre>
-        <p class="foot-note">先运行后端再打开 http://127.0.0.1:8765/；本页面需要真实 SQLite 与规范化 API。</p>
+        <p class="foot-note">启动后端后刷新本页。</p>
         <button class="btn btn-primary" @click="app.load()">重试</button>
       </div>
       <template v-else-if="app.view === 'stage'">

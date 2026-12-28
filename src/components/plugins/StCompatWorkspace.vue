@@ -646,7 +646,7 @@ onBeforeUnmount(() => {
 
     <p class="v-st-note">
       <span class="v-st-note-mark" aria-hidden="true">◇</span>
-      独立沙箱运行，与本应用主界面隔离：这里仅显示已启用且静态兼容的扩展界面，其他 ST 扩展不会出现在此处；每个扩展的设置单独保存。
+      <span>独立沙箱运行；实验性功能，仅显示部分已启用的扩展。<HelpTip text="与本应用主界面隔离：这里仅显示已启用且静态兼容的扩展界面，其他 ST 扩展不会出现在此处；每个扩展的设置单独保存。" /></span>
     </p>
 
     <div v-if="activeError" class="v-st-runtime-error" data-st-runtime-error role="alert">
@@ -672,7 +672,7 @@ onBeforeUnmount(() => {
     <div v-else class="v-st-empty">
       <span class="v-st-empty-glyph" aria-hidden="true">适</span>
       <strong>暂无可显示的兼容扩展</strong>
-      <p>在「插件」中启用通过前置检查的 SillyTavern 兼容扩展后，其界面会在这里以独立沙箱打开。</p>
+      <p>到「插件」启用通过前置检查的兼容扩展。</p>
     </div>
   </div>
 </template>

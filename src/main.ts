@@ -1,6 +1,7 @@
 import { createApp } from 'vue';
 import { createPinia } from 'pinia';
 import App from './App.vue';
+import HelpTip from './components/ui/HelpTip.vue';
 import '../assets/app.css';
 import './styles.css';
 import { useAppStore } from './stores/app';
@@ -13,6 +14,7 @@ import { useImportStore } from './stores/import';
 
 const pinia = createPinia();
 const app = createApp(App).use(pinia);
+app.component('HelpTip', HelpTip);
 app.mount('#app');
 
 // A back/forward-cache restore does not rerun the app boot. Revalidate the server session so an expired or

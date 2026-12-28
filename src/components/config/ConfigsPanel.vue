@@ -113,25 +113,25 @@ function vectorPreview(vec: number[]) { return '[' + vec.slice(0, 8).map((v) => 
 <template>
   <div class="v-config-panel v-configs-panel">
     <div class="v-config-panel-head">
-      <div><h2>配置</h2><p><strong>一个配置 = 一个模型 + 一个同类型预设。</strong>配置本身不保存参数；经典对话每次请求实时解析当前/所属配置，演出在开场时快照合并后的有效参数。预设中的同名字段（类型化参数、自定义参数、请求头）永远优先于模型高级设置。</p></div>
+      <div><h2>配置</h2><p>一个同类型模型 + 一个预设。<HelpTip text="配置不保存参数：对话每次实时解析，演出开场时快照。预设中的同名字段（参数、自定义参数与请求头）优先于模型高级设置。" /></p></div>
     </div>
     <form class="v-config-create" data-config-create @submit.prevent="saveConfig">
-      <div class="v-config-create-title">保存新配置 <span class="foot-note">先选类型，模型与预设只显示该类型</span></div>
+      <div class="v-config-create-title">保存新配置<HelpTip text="模型与预设只显示所选类型。" /></div>
       <div class="v-config-create-grid">
         <label class="form-row"><span>类型</span><select v-model="draft.kind" class="select" data-config-field="kind"><option v-for="k in MODEL_KINDS" :key="k" :value="k">{{ MODEL_KIND_META[k].label }}</option></select></label>
         <label class="form-row"><span>模型 <small>{{ modelsForKind.length }} 个可用</small></span><select v-model="draft.modelId" class="select" data-config-field="modelId"><option value="">未选择模型</option><option v-for="m in modelsForKind" :key="m.id" :value="m.id">{{ m.name }} · {{ m.model }}</option></select></label>
         <label class="form-row"><span>预设 <small>{{ presetsForKind.length }} 个可用</small></span><select v-model="draft.presetId" class="select" data-config-field="presetId"><option value="">未选择预设</option><option v-for="p in presetsForKind" :key="p.id" :value="p.id">{{ p.name }}{{ p.isDefault ? ' · 默认' : '' }}</option></select></label>
         <label class="form-row"><span>配置名称 <small>可留空自动生成</small></span><input v-model="draft.name" class="input" data-config-field="name" maxlength="120" placeholder="例如 深夜写作 · 低温度" /></label>
       </div>
-      <div v-if="!modelsForKind.length || !presetsForKind.length" class="inline-alert"><strong>还缺{{ !modelsForKind.length && !presetsForKind.length ? '模型和预设' : !modelsForKind.length ? '模型' : '预设' }}</strong><p>请先在上方「模型」或「预设」标签添加一个{{ kindLabel(draft.kind) }}；配置只允许同类型的模型与预设组合。</p></div>
-      <div class="v-config-create-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="config-save" :disabled="!modelsForKind.length || !presetsForKind.length">保存配置（模型＋预设）</button><span class="foot-note">相同模型+预设组合唯一；保存后可在对话顶栏、会话或演出路由中选择</span></div>
+      <div v-if="!modelsForKind.length || !presetsForKind.length" class="inline-alert"><strong>还缺{{ !modelsForKind.length && !presetsForKind.length ? '模型和预设' : !modelsForKind.length ? '模型' : '预设' }}</strong><p>请先在上方「模型」或「预设」标签添加一个{{ kindLabel(draft.kind) }}。</p></div>
+      <div class="v-config-create-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="config-save" :disabled="!modelsForKind.length || !presetsForKind.length">保存配置（模型＋预设）</button></div>
     </form>
     <div class="v-kind-tabs compact">
       <button class="v-filter-chip" :class="{ active: filterKind === 'all' }" type="button" data-config-filter="all" @click="filterKind = 'all'">全部 {{ settings.configs.length }}</button>
       <button v-for="k in MODEL_KINDS" :key="k" class="v-filter-chip" :class="{ active: filterKind === k }" type="button" :data-config-filter="k" @click="filterKind = k">{{ MODEL_KIND_META[k].label }} {{ counts[k] }}</button>
     </div>
     <div class="v-config-list">
-      <div v-if="!visible.length" class="empty-inline">还没有已保存配置。选择同类型的模型与预设后点击「保存配置」；对话与演出只通过配置调用模型。</div>
+      <div v-if="!visible.length" class="empty-inline">还没有配置。选择同类型模型与预设后保存。</div>
       <article v-for="c in visible" :key="c.id" class="v-config-card" :class="{ active: c.id === settings.activeConfigId, invalid: !c.valid }" :data-config-id="c.id" :data-config-kind="c.kind">
         <div class="v-config-card-main">
           <div class="v-config-card-title">
@@ -142,7 +142,7 @@ function vectorPreview(vec: number[]) { return '[' + vec.slice(0, 8).map((v) => 
           </div>
           <div class="v-config-card-refs"><span>模型 <strong>{{ c.modelName || '（已删除）' }}</strong><code class="mono">{{ c.modelModel }}</code></span><span>＋</span><span>预设 <strong>{{ c.presetName || '（已删除）' }}</strong></span><span class="mono v-config-id">{{ c.id }}</span></div>
           <div v-if="!c.valid" class="v-config-error" role="alert">{{ c.error || '配置引用的模型或预设不可用' }} <button class="btn btn-secondary btn-sm" type="button" @click="app.configTab = 'configs'">重建同类型配置</button></div>
-          <div v-else class="v-config-effective"><span>有效参数（实时解析）</span><code class="mono">{{ resolvedSummary(c) }}</code><small v-if="c.resolved?.extraParams && Object.keys(c.resolved.extraParams).length">自定义参数：{{ Object.keys(c.resolved.extraParams).join('、') }}</small><small v-if="c.resolved?.extraHeaders && Object.keys(c.resolved.extraHeaders).length">自定义头：{{ Object.keys(c.resolved.extraHeaders).join('、') }}</small></div>
+          <div v-else class="v-config-effective"><span>有效参数</span><code class="mono">{{ resolvedSummary(c) }}</code><small v-if="c.resolved?.extraParams && Object.keys(c.resolved.extraParams).length">自定义参数：{{ Object.keys(c.resolved.extraParams).join('、') }}</small><small v-if="c.resolved?.extraHeaders && Object.keys(c.resolved.extraHeaders).length">自定义头：{{ Object.keys(c.resolved.extraHeaders).join('、') }}</small></div>
           <div v-if="testResults[c.id]" class="v-config-test-result" :data-config-test-result="c.id">{{ testResults[c.id] }}</div>
         </div>
         <div class="v-config-card-actions">
@@ -157,13 +157,13 @@ function vectorPreview(vec: number[]) { return '[' + vec.slice(0, 8).map((v) => 
     </div>
     <section v-if="invokeConfig" class="v-invoke-panel" :data-invoke-kind="invokeConfig.kind" :data-invoke-config="invokeConfig.id">
       <div class="v-invoke-head"><div><strong>试调用 · {{ invokeConfig.name }}</strong><span class="tag">{{ kindLabel(invokeConfig.kind) }}</span><code class="mono">{{ invokeConfig.resolved?.model }}</code></div><button class="btn btn-secondary btn-sm" type="button" @click="app.configInvokeId = null">收起</button></div>
-      <div class="v-invoke-note">请求使用该配置实时解析出的模型、预设覆盖、自定义参数与自定义请求头；试调用不修改任何已保存设置。</div>
-      <div v-if="invokeConfig.kind === 'chat'" class="v-invoke-form"><label class="form-row"><span>测试消息（发送到模型，按预设/模型参数生成）</span><textarea v-model="inv.input" class="textarea" rows="3" data-invoke-field="input"></textarea></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.input.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '调用中…' : '发送试聊' }}</button></div>
-      <div v-else-if="invokeConfig.kind === 'embedding'" class="v-invoke-form"><label class="form-row"><span>输入文本（每行一条，批量嵌入）</span><textarea v-model="inv.input" class="textarea" rows="3" data-invoke-field="input"></textarea></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.input.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '计算中…' : '生成向量' }}</button></div>
+      <div class="v-invoke-note">试调用不会修改已保存设置。<HelpTip text="请求使用该配置实时解析出的模型、预设覆盖、自定义参数与自定义请求头。" /></div>
+      <div v-if="invokeConfig.kind === 'chat'" class="v-invoke-form"><label class="form-row"><span>测试消息<HelpTip text="发送到模型，按预设与模型参数生成。" /></span><textarea v-model="inv.input" class="textarea" rows="3" data-invoke-field="input"></textarea></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.input.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '调用中…' : '发送试聊' }}</button></div>
+      <div v-else-if="invokeConfig.kind === 'embedding'" class="v-invoke-form"><label class="form-row"><span>输入文本<HelpTip text="每行一条，批量嵌入。" /></span><textarea v-model="inv.input" class="textarea" rows="3" data-invoke-field="input"></textarea></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.input.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '计算中…' : '生成向量' }}</button></div>
       <div v-else-if="invokeConfig.kind === 'image'" class="v-invoke-form"><label class="form-row"><span>生图提示词 prompt</span><textarea v-model="inv.prompt" class="textarea" rows="3" data-invoke-field="prompt"></textarea></label><label class="form-row"><span>负向提示词（可选）</span><input v-model="inv.negativePrompt" class="input" data-invoke-field="negativePrompt" /></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.prompt.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '生成中…' : '生成图片' }}</button></div>
       <div v-else-if="invokeConfig.kind === 'rerank'" class="v-invoke-form"><label class="form-row"><span>查询 query</span><input v-model="inv.query" class="input" data-invoke-field="query" /></label><label class="form-row"><span>候选文档（每行一条）</span><textarea v-model="inv.docs" class="textarea" rows="4" data-invoke-field="docs"></textarea></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.query.trim() || !inv.docs.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '重排中…' : '重排序' }}</button></div>
-      <div v-else-if="invokeConfig.kind === 'stt'" class="v-invoke-form"><label class="form-row"><span>音频文件（wav / mp3 / webm / m4a 等，≤24MB）</span><input type="file" accept="audio/*" class="input" data-invoke-field="audio" @change="onAudioFile" /></label><div class="v-invoke-row"><label class="form-row"><span>语言（可选）</span><input v-model="inv.language" class="input" placeholder="zh / en / 留空自动" data-invoke-field="language" /></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !audioPayload" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '识别中…' : '转写' }}</button></div><audio v-if="inv.audioPreview" :src="inv.audioPreview" controls class="v-invoke-player"></audio></div>
-      <div v-else class="v-invoke-form"><label class="form-row"><span>要朗读的文本 input</span><textarea v-model="inv.input" class="textarea" rows="3" data-invoke-field="input"></textarea></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.input.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '合成中…' : '生成语音' }}</button></div>
+      <div v-else-if="invokeConfig.kind === 'stt'" class="v-invoke-form"><label class="form-row"><span>音频文件（≤24MB）<HelpTip text="支持 wav、mp3、webm、m4a 等常见格式。" /></span><input type="file" accept="audio/*" class="input" data-invoke-field="audio" @change="onAudioFile" /></label><div class="v-invoke-row"><label class="form-row"><span>语言（可选）</span><input v-model="inv.language" class="input" placeholder="zh / en / 留空自动" data-invoke-field="language" /></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !audioPayload" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '识别中…' : '转写' }}</button></div><audio v-if="inv.audioPreview" :src="inv.audioPreview" controls class="v-invoke-player"></audio></div>
+      <div v-else class="v-invoke-form"><label class="form-row"><span>朗读文本</span><textarea v-model="inv.input" class="textarea" rows="3" data-invoke-field="input"></textarea></label><button class="btn btn-primary btn-sm" type="button" :disabled="inv.loading || !inv.input.trim()" data-action="invoke-run" @click="runInvoke">{{ inv.loading ? '合成中…' : '生成语音' }}</button></div>
       <div v-if="inv.error" class="v-invoke-error" role="alert" data-invoke-error>{{ inv.error }}</div>
       <div v-if="inv.result" class="v-invoke-result" data-invoke-result>
         <div v-if="invokeConfig.kind === 'chat'" class="v-invoke-chat">{{ inv.text }}</div>

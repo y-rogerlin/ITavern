@@ -134,7 +134,7 @@ async function removeModel(p: Provider) {
 <template>
   <div class="v-config-panel v-models-panel">
     <div class="v-config-panel-head">
-      <div><h2>模型</h2><p>按模型类型管理连接、协议参数与默认高级设置。「测试连接」直接验证当前表单（含未保存修改）。对话会可在顶部直接选择对话模型并可选叠加预设，或改用保存的完整配置；无需为每个会话重复创建配置。</p></div>
+      <div><h2>模型</h2><p>按类型管理连接与默认参数。<HelpTip text="测试连接会验证当前表单，包括未保存修改。对话可在顶部直接选择模型并叠加预设，或使用保存的完整配置。" /></p></div>
       <button class="btn btn-primary btn-sm" type="button" data-action="model-add" @click="openAdd">＋ 添加模型</button>
     </div>
     <div class="v-kind-tabs" role="tablist" aria-label="模型类型">
@@ -142,7 +142,7 @@ async function removeModel(p: Provider) {
         <span class="v-kind-glyph">{{ MODEL_KIND_META[k].glyph }}</span><span><strong>{{ MODEL_KIND_META[k].label }}</strong><small>{{ kindCounts[k] }} 个</small></span>
       </button>
     </div>
-    <div class="v-kind-note"><strong>{{ MODEL_KIND_META[activeKind].label }}</strong> · {{ MODEL_KIND_META[activeKind].note }}</div>
+    <div class="v-kind-note"><strong>{{ MODEL_KIND_META[activeKind].label }}</strong><HelpTip :text="MODEL_KIND_META[activeKind].note" /></div>
 
     <form v-if="addOpen" class="v-model-form" data-model-form="add" @submit.prevent="saveNew">
       <div class="v-model-form-head"><strong>添加{{ MODEL_KIND_META[activeKind].label }}</strong><span class="tag">{{ activeKind }}</span></div>
@@ -151,26 +151,26 @@ async function removeModel(p: Provider) {
       </div>
       <div v-if="addTab === 'basic'" class="v-model-basic">
         <label class="form-row"><span>服务商模板</span><select class="select" data-model-field="template" :value="draft.template" @change="onTemplate"><option v-for="t in templateChoices" :key="t.id" :value="t.id">{{ t.name }} · {{ t.note }}</option></select></label>
-        <label class="form-row"><span>模型名称</span><input v-model="draft.name" class="input" data-model-field="name" required maxlength="80" placeholder="例如 我的 DeepSeek / gpt-image-1" /></label>
-        <label class="form-row"><span>Base URL <small>OpenAI 兼容根地址，通常以 /v1 结尾</small></span><input v-model="draft.baseUrl" class="input mono" data-model-field="baseUrl" required placeholder="https://api.example.com/v1" /></label>
-        <label class="form-row"><span>API Key <small>AES-256-GCM 加密存于本机 SQLite，主密钥独立存放</small></span><input v-model="draft.apiKey" class="input mono" data-model-field="apiKey" autocomplete="off" /></label>
-        <label class="form-row"><span>模型 ID</span><input v-model="draft.model" class="input mono" data-model-field="model" required placeholder="deepseek-chat / text-embedding-3-small / gpt-image-1 / whisper-1 / tts-1" /></label>
+        <label class="form-row"><span>模型名称</span><input v-model="draft.name" class="input" data-model-field="name" required maxlength="80" placeholder="例如 我的 DeepSeek" /></label>
+        <label class="form-row"><span>Base URL<HelpTip text="OpenAI 兼容根地址，通常以 /v1 结尾。" /></span><input v-model="draft.baseUrl" class="input mono" data-model-field="baseUrl" required placeholder="https://api.example.com/v1" /></label>
+        <label class="form-row"><span>API Key <small>本机加密保存</small></span><input v-model="draft.apiKey" class="input mono" data-model-field="apiKey" autocomplete="off" /></label>
+        <label class="form-row"><span>模型 ID</span><input v-model="draft.model" class="input mono" data-model-field="model" required /></label>
         <label class="form-row"><span>超时（秒）</span><input v-model.number="draft.timeout" class="input mono" type="number" min="1" max="3600" data-model-field="timeout" /></label>
-        <label class="form-row"><span>代理地址 <small>仅作用于该模型请求，可留空</small></span><input v-model="draft.proxy" class="input mono" data-model-field="proxy" placeholder="http://127.0.0.1:7890" /></label>
+        <label class="form-row"><span>代理地址 <small>仅用于此模型，可留空</small></span><input v-model="draft.proxy" class="input mono" data-model-field="proxy" placeholder="http://127.0.0.1:7890" /></label>
       </div>
       <div v-else-if="addTab === 'params'" class="v-model-tab-body">
-        <div class="v-priority-banner">这里是该模型的<strong>默认高级设置</strong>，不同模型类型字段不同（{{ MODEL_KIND_META[activeKind].label }}）。预设中显式填写的同名字段永远覆盖模型值。</div>
+        <div class="v-priority-banner"><strong>默认高级设置</strong><HelpTip text="不同模型类型的字段不同。预设中显式填写的同名字段会覆盖这里的值。" /></div>
         <ModelParamsEditor v-model="draftDefaults" :kind="activeKind" scope="model-add" />
       </div>
       <div v-else-if="addTab === 'extra'" class="v-model-tab-body">
-        <label class="form-row"><span>自定义参数（JSON 对象）<small>作为模型默认请求体扩展，例如 top_k / guidance_scale / vendor 专有字段</small></span><textarea v-model="draftExtraText" class="textarea mono" data-model-field="extraParams" rows="7" spellcheck="false"></textarea></label>
-        <div class="v-priority-banner">预设的「自定义参数」按同名键覆盖这里；预设未写的键保留模型值。协议保留字段（model/messages/input 等）由类型化字段控制，不能在此覆盖。</div>
+        <label class="form-row"><span>自定义参数（JSON）<small>默认请求体字段</small></span><textarea v-model="draftExtraText" class="textarea mono" data-model-field="extraParams" rows="7" spellcheck="false"></textarea></label>
+        <div class="v-priority-banner">预设同名键优先。<HelpTip text="预设未写的键保留模型值。model、messages、input 等协议字段由类型化参数控制，不能在此覆盖。" /></div>
       </div>
       <div v-else class="v-model-tab-body">
-        <label class="form-row"><span>自定义请求头（JSON 对象：名称 → 字符串）<small>作为模型默认请求头；例如 X-Custom: value</small></span><textarea v-model="draftHeadersText" class="textarea mono" data-model-field="extraHeaders" rows="7" spellcheck="false"></textarea></label>
-        <div class="v-priority-banner">预设的「自定义请求头」按请求头名称（忽略大小写）覆盖模型值；Authorization 可由预设自定义，Host/Content-Length 等协议头禁止设置。</div>
+        <label class="form-row"><span>自定义请求头（JSON）<small>名称 → 字符串</small></span><textarea v-model="draftHeadersText" class="textarea mono" data-model-field="extraHeaders" rows="7" spellcheck="false"></textarea></label>
+        <div class="v-priority-banner">预设同名请求头优先。<HelpTip text="名称忽略大小写；授权头可由预设自定义；Host、Content-Length 等协议头禁止设置。" /></div>
       </div>
-      <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="model-save-new">保存模型</button><button class="btn btn-secondary btn-sm" type="button" data-action="model-test-new" :disabled="!!testing" @click="testConnection('add')">{{ testing === 'add' ? '测试中…' : '测试连接' }}</button><button class="btn btn-secondary btn-sm" type="button" @click="addOpen = false">取消</button><span v-if="testResult?.target === 'add'" class="v-model-test-result" :class="testResult.ok ? 'is-ok' : 'is-error'" role="status" data-testid="model-test-new-result">{{ testResult.ok ? '✓ ' : '✗ ' }}{{ testResult.message }}</span><span class="foot-note">测试当前基础连接字段，含未保存修改</span></div>
+      <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="submit" data-action="model-save-new">保存模型</button><button class="btn btn-secondary btn-sm" type="button" data-action="model-test-new" :disabled="!!testing" @click="testConnection('add')">{{ testing === 'add' ? '测试中…' : '测试连接' }}</button><button class="btn btn-secondary btn-sm" type="button" @click="addOpen = false">取消</button><span v-if="testResult?.target === 'add'" class="v-model-test-result" :class="testResult.ok ? 'is-ok' : 'is-error'" role="status" data-testid="model-test-new-result">{{ testResult.ok ? '✓ ' : '✗ ' }}{{ testResult.message }}</span><span class="foot-note">仅测试基础连接</span></div>
     </form>
 
     <div class="v-models-layout">
@@ -180,7 +180,7 @@ async function removeModel(p: Provider) {
           <span class="v-model-row-main"><strong>{{ p.name }}</strong><small class="mono">{{ p.model }} · {{ p.baseUrl }}</small></span>
           <span v-if="settings.activeConfig?.modelId === p.id" class="tag accent">当前配置使用</span>
         </button>
-        <div v-if="!models.length" class="empty-inline">还没有{{ MODEL_KIND_META[activeKind].label }}。点击「添加模型」；每种类型的连接与高级参数都不同。</div>
+        <div v-if="!models.length" class="empty-inline">还没有{{ MODEL_KIND_META[activeKind].label }}，点击「添加模型」。</div>
       </aside>
       <section v-if="selected" class="v-model-editor">
         <div class="v-model-editor-head"><div><strong>{{ selected.name }}</strong><span class="tag">{{ MODEL_KIND_META[(selected.kind || 'chat') as ModelKind]?.label || '对话模型' }}</span><small class="mono">{{ selected.model }}</small></div><button class="btn btn-secondary btn-sm btn-delete" type="button" data-action="model-delete" @click="confirmDeleteId = selected.id">删除模型</button></div>
@@ -191,27 +191,27 @@ async function removeModel(p: Provider) {
         <div v-if="editTab === 'basic'" class="v-model-basic">
           <label class="form-row"><span>模型名称</span><input v-model="edit.name" class="input" data-model-edit-field="name" /></label>
           <label class="form-row"><span>Base URL</span><input v-model="edit.baseUrl" class="input mono" data-model-edit-field="baseUrl" /></label>
-          <label class="form-row"><span>API Key <small>AES-256-GCM 加密存储；仅已登录管理员可查看与修改</small></span><input v-model="edit.apiKey" class="input mono" data-model-edit-field="apiKey" autocomplete="off" /></label>
+          <label class="form-row"><span>API Key <small>AES-256-GCM 加密 · 仅管理员可见</small></span><input v-model="edit.apiKey" class="input mono" data-model-edit-field="apiKey" autocomplete="off" /></label>
           <label class="form-row"><span>模型 ID</span><input v-model="edit.model" class="input mono" data-model-edit-field="model" /></label>
           <label class="form-row"><span>超时（秒）</span><input v-model.number="edit.timeout" class="input mono" type="number" min="1" max="3600" data-model-edit-field="timeout" /></label>
           <label class="form-row"><span>代理地址</span><input v-model="edit.proxy" class="input mono" data-model-edit-field="proxy" /></label>
-          <div class="foot-note">当前引用此模型的配置：{{ settings.configs.filter((c) => c.modelId === selected?.id).map((c) => c.name).join('、') || '尚无（到「配置」页保存模型+预设）' }}</div>
+          <div class="foot-note">当前引用此模型的配置：{{ settings.configs.filter((c) => c.modelId === selected?.id).map((c) => c.name).join('、') || '尚无（到「配置」页保存）' }}</div>
         </div>
         <div v-else-if="editTab === 'params'" class="v-model-tab-body">
-          <div class="v-priority-banner">模型高级设置（默认层）。预设里明确填写的同名字段优先，且同一字段在预设中留空时回退到这里。</div>
+          <div class="v-priority-banner">模型默认层。<HelpTip text="预设里明确填写的同名字段优先；预设中留空的字段回退到这里的模型高级设置。" /></div>
           <ModelParamsEditor v-model="editDefaults" :kind="(selected.kind || 'chat') as ModelKind" scope="model-edit" />
         </div>
         <div v-else-if="editTab === 'extra'" class="v-model-tab-body">
           <label class="form-row"><span>自定义参数（模型默认 JSON）</span><textarea v-model="editExtraText" class="textarea mono" data-model-edit-field="extraParams" rows="8" spellcheck="false"></textarea></label>
-          <div class="v-priority-banner">预设自定义参数同名键覆盖这里，其它模型默认键保留。</div>
+          <div class="v-priority-banner">预设同名键优先。<HelpTip text="预设未写的键保留这里的模型默认值。" /></div>
         </div>
         <div v-else class="v-model-tab-body">
           <label class="form-row"><span>自定义请求头（模型默认 JSON）</span><textarea v-model="editHeadersText" class="textarea mono" data-model-edit-field="extraHeaders" rows="8" spellcheck="false"></textarea></label>
-          <div class="v-priority-banner">预设请求头按名称忽略大小写覆盖模型默认头。</div>
+          <div class="v-priority-banner">预设同名请求头优先。<HelpTip text="名称忽略大小写；未写的请求头保留这里的模型默认值。" /></div>
         </div>
-        <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="button" data-action="model-save-edit" @click="saveEdit">保存模型高级设置</button><button class="btn btn-secondary btn-sm" type="button" data-action="model-test-edit" :disabled="!!testing" @click="testConnection('edit')">{{ testing === 'edit' ? '测试中…' : '测试连接' }}</button><span v-if="testResult?.target === 'edit'" class="v-model-test-result" :class="testResult.ok ? 'is-ok' : 'is-error'" role="status" data-testid="model-test-edit-result">{{ testResult.ok ? '✓ ' : '✗ ' }}{{ testResult.message }}</span><span class="foot-note">测试当前基础连接字段，含未保存修改；不会保存或切换当前配置。</span></div>
+        <div class="v-model-form-actions"><button class="btn btn-primary btn-sm" type="button" data-action="model-save-edit" @click="saveEdit">保存模型高级设置</button><button class="btn btn-secondary btn-sm" type="button" data-action="model-test-edit" :disabled="!!testing" @click="testConnection('edit')">{{ testing === 'edit' ? '测试中…' : '测试连接' }}</button><span v-if="testResult?.target === 'edit'" class="v-model-test-result" :class="testResult.ok ? 'is-ok' : 'is-error'" role="status" data-testid="model-test-edit-result">{{ testResult.ok ? '✓ ' : '✗ ' }}{{ testResult.message }}</span><span class="foot-note">仅测试基础连接，不会保存或切换配置</span></div>
       </section>
-      <section v-else class="v-model-editor empty-inline">{{ addOpen ? '' : `还没有${MODEL_KIND_META[activeKind].label}可编辑；点击右上角「添加模型」开始。` }}</section>
+      <section v-else class="v-model-editor empty-inline">{{ addOpen ? '' : `还没有可编辑的${MODEL_KIND_META[activeKind].label}。` }}</section>
     </div>
   </div>
 </template>

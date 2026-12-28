@@ -81,9 +81,8 @@ async function removeCharacter() {
       <div class="view-actions"><button class="btn btn-primary btn-sm" type="button" @click="createNew">＋ 新建角色</button></div>
     </header>
     <div class="toolbar">
-      <div class="search-box"><input id="library-search" v-model="query" type="text" placeholder="搜索名字、作者、简介、标签…" autocomplete="off" /></div>
+      <div class="search-box"><input id="library-search" v-model="query" type="text" placeholder="搜索角色…" autocomplete="off" /></div>
       <div class="filter-tabs"><button class="filter-tab" :class="{ active: filter === '全部' }" type="button" @click="filter = '全部'">全部</button><button class="filter-tab" :class="{ active: filter === '收藏' }" type="button" @click="filter = '收藏'">收藏</button></div>
-      <span class="toolbar-info">数据存于本机 SQLite</span>
     </div>
     <div class="page-body v-library-body">
       <div class="v-library-list">
@@ -92,7 +91,7 @@ async function removeCharacter() {
           <span class="v-char-main"><span class="v-char-name">{{ c.name }}<span v-if="c.version" class="version">{{ c.version }}</span></span><span class="v-char-sub">{{ c.author || '未知作者' }}</span><span class="v-char-preview">{{ c.previewText || '暂无简介' }}</span></span>
           <span class="v-char-side"><span v-if="c.stageActor" class="tag accent">演出角色</span><span v-if="c.favorite" class="v-star">★</span><span v-for="b in c.bookIds" :key="b" class="tag">书</span></span>
         </button>
-        <div v-if="!filtered.length" class="empty-block tall"><strong>{{ catalog.characters.length ? '没有匹配的角色' : '还没有角色' }}</strong><p>{{ catalog.characters.length ? '换个搜索词或清空筛选。' : '从导入页上传角色卡，或新建一个空白角色。' }}</p></div>
+        <div v-if="!filtered.length" class="empty-block tall"><strong>{{ catalog.characters.length ? '没有匹配的角色' : '还没有角色' }}</strong><p>{{ catalog.characters.length ? '换个搜索词或清空筛选。' : '导入角色卡，或新建角色。' }}</p></div>
       </div>
       <div v-if="selected" class="v-library-detail">
         <div class="v-detail-cover"><span class="v-detail-avatar">{{ selected.avatar ? '' : selected.glyph }}<img v-if="selected.avatar" :src="selected.avatar" :alt="selected.name + ' 封面'" /></span><div class="v-detail-heading"><div class="v-detail-name">{{ selected.name }}<span v-if="selected.version" class="version">{{ selected.version }}</span></div><div class="foot-note">{{ selected.author || '未知作者' }}</div><div class="v-detail-actions"><button class="btn btn-primary btn-sm" type="button" @click="startChat">开始对话</button><button class="btn btn-secondary btn-sm" type="button" @click="toggleFavorite(selected)">{{ selected.favorite ? '★ 已收藏' : '☆ 收藏' }}</button></div></div></div>
@@ -105,13 +104,13 @@ async function removeCharacter() {
             <div v-if="selected.tags.length" class="v-tag-row"><span v-for="t in selected.tags" :key="t" class="tag">{{ t }}</span></div>
             <label class="v-read-block" style="display:flex;align-items:flex-start;gap:10px;cursor:pointer">
               <input type="checkbox" data-library="stage-actor" :checked="!!selected.stageActor" style="margin-top:4px;accent-color:var(--accent);width:15px;height:15px" @change="toggleStageActor" />
-              <span><strong style="color:var(--paper);font-weight:600">设为演出角色</strong><br /><small class="foot-note">角色卡不自动等于演出角色。勾选后这张卡才计入一名演出角色；未勾选仍可作为主卡提供开场和世界书，但不会自行参与推进。模型绑定在演出工作区左侧「角色」中单独配置。</small></span>
+              <span><strong style="color:var(--paper);font-weight:600">设为演出角色</strong><br /><small class="foot-note">勾选后参与剧情推进<HelpTip text="未勾选的角色卡仍可作为主卡提供开场和世界书，但不会自行参与推进。模型绑定在演出工作区左侧「角色」中配置。" /></small></span>
             </label>
             <div class="v-form-block v-danger-zone"><button class="btn btn-secondary btn-sm" type="button" @click="confirmDelete = true">删除角色</button><div v-if="confirmDelete" class="v-inline-confirm" role="alert"><span>删除「{{ selected.name }}」以及关联会话、记忆？世界书会保留并解绑。</span><button class="btn btn-danger btn-sm" type="button" @click="removeCharacter">确认删除</button><button class="btn btn-secondary btn-sm" type="button" @click="confirmDelete = false">取消</button></div></div>
           </template>
           <form v-else-if="tab === 'edit'" class="drawer-form v-edit-form" @submit.prevent="save">
             <div class="v-two-col"><label class="form-row"><span>名称</span><input v-model="edit.name" class="input" name="name" required /></label><label class="form-row"><span>作者</span><input v-model="edit.author" class="input" name="author" /></label></div>
-            <div class="v-two-col"><label class="form-row"><span>版本（来自角色卡）</span><input v-model="edit.version" class="input" name="version" placeholder="角色卡未提供则留空" /></label><label class="form-row"><span>标签（逗号分隔）</span><input v-model="edit.tags" class="input" name="tags" /></label></div>
+            <div class="v-two-col"><label class="form-row"><span>版本（来自角色卡）</span><input v-model="edit.version" class="input" name="version" placeholder="可留空" /></label><label class="form-row"><span>标签（逗号分隔）</span><input v-model="edit.tags" class="input" name="tags" /></label></div>
             <label class="form-row"><span>简介</span><textarea v-model="edit.description" class="textarea" rows="5"></textarea></label>
             <div class="v-two-col"><label class="form-row"><span>性格</span><textarea v-model="edit.personality" class="textarea" rows="3"></textarea></label><label class="form-row"><span>场景</span><textarea v-model="edit.scenario" class="textarea" rows="3"></textarea></label></div>
             <label class="form-row"><span>开场白</span><textarea v-model="edit.firstMes" class="textarea" rows="4"></textarea></label>
@@ -121,11 +120,11 @@ async function removeCharacter() {
           <div v-else>
             <div class="field-label">绑定的世界书</div>
             <div v-for="b in linkedBooks" :key="b.id" class="v-row-card"><span><strong>{{ b.name }}</strong><small>{{ b.entries.length }} 条 · {{ b.scopeKey === 'global' ? '全局' : '角色' }}</small></span><button class="btn btn-secondary btn-sm" type="button" @click="openBook(b.id)">打开</button></div>
-            <div v-if="!linkedBooks.length" class="empty-block"><span>这个角色还没有绑定世界书。可到世界书工作区创建，或导入内嵌世界书的角色卡。</span></div>
+            <div v-if="!linkedBooks.length" class="empty-block"><span>尚未绑定世界书</span></div>
           </div>
         </div>
       </div>
-      <div v-else class="v-library-detail empty-block tall"><p>选择左侧角色查看详情。</p></div>
+      <div v-else class="v-library-detail empty-block tall"><p>选择角色查看详情。</p></div>
     </div>
   </section>
 </template>

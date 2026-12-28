@@ -143,7 +143,7 @@ function clearFilter() { filter.value = '全部'; query.value = ''; }
       <div class="view-heading">
         <h1 class="view-title">世界书</h1>
         <span class="view-count mono">{{ catalog.books.length }} 本</span>
-        <span class="view-sub">关键词规则引擎 · 作用域与预算可追溯</span>
+        <span class="view-sub">关键词触发 · 按作用域生效</span>
       </div>
       <div class="view-actions">
         <button class="btn btn-secondary" type="button" @click="newBook">＋ 新建世界书</button>
@@ -153,7 +153,7 @@ function clearFilter() { filter.value = '全部'; query.value = ''; }
     </header>
     <div v-if="!book" class="empty-hero">
       <h2>还没有世界书</h2>
-      <p>可以新建一本世界书，或从 SillyTavern World Info / Lorebook JSON 导入。</p>
+      <p>新建世界书，或导入 Lorebook JSON。</p>
       <div class="empty-hero-actions"><button class="btn btn-primary" type="button" @click="newBook">＋ 新建世界书</button><button class="btn btn-secondary" type="button" @click="app.setView('import')">导入世界书</button></div>
     </div>
     <div v-else class="page-body world-body">
@@ -166,7 +166,7 @@ function clearFilter() { filter.value = '全部'; query.value = ''; }
             <span class="book-item-meta mono">{{ b.entries.length }} 条 · {{ b.entries.filter((e) => e.enabled).length }} 启用</span>
           </button>
         </div>
-        <div class="sidebar-foot">按作用域自动匹配角色 / 人格 / 会话</div>
+        <div class="sidebar-foot">按作用域自动匹配</div>
       </aside>
       <div class="main-pane entry-pane v-entry-pane">
         <div class="book-head">
@@ -189,12 +189,12 @@ function clearFilter() { filter.value = '全部'; query.value = ''; }
         <div class="toolbar inner-toolbar">
           <div class="search-box"><input id="world-search" v-model="query" type="text" placeholder="搜索标题、关键词、内容…" autocomplete="off" /></div>
           <select v-model="filter" class="select small" aria-label="筛选世界书条目"><option v-for="f in ['全部', '已启用', '已停用', '常驻', '关键词']" :key="f" :value="f">{{ f }}</option></select>
-          <span class="toolbar-info">显示 {{ entries.length }} / {{ book.entries.length }} · 关键词匹配扫描最近一条用户消息</span>
+          <span class="toolbar-info">显示 {{ entries.length }} / {{ book.entries.length }}<HelpTip text="关键词按最近一条用户消息匹配，不区分大小写。" /></span>
         </div>
         <div class="table-wrap v-world-table">
           <div v-if="!entries.length" class="empty-block tall">
             <strong>{{ book.entries.length ? '没有符合条件的条目' : '这本世界书还没有条目' }}</strong>
-            <p>{{ book.entries.length ? '换个筛选或清空搜索词。' : '点击「添加条目」写入关键词、内容与插入位置。' }}</p>
+            <p v-if="book.entries.length">换个筛选或清空搜索词。</p>
             <button v-if="book.entries.length" class="btn btn-secondary btn-sm" type="button" @click="clearFilter">清除筛选</button>
             <button v-else class="btn btn-primary btn-sm" type="button" @click="addEntry">＋ 添加条目</button>
           </div>
@@ -204,7 +204,7 @@ function clearFilter() { filter.value = '全部'; query.value = ''; }
               <tr v-for="e in entries" :key="e.id" class="row-clickable" :class="{ selected: editingId === e.id, 'row-disabled': !e.enabled }" @click="openEntry(e)">
                 <td @click.stop><input type="checkbox" :checked="e.enabled" :aria-label="(e.enabled ? '停用 ' : '启用 ') + e.title" @change="toggleEntry(e)" /></td>
                 <td class="mono dim">{{ String(e.order).padStart(2, '0') }}</td>
-                <td><span class="entry-title">{{ e.title }}</span><span v-if="e.isCharacter" class="tag accent" style="margin-left:6px" title="该条目会进入演出角色队列">人物 / 角色</span></td>
+                <td><span class="entry-title">{{ e.title }}</span><span v-if="e.isCharacter" class="tag accent" style="margin-left:6px" title="计入演出角色队列">人物 / 角色</span></td>
                 <td><span class="keywords-cell">{{ (e.keywords || []).join(' · ') || '—' }}</span></td>
                 <td><span class="tag" :class="{ accent: e.strategy === '常驻' }">{{ e.strategy }}</span></td>
                 <td class="dim">{{ e.position || '—' }}</td>
@@ -231,16 +231,16 @@ function clearFilter() { filter.value = '全部'; query.value = ''; }
               <label class="form-row"><span>策略</span><select v-model="form.strategy" class="select"><option value="常驻">常驻</option><option value="关键词">关键词</option><option value="向量化">向量化</option><option value="禁用">禁用</option></select></label>
               <label class="form-row"><span>触发概率 %</span><input v-model.number="form.probability" class="input mono" type="number" min="0" max="100" /></label>
             </div>
-            <label class="form-row"><span>主关键词 <small>逗号分隔；常驻策略不需要</small></span><input v-model="form.keywords" class="input" type="text" placeholder="钟楼, 钟声, 钟" /></label>
+            <label class="form-row"><span>主关键词 <small>逗号分隔 · 常驻可留空</small></span><input v-model="form.keywords" class="input" type="text" placeholder="钟楼, 钟声, 钟" /></label>
             <label class="form-row"><span>内容 <small>≈ {{ tokens(form.content).toLocaleString() }} tokens</small></span><textarea v-model="form.content" class="textarea entry-content" rows="9"></textarea></label>
             <div class="form-pair">
               <label class="form-row"><span>插入顺序</span><input v-model.number="form.order" class="input mono" type="number" /></label>
               <label class="form-row"><span>插入位置</span><select v-model="form.position" class="select"><option v-for="p in allPositions" :key="p" :value="p">{{ p }}</option></select></label>
             </div>
-            <label class="form-row"><span>人物 / 角色字段 <small>标记为人物后，该启用条目会被演出模式识别为一个角色；「自动识别」会检查标题「人物｜…」与内容开头「角色：…」</small></span>
+            <label class="form-row"><span>人物 / 角色字段<HelpTip text="标记为人物后，该启用条目会被演出模式识别为一个角色。「自动识别」检查标题「人物｜…」与内容开头「角色：…」。" /></span>
               <select v-model="form.entityKind" class="select" data-world="entity-kind"><option value="auto">自动识别</option><option value="character">人物 · 角色（计入演出角色）</option><option value="other">其他设定（不计入角色）</option></select>
             </label>
-            <div class="read-note">常驻条目始终触发；关键词条目按最近一条用户消息做大小写不敏感包含匹配。位置区分「角色定义前」进入 worldInfoBefore，其余进入 worldInfoAfter。</div>
+            <div class="read-note">常驻始终触发，关键词按最近一条用户消息匹配。<HelpTip text="关键词为大小写不敏感包含匹配。「角色定义前」进入 worldInfoBefore，其余位置进入 worldInfoAfter。" /></div>
             <div v-if="confirmEntryDelete" class="v-inline-confirm" role="alert">
               <span>确认删除条目「{{ form.title }}」？可从提示中撤销。</span>
               <button class="btn btn-danger btn-sm" type="button" @click="removeEntry">确认删除</button>
@@ -253,13 +253,13 @@ function clearFilter() { filter.value = '全部'; query.value = ''; }
           </footer>
         </form>
         <div v-else class="drawer-body">
-          <div class="section-note">输入一段模拟消息或近期对话。使用当前世界书的启用规则做关键词 / 常驻匹配，不写入真实会话。</div>
+          <div class="section-note">模拟消息测试匹配，不写入会话。</div>
           <label class="form-row"><span>模拟消息</span><textarea v-model="testText" class="textarea" rows="5" placeholder="她抬头看了看潮汐塔的钟楼…"></textarea></label>
-          <div class="test-run-row"><button class="btn btn-secondary" type="button" @click="testRun = true">运行扫描</button><span class="foot-note">只测试当前世界书 · 本地关键词 / 常驻匹配</span></div>
+          <div class="test-run-row"><button class="btn btn-secondary" type="button" @click="testRun = true">运行扫描</button><span class="foot-note">仅测试当前世界书</span></div>
           <div v-if="testRun" class="test-result">
             <div class="test-result-head"><span>命中 {{ testHits.length }} 条 · 约 {{ testTokens.toLocaleString() }} tokens</span><span class="mono">{{ book.entries.length }} 条规则</span></div>
             <div v-for="h in testHits" :key="h.entry.id" class="test-hit"><span class="tag" :class="h.reason === '常驻' ? 'accent' : 'info'">{{ h.reason === '常驻' ? '常驻' : '关键词' }}</span><div class="test-hit-main"><strong>{{ h.entry.title }}</strong><span>{{ h.reason }} · 顺序 {{ h.entry.order }} · {{ tokens(h.entry.content).toLocaleString() }} tok</span></div></div>
-            <div v-if="!testHits.length" class="empty-inline">没有条目命中。可修改关键词或测试文本再试。</div>
+            <div v-if="!testHits.length" class="empty-inline">没有条目命中。</div>
             <div class="test-foot">{{ book.entries.length - testHits.length }} 条未命中或已停用</div>
           </div>
         </div>

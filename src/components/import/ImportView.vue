@@ -66,11 +66,11 @@ function statusClass(status: string) { return status === 'ready' || status === '
       <div class="view-heading">
         <h1 class="view-title">导入</h1>
         <span class="view-count mono">{{ counts.all }} 个文件 · {{ counts.ready }} 就绪 · {{ counts.review }} 待确认 · {{ counts.error }} 错误</span>
-        <span class="view-sub">先核对字段、权限与报告，再进入本地库</span>
+        <span class="view-sub">先核对，再导入</span>
       </div>
       <div class="view-actions">
         <button class="btn btn-secondary" type="button" :disabled="imports.uploading" @click="triggerPicker">{{ imports.uploading ? '解析中…' : '批量导入' }}</button>
-        <button class="btn btn-primary" type="button" :disabled="imports.committing || !imports.selectedReady.length" :title="imports.selectedReady.length ? '把选中的文件写入本机 SQLite' : '先选择可导入项'" @click="commitAll">
+        <button class="btn btn-primary" type="button" :disabled="imports.committing || !imports.selectedReady.length" :title="imports.selectedReady.length ? '写入本机 SQLite' : '先选择可导入项'" @click="commitAll">
           {{ imports.committing ? '正在导入…' : imports.selectedReady.length ? `导入所选 ${imports.selectedReady.length} 项` : '选择可导入项' }}
         </button>
       </div>
@@ -88,7 +88,7 @@ function statusClass(status: string) { return status === 'ready' || status === '
         <div class="table-wrap v-import-table">
           <div v-if="!rows.length" class="empty-block tall">
             <strong>{{ imports.rows.length ? '没有符合条件的文件' : '还没有待导入文件' }}</strong>
-            <p>{{ imports.rows.length ? '换个筛选或搜索词。' : '点击「批量导入」或把角色卡 PNG/JSON、预设、世界书、记忆资料拖到此处，一次解析多个文件。' }}</p>
+            <p>{{ imports.rows.length ? '换个筛选或搜索词。' : '支持角色卡、预设、世界书与记忆资料。' }}</p>
             <button v-if="imports.rows.length" class="btn btn-secondary btn-sm" type="button" @click="clearFilter">清除筛选</button>
             <button v-else class="btn btn-primary btn-sm" type="button" @click="triggerPicker">选择文件</button>
           </div>
@@ -113,7 +113,7 @@ function statusClass(status: string) { return status === 'ready' || status === '
             </tbody>
           </table>
         </div>
-        <div class="import-footerline"><span>{{ imports.rows.length ? `当前队列 ${imports.rows.length} 个文件 · 已选 ${selectedCount} 个` : '还没有导入记录' }}</span><span class="proto-inline">真实解析 · 写入本机 SQLite</span></div>
+        <div class="import-footerline"><span>{{ imports.rows.length ? `${imports.rows.length} 个文件 · 已选 ${selectedCount}` : '还没有导入记录' }}</span></div>
       </div>
       <aside v-if="active" class="detail-drawer import-drawer v-import-drawer" aria-label="导入检查抽屉">
         <header class="drawer-head">
@@ -139,8 +139,8 @@ function statusClass(status: string) { return status === 'ready' || status === '
             </div>
           </div>
           <div v-if="active.status === 'error'" class="inline-alert danger"><strong>解析失败</strong><p>{{ active.summary }}</p></div>
-          <div v-else-if="active.status === 'imported'" class="inline-alert success"><strong>已导入</strong><p>已写入本机 SQLite，可在对应工作区查看。</p></div>
-          <div v-else-if="active.status === 'ready'" class="inline-alert"><strong>可导入</strong><p>核对下方字段映射与报告后，勾选本行并点击右上角「导入所选」。</p></div>
+          <div v-else-if="active.status === 'imported'" class="inline-alert success"><strong>已导入</strong><p>可在对应工作区查看。</p></div>
+          <div v-else-if="active.status === 'ready'" class="inline-alert"><strong>可导入</strong><p>核对字段映射后勾选导入。</p></div>
           <div v-if="active.previewText" class="import-text-preview"><div class="field-label">{{ active.previewLabel || '文字预览' }}</div><p class="v-prewrap">{{ active.previewText }}</p></div>
           <div class="info-grid">
             <div><span>载体 / 格式</span><strong>{{ active.format || '—' }}</strong></div>
@@ -150,11 +150,11 @@ function statusClass(status: string) { return status === 'ready' || status === '
             <div><span>字段保真</span><strong class="mono">{{ active.fields || '—' }}</strong></div>
             <div><span>自动映射</span><strong class="mono">{{ active.mapped ?? 0 }} 项</strong></div>
           </div>
-          <div class="read-note">文件由本机后端真实解析；提交后写入 SQLite，原始文件保存在 data/uploads。</div>
+          <div class="read-note">本机解析；原始文件保存在 data/uploads。</div>
         </div>
         <div v-else-if="imports.activeTab === 'mapping'" class="drawer-body template-wide">
           <template v-if="mapRows(active).length">
-            <div class="section-note">源字段 → 内部规范化模型。未知字段永远不会被丢弃。</div>
+            <div class="section-note">未知字段会原样保留。</div>
             <div class="map-table">
               <div class="map-head"><span>源字段</span><span>目标字段</span><span>处理</span></div>
               <div v-for="(m, i) in mapRows(active)" :key="i" class="map-row"><code>{{ m[0] }}</code><span>{{ m[1] }}</span><span class="tag" :class="treatmentClass(String(m[2]))">{{ m[2] }}</span></div>
@@ -164,7 +164,7 @@ function statusClass(status: string) { return status === 'ready' || status === '
           <div v-else class="empty-block"><p>此文件没有可用的字段映射。</p></div>
         </div>
         <div v-else-if="imports.activeTab === 'permissions'" class="drawer-body">
-          <div class="inline-alert"><strong>当前版本不执行导入的可执行扩展</strong><p>JS 扩展与正则脚本会保留原文并记录来源；不会自动在浏览器或后端执行。扩展沙盒与逐项授权留待后续迭代。</p></div>
+          <div class="inline-alert"><strong>当前版本不执行导入的可执行扩展</strong><p>JS 扩展与正则脚本会保留原文并记录来源；不会自动在浏览器或后端执行。</p></div>
         </div>
         <div v-else class="drawer-body">
           <div class="stat-grid two">
@@ -179,7 +179,7 @@ function statusClass(status: string) { return status === 'ready' || status === '
             <p v-else>没有待处理项。</p>
           </div>
           <div v-if="active.unknown" class="unknown-fields"><div class="field-label">未知字段</div><code v-for="(n, i) in (active.unknownNames?.length ? active.unknownNames : Array.from({ length: Math.min(Number(active.unknown) || 0, 24) }, (_, j) => 'unknown_field_' + (j + 1)))" :key="i">{{ n }}</code></div>
-          <div class="read-note">报告来自本机后端真实解析；原始文件已保存在 data/uploads，未知字段保留在角色来源 JSON 中。</div>
+          <div class="read-note">原始文件与未知字段均已保留<HelpTip text="报告来自本机后端解析；原始文件已保存在 data/uploads，未知字段保留在角色来源 JSON 中。" /></div>
         </div>
         <footer class="drawer-foot">
           <span class="foot-note">{{ active.status === 'imported' ? '已完成 · 已写入本机 SQLite' : active.status === 'error' ? '错误文件不会入库；修正后可重新添加' : active.selected ? '已包含在本次导入' : '未选中' }}</span>
@@ -188,7 +188,7 @@ function statusClass(status: string) { return status === 'ready' || status === '
         </footer>
       </aside>
     </div>
-    <div class="import-drop-overlay" :class="{ visible: dragging }" aria-hidden="true"><strong>松开即可批量导入</strong><span>角色卡、预设、世界书、记忆资料或扩展文件，多个文件一次解析</span></div>
+    <div class="import-drop-overlay" :class="{ visible: dragging }" aria-hidden="true"><strong>松开即可批量导入</strong><span>角色卡 · 预设 · 世界书 · 记忆资料 · 扩展</span></div>
     <input ref="fileInput" class="v-file-input" type="file" multiple accept=".png,.json,.charx,.zip,.txt,.md,.markdown,.js" hidden @change="onFiles" />
   </div>
 </template>
