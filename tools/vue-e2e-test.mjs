@@ -574,11 +574,14 @@ async function main() {
   await step('配置工作区：设置不再保留模型界面；六类模型添加界面顶部横向切换、各自高级参数、自定义参数与请求头', async () => {
     await page.locator('.topbar .icon-btn[title="设置"]').click(); await page.waitForSelector('.v-settings-drawer');
     assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'data');
-    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份', '账号安全']);
+    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['功能开关', '数据备份', '账号安全']);
     const drawerText = await page.locator('.v-settings-drawer').innerText();
     assert.equal(drawerText.includes('默认采样参数') || drawerText.includes('模型提供商 · ') || drawerText.includes('还没有模型提供商'), false, 'settings drawer keeps no model management UI');
-    assert.ok(drawerText.includes('数据与备份'));
+    assert.ok(drawerText.includes('消息显示与回复') && drawerText.includes('JSON 渲染') && drawerText.includes('HTML 渲染') && drawerText.includes('回复选项'), 'feature switches are the first settings tab');
+    assert.equal(await page.locator('.v-settings-drawer [data-testid="feature-switches"] input[role="switch"]').count(), 3);
     assert.equal(await page.locator('.v-settings-drawer #setting-msg-size').count(), 0);
+    await page.locator('.v-settings-drawer .settings-tab', { hasText: '数据备份' }).click(); await sleep(100);
+    assert.ok((await page.locator('.v-settings-drawer').innerText()).includes('数据与备份'));
     assert.equal(await page.locator('[data-action="settings-go-models"]').count(), 1);
     await page.locator('.v-settings-drawer .overlay-foot button', { hasText: '关闭' }).click(); await page.waitForFunction(() => !window.__itavern.app.settingsOpen);
     await goTab('config'); await page.waitForSelector('.v-config-view');
@@ -760,13 +763,19 @@ async function main() {
     await page.screenshot({ path: path.join(shots, 'vue-e2e-chat-send.png') });
   });
 
-  await step('回复选项：与渲染开关同区且默认关闭；开启后真实模型自动给四个紧凑选项，点击只填入输入框不发送，可换一批', async () => {
+  await step('设置「功能开关」：三个开关与外观分离且默认关闭；开启回复选项后真实模型自动给四个紧凑选项，点击只填入输入框不发送，可换一批', async () => {
     await goTab('chat'); await page.waitForSelector('#composer-input');
     assert.equal(await page.locator('[data-testid="reply-options"]').count(), 0, 'default off: no suggestions strip or options call');
-    await goTab('appearance'); await page.locator('[data-appearance-section="global"]').click(); const optionLabel = page.locator('[data-testid="reply-options-setting"]'); await optionLabel.waitFor(); const toggle = optionLabel.locator('input[role="switch"]'); await toggle.waitFor({ state: 'attached' });
+    await page.locator('.topbar .icon-btn[title="设置"]').click(); const settingsDrawer = page.locator('.v-settings-drawer'); await settingsDrawer.waitFor({ state: 'visible' });
+    const optionLabel = page.locator('[data-testid="reply-options-setting"]'); await optionLabel.waitFor(); const toggle = optionLabel.locator('input[role="switch"]'); await toggle.waitFor({ state: 'attached' });
     assert.equal(await toggle.isChecked(), false); const renderGroup = await page.locator('[data-testid="reply-options-setting"]').evaluate((el) => { const box = el.parentElement; return { text: box.innerText, switches: box.querySelectorAll('input[role="switch"]').length }; });
     assert.equal(renderGroup.switches, 3); assert.ok(renderGroup.text.includes('JSON 渲染') && renderGroup.text.includes('HTML 渲染') && renderGroup.text.includes('回复选项'));
+    assert.equal(await settingsDrawer.locator('[data-testid="settings-features"] .help-tip-btn').count(), 1, 'render/reply help lives with the moved switches');
     const beforeEnable = lastUpstream.length; await optionLabel.click(); await page.waitForFunction(() => window.__itavern.settings.prefs.replyOptions === true); await waitUntil(async () => (await api('/api/settings')).settings.replyOptions === true, 5000, 80, 'replyOptions preference saved alongside render prefs');
+    await page.keyboard.press('Escape'); await settingsDrawer.waitFor({ state: 'detached' });
+    await goTab('appearance'); await page.locator('[data-appearance-section="global"]').click(); const appearanceText = await page.locator('.v-appearance-view').innerText();
+    assert.equal(await page.locator('.v-appearance-view input[role="switch"]').count(), 0, 'appearance keeps no feature switches');
+    assert.ok(!appearanceText.includes('JSON 渲染') && !appearanceText.includes('HTML 渲染') && !appearanceText.includes('回复选项') && !appearanceText.includes('消息显示与回复'), 'appearance keeps only visual settings');
     await goTab('chat'); await page.waitForSelector('[data-testid="reply-option-0"]', { timeout: 8000 });
     const shown = await page.locator('.v-reply-option').allInnerTexts(); assert.deepEqual(shown, ['先听听窗外雨声', '问她铜灯上的刻字', '把门掩好再靠近些', '笑着递过手中的伞']);
     const layout = await page.evaluate(() => { const bar = document.querySelector('[data-testid="reply-options"]'), inner = document.querySelector('.v-composer-inner'), btns = Array.from(document.querySelectorAll('.v-reply-option')); return { barBottom: bar.getBoundingClientRect().bottom, innerTop: inner.getBoundingClientRect().top, barH: inner ? bar.getBoundingClientRect().height : 0, heights: btns.map((b) => b.getBoundingClientRect().height), widths: btns.map((b) => b.getBoundingClientRect().width) }; });
@@ -777,7 +786,9 @@ async function main() {
     assert.equal(await page.locator('#composer-input').inputValue(), ''); await page.locator('[data-testid="reply-option-1"]').click();
     await page.waitForFunction(() => window.__itavern.chat.composer === '问她铜灯上的刻字' && document.activeElement?.id === 'composer-input');
     assert.equal(await page.locator('#composer-input').inputValue(), '问她铜灯上的刻字'); assert.equal(await page.locator('[data-testid="reply-options"]').count(), 0, 'picking folds suggestions'); assert.equal(await page.locator('.v-message').count(), countBefore, 'picking never sends a message'); assert.equal(await page.evaluate(() => window.__itavern.app.view), 'chat');
-    await goTab('appearance'); await page.locator('[data-appearance-section="global"]').click(); await page.locator('[data-testid="reply-options-setting"]').click(); await page.waitForFunction(() => window.__itavern.settings.prefs.replyOptions === false); await waitUntil(async () => (await api('/api/settings')).settings.replyOptions === false, 5000, 80, 'replyOptions disabled saved');
+    await page.locator('.topbar .icon-btn[title="设置"]').click(); await settingsDrawer.waitFor({ state: 'visible' }); const reopenOption = page.locator('[data-testid="reply-options-setting"]'); await reopenOption.waitFor({ state: 'visible' }); assert.equal(await reopenOption.locator('input[role="switch"]').isChecked(), true, 'reopened settings shows the saved enabled state');
+    await reopenOption.click(); await page.waitForFunction(() => window.__itavern.settings.prefs.replyOptions === false); await waitUntil(async () => (await api('/api/settings')).settings.replyOptions === false, 5000, 80, 'replyOptions disabled saved');
+    await page.keyboard.press('Escape'); await settingsDrawer.waitFor({ state: 'detached' });
     await goTab('chat'); assert.equal(await page.locator('[data-testid="reply-options"]').count(), 0); assert.equal((await page.evaluate(() => window.__itavern.session.messages.length)), countBefore, 'suggestions never alter chat history'); await page.fill('#composer-input', '');
   });
 
@@ -812,7 +823,7 @@ async function main() {
     const restoredProvider = await page.evaluate((id) => window.__itavern.settings.providers.find((p) => p.id === id), chatModel.id); assert.ok(restoredProvider); assert.equal(restoredProvider.model, 'mock-model'); assert.equal(restoredProvider.defaults.temperature, 0.34); assert.deepEqual(restoredProvider.extraParams, { top_k: 40, shared: 'model', model_only: 'yes' });
     await page.locator('.topbar .icon-btn[title="设置"]').click(); await page.waitForSelector('.v-settings-drawer');
     assert.equal(await page.evaluate(() => window.__itavern.app.settingsTab), 'data');
-    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['数据备份', '账号安全']);
+    assert.deepEqual(await page.locator('.v-settings-drawer .settings-tab').allInnerTexts(), ['功能开关', '数据备份', '账号安全']);
     await page.locator('.v-settings-drawer .settings-tab', { hasText: '数据备份' }).click(); await sleep(120);
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('规范化表'));
     assert.ok((await page.locator('.v-settings-drawer .settings-content').innerText()).includes('6 配置'));

@@ -28,20 +28,24 @@
 .v-chat-layout.is-fullscreen { padding: 8px; }
 
 .v-conv-sidebar { flex: none; width: 252px; min-height: 0; display: flex; flex-direction: column; background: var(--surface-panel); border: 1px solid var(--line-2); border-radius: 0; overflow: hidden; }
-.v-conv-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 10px 8px 12px; }
-.v-conv-head > div { display: flex; flex-direction: column; gap: 1px; min-width: 0; }
+.v-conv-head { flex: none; display: flex; align-items: center; justify-content: space-between; gap: 8px; padding: 12px 10px 8px 12px; min-width: 0; }
+.v-conv-head-title { flex: 1 1 auto; display: flex; flex-direction: column; gap: 1px; min-width: 0; overflow: hidden; }
+.v-conv-head-title strong, .v-conv-head-title .foot-note { max-width: 100%; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v-conv-head strong { color: var(--text-strong); font-size: 13px; font-weight: 600; }
+.v-conv-head-actions { flex: none; display: flex; align-items: center; justify-content: flex-end; gap: 4px; min-width: 0; }
+.v-conv-head-actions .btn { flex: none; white-space: nowrap; }
 .v-conv-search { width: auto; margin: 0 10px 8px; flex: none; }
 .v-conv-list { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; padding: 0 6px 8px; display: flex; flex-direction: column; gap: 1px; }
 .v-conv-row { display: flex; align-items: stretch; gap: 0; border-left: 2px solid transparent; background: transparent; min-width: 0; }
 .v-conv-row:hover { background: var(--surface-raised); }
 .v-conv-row.active { background: var(--surface-canvas); border-left-color: var(--accent); }
 .v-conv-select { flex: 1; min-width: 0; display: flex; flex-direction: column; align-items: flex-start; gap: 2px; padding: 8px 4px 8px 9px; color: var(--text); }
-.v-conv-title { display: flex; align-items: center; gap: 5px; max-width: 100%; color: var(--text-strong); font-size: 12.3px; font-weight: 500; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v-conv-title { display: flex; align-items: center; gap: 5px; width: 100%; max-width: 100%; min-width: 0; color: var(--text-strong); font-size: 12.3px; font-weight: 500; overflow: hidden; }
+.v-conv-title-text { flex: 1 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v-conv-row:not(.active) .v-conv-title { color: var(--text); }
 .v-conv-row.active .v-conv-title { font-weight: 600; }
 .v-pin { flex: none; color: var(--accent-hover); font-size: 8.5px; }
-.v-conv-preview { max-width: 100%; color: var(--text-3); font-size: 10.8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v-conv-preview { display: block; width: 100%; max-width: 100%; min-width: 0; color: var(--text-3); font-size: 10.8px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v-conv-meta { color: var(--text-3); font-size: 9.5px; }
 .v-conv-more { align-self: center; margin-right: 2px; opacity: .55; }
 .v-conv-row:hover .v-conv-more, .v-conv-row.active .v-conv-more { opacity: 1; }
@@ -50,7 +54,9 @@
 .v-thread { flex: 1; min-width: 0; min-height: 0; display: flex; flex-direction: column; position: relative; isolation: isolate; background: var(--surface-panel); border: 1px solid var(--line-2); border-radius: 0; overflow: hidden; }
 .v-thread-head { flex: none; min-height: 52px; display: flex; align-items: center; gap: 9px; padding: 0 10px 0 14px; background: var(--surface-panel); border-bottom: 1px solid var(--line); position: relative; z-index: 3; min-width: 0; }
 .v-thread-title-group { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 1px; }
-.v-thread-title-group .thread-title { display: flex; align-items: baseline; gap: 6px; color: var(--text-strong); font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.v-thread-title-group .thread-title { display: flex; align-items: baseline; gap: 6px; min-width: 0; max-width: 100%; color: var(--text-strong); font-size: 13px; font-weight: 600; white-space: nowrap; overflow: hidden; }
+.thread-title-text { flex: 0 1 auto; min-width: 0; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.thread-title .version, .thread-title .v-chat-live-state { flex: none; }
 .v-thread-sub { color: var(--text-3); font-size: 10.3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v-thread-actions { display: flex; align-items: center; justify-content: flex-end; gap: 5px; flex: none; min-width: 0; }
 .v-preset-select { width: 150px; height: 26px; padding: 0 6px; font-size: 10.5px; flex: 0 1 150px; min-width: 80px; }
@@ -61,7 +67,9 @@
 .v-thread-bg.has-bg { display: block; }
 .v-thread-bg.has-bg::after { content: ""; position: absolute; inset: 0; background: rgba(var(--canvas-rgb), var(--conv-dim, .68)); }
 .v-thread-body > :not(.v-thread-bg) { position: relative; z-index: 1; }
-.v-chat-empty { height: 100%; }
+.v-chat-empty { height: 100%; padding: 24px 16px; text-align: center; }
+.v-chat-empty .v-empty-actions { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; max-width: 100%; margin-top: 6px; }
+.v-chat-empty .v-empty-actions .btn { flex: 0 1 auto; max-width: 100%; }
 
 /* ---------- virtualized messages ---------- */
 .v-msg-list-wrap { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; position: relative; }
@@ -437,6 +445,7 @@
 .v-import-drawer .chunk-row { display: flex; align-items: flex-start; }
 .v-appearance-sidebar .appearance-scope-list { min-height: 0; overflow-y: auto; }
 .v-appearance-content .theme-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(140px, 1fr)); gap: 8px; }
+.v-appearance-main { max-width: 100%; }
 .v-appearance-main .appearance-content { max-width: 820px; }
 .v-custom-palette .color-field { display: flex; align-items: center; gap: 8px; }
 .v-provider-picker-head .overlay-title { font-size: 15px; }
@@ -453,15 +462,16 @@
   .v-memory-body .memory-sidebar { width: 100%; max-height: 28vh; flex: none; }
   .v-memory-drawer, .v-import-drawer { position: fixed; top: 54px; right: 6px; bottom: 32px; width: min(520px, calc(100vw - 12px)); z-index: 50; box-shadow: 0 16px 44px rgba(0,0,0,.5); }
   .v-appearance-layout { flex-direction: column; overflow-y: auto; }
+  .v-appearance-layout > .v-appearance-main { width: 100%; max-width: 100%; align-self: stretch; }
   .v-appearance-sidebar { width: 100%; max-height: 26vh; flex: none; }
   .v-book-name-input { width: 160px; }
 }
 
 .v-offline-banner { position: fixed; top: 50px; left: 50%; transform: translateX(-50%); z-index: 95; max-width: min(760px, calc(100vw - 24px)); padding: 6px 12px; border: 1px solid #5c491e; border-radius: 8px; background: var(--surface-raised); color: var(--warning); font-size: 10.8px; line-height: 1.55; text-align: center; box-shadow: 0 8px 24px rgba(0,0,0,.35); }
 
-.v-mobile-convs-close { display: none; flex: none; }
+.v-mobile-convs-close { display: none; flex: none; align-items: center; justify-content: center; place-items: center; width: 32px; height: 32px; padding: 0; text-align: center; font-family: var(--font-ui); font-size: 18px; font-weight: 400; line-height: 1; }
 @media (max-width: 1180px) {
-  .v-mobile-convs-close { display: inline-grid; }
+  .v-conv-head .v-mobile-convs-close { display: inline-grid; }
 }
 
 /* ================= Stage workspace (event-driven real-time performance) ================= */
@@ -827,40 +837,88 @@ body.glass-on #app .v-provider-picker {
 /* Topbar brand uses a text monogram, never a character illustration. */
 .brand-glyph { display: flex; align-items: center; justify-content: center; color: var(--accent-hover); background: linear-gradient(145deg, rgba(218,112,44,.22), rgba(218,112,44,.055)); font: 700 10px/1 ui-monospace, "Cascadia Mono", Consolas, monospace; letter-spacing: .04em; text-transform: uppercase; }
 
-/* ---------- mobile touch and safe-area hardening ---------- */
-@media (max-width: 760px) {
-  .v-toast { padding: 6px 6px 6px 12px; }
-  .v-toast .btn { min-height: 44px; }
-  .v-toast .icon-btn.xs { width: 44px; height: 44px; }
+/* ---------- mobile touch, safe-area and adaptive proportions ---------- */
+/* Phones are Material compact windows (<600dp); 600–839dp tablets use the same 48px minimum targets without phone stacking. */
+.v-appearance-view .appearance-target > div { flex: 1 1 auto; min-width: 0; }
+.v-appearance-view .appearance-target .pane-title { display: block; max-width: 100%; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.v-appearance-view .appearance-target .foot-note { overflow-wrap: anywhere; }
+.v-appearance-view .appearance-content { min-width: 0; }
+.v-settings-drawer .settings-content { overflow-wrap: anywhere; }
+.v-settings-drawer .settings-features { min-width: 0; }
 
-  .v-conv-head .icon-btn.xs { width: 44px; height: 44px; }
-  .v-conv-head .btn-sm { height: auto; min-height: 44px; padding: 0 12px; font-size: 12px; }
-  .v-conv-search { height: 44px; gap: 8px; }
+@media (max-width: 839.98px) {
+  .v-toast .btn { min-height: 48px; }
+  .v-toast .icon-btn.xs { width: 48px; height: 48px; }
+
+  /* Sidebar header: 48×48 close target, optically centred glyph, grouped with the primary action. */
+  .v-chat-empty .v-empty-actions .btn { min-height: 48px; padding: 0 14px; }
+  .v-conv-head .v-mobile-convs-close { width: 48px; height: 48px; font-size: 20px; line-height: 1; }
+  .v-conv-head .btn-sm { height: auto; min-height: 48px; padding: 0 12px; font-size: 12.5px; }
+  .v-conv-search { height: 48px; gap: 8px; }
   .v-conv-search input { font-size: 16px; }
-  .v-conv-more.icon-btn.xs { width: 44px; height: 44px; margin-right: 0; opacity: 1; }
+  .v-conv-more.icon-btn.xs { width: 48px; height: 48px; margin-right: 0; opacity: 1; }
+  .v-conv-select { padding-top: 9px; padding-bottom: 9px; }
 
-  .v-thread-head .v-text-btn { min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 12px; }
-  .v-thread-head .v-text-btn.v-fullscreen-convs-btn { padding: 0 12px; font-size: 12px; }
-  .v-thread-actions .btn { height: auto; min-height: 44px; padding: 0 10px; font-size: 11.5px; }
-  .v-thread-actions .v-preset-select { height: 44px; font-size: 16px; }
+  .v-thread-head .v-text-btn { min-width: 48px; min-height: 48px; padding: 0 10px; font-size: 12px; }
+  .v-thread-head .v-text-btn.v-fullscreen-convs-btn { min-width: 48px; min-height: 48px; padding: 0 12px; font-size: 12px; }
+  .v-thread-actions .btn { height: auto; min-width: 48px; min-height: 48px; padding: 0 10px; font-size: 12px; }
+  .v-thread-actions .v-preset-select { height: 48px; font-size: 16px; }
 
   .v-msg-actions { gap: 2px 4px; }
-  .v-msg-actions .v-text-btn { min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 12px; }
-  .v-swipe .icon-btn { width: 44px; height: 44px; }
-  .v-composer .v-text-btn { min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 12px; }
-  .v-composer .send-btn, .v-composer #stop-btn { min-height: 44px; }
+  .v-msg-actions .v-text-btn { min-width: 48px; min-height: 48px; padding: 0 10px; font-size: 12px; }
+  .v-swipe .icon-btn { width: 48px; height: 48px; }
+  .v-composer .v-text-btn { min-width: 48px; min-height: 48px; padding: 0 10px; font-size: 12px; }
+  .v-composer .send-btn, .v-composer #stop-btn { min-height: 48px; }
+  #app .v-composer .v-composer-icon-btn { width: 48px; height: 48px; border-radius: 10px; }
+  #app .v-composer .v-reply-option { display: inline-flex; align-items: center; height: auto; min-height: 48px; padding: 6px 12px; line-height: 1.35; font-size: 12px; }
+  #app .v-composer .v-reply-options-icon { width: 48px; height: 48px; }
+  #app .v-composer .v-reply-options-retry { height: auto; min-height: 48px; padding: 0 12px; }
 
+  .v-settings-drawer .icon-btn, .v-session-drawer .icon-btn { width: 48px; height: 48px; }
+  .v-settings-drawer .btn, .v-session-drawer .btn { min-height: 48px; }
+  .v-settings-drawer .input, .v-session-drawer .input, .v-session-drawer .select { height: 48px; font-size: 16px; }
+  .v-session-drawer .v-text-btn { min-width: 48px; min-height: 48px; padding: 0 10px; font-size: 12px; }
+  .v-session-drawer .v-check-row { min-height: 48px; margin-bottom: 0; }
+  .v-settings-drawer .settings-tab { min-height: 48px; }
+  .v-settings-drawer .settings-foot-links .btn { min-height: 48px; }
+  .v-settings-drawer .settings-feature-list .setting-switch-row { min-height: 56px; padding: 10px 12px; }
+  .v-settings-drawer .settings-feature-list .switch-input[type="checkbox"] { width: 48px; height: 28px; margin-top: 0; }
+  .v-settings-drawer .settings-feature-list .switch-input[type="checkbox"]::before { left: 4px; top: 4px; width: 18px; height: 18px; }
+  .v-settings-drawer .settings-feature-list .switch-input[type="checkbox"]:checked::before { transform: translateX(20px); }
+  .v-settings-drawer .settings-feature-list .switch-state { margin-top: 0; font-size: 11px; }
+
+  .v-appearance-view .btn { min-height: 48px; }
+  .v-appearance-view .appearance-scope-item { min-height: 48px; }
+  .v-appearance-view .palette-image-upload { min-height: 48px; }
+  .v-appearance-view .theme-card { min-height: 48px; }
+  .v-appearance-view .setting-row input[type="range"] { height: 48px; }
+  .v-appearance-view .setting-row input[type="range"]::-webkit-slider-runnable-track { height: 4px; }
+  .v-appearance-view .setting-row input[type="range"]::-webkit-slider-thumb { width: 24px; height: 24px; margin-top: -10px; }
+  .v-appearance-view .setting-row input[type="range"]::-moz-range-track { height: 4px; }
+  .v-appearance-view .setting-row input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; }
+}
+
+@media (max-width: 760px) {
+  .v-toast { padding: 6px 6px 6px 12px; }
   .v-settings-drawer, .v-session-drawer { width: 100%; max-width: none; }
-  .v-settings-drawer .icon-btn, .v-session-drawer .icon-btn { width: 44px; height: 44px; }
-  .v-settings-drawer .btn, .v-session-drawer .btn { min-height: 44px; }
-  .v-settings-drawer .input, .v-session-drawer .input, .v-session-drawer .select { height: 44px; font-size: 16px; }
-  .v-session-drawer .v-text-btn { min-width: 44px; min-height: 44px; padding: 0 10px; font-size: 12px; }
-  .v-session-drawer .v-check-row { min-height: 44px; margin-bottom: 0; }
-  .v-settings-drawer .settings-nav { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); width: auto; padding: 0; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); }
-  .v-settings-drawer .settings-tab { display: flex; align-items: center; justify-content: center; width: auto; min-width: 0; min-height: 44px; padding: 10px 8px; font-size: 12px; line-height: 1.3; white-space: normal; text-align: center; }
+  .v-settings-drawer .settings-nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); width: auto; padding: 0; overflow: visible; border-right: 0; border-bottom: 1px solid var(--line); }
+  .v-settings-drawer .settings-tab { display: flex; align-items: center; justify-content: center; width: auto; min-width: 0; min-height: 48px; padding: 10px 6px; font-size: 12.5px; line-height: 1.3; white-space: normal; text-align: center; }
   .v-settings-drawer .settings-foot-links { grid-column: 1 / -1; min-width: 0; margin-top: 0; padding: 10px 12px 12px; border-top: 1px solid var(--line); gap: 8px; }
   .v-settings-drawer .settings-foot-links .foot-note { font-size: 10.5px; line-height: 1.6; }
   .v-settings-drawer .settings-foot-links .btn { height: auto; padding: 8px 10px; white-space: normal; line-height: 1.3; text-align: center; }
+}
+
+/* Material compact phones: keep readable type, ellipsize instead of shrinking. */
+@media (max-width: 599.98px) {
+  .v-appearance-view .view-count { font-size: 11px; line-height: 1.55; }
+  .v-appearance-view .appearance-section-title { font-size: 13px; }
+  .v-appearance-view .appearance-scope-item { padding: 10px 11px; }
+  .v-appearance-view .appearance-scope-item strong { font-size: 13px; }
+  .v-appearance-view .appearance-scope-item span { font-size: 11px; }
+  .v-settings-drawer .settings-feature-list .setting-switch-copy strong { font-size: 13px; }
+  .v-settings-drawer .settings-feature-list .setting-switch-copy small { font-size: 11.5px; }
+  .v-appearance-view .bg-options.bg-options-four { gap: 8px; }
+  .v-appearance-view .bg-option-name { font-size: 11px; padding-left: 2px; padding-right: 2px; }
 }
 
 .inline-alert-help{display:inline-flex;align-items:center;margin-left:6px;color:var(--text-3);font-size:11px}

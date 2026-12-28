@@ -113,8 +113,9 @@ async function newConversation() {
   if (created) chat.mobileConvsOpen = false;
 }
 async function switchTo(id: string) {
-  await chat.switchConversation(id);
+  // Collapse the overlay list before switching so it also hides when the tapped row is already active.
   chat.mobileConvsOpen = false;
+  await chat.switchConversation(id);
 }
 async function openSettingsFor(s: Session) {
   if (s.id !== session.activeId) await chat.switchConversation(s.id);
@@ -194,9 +195,11 @@ async function removeSession() {
     <button v-if="chat.fullscreen && chat.mobileConvsOpen" class="v-fullscreen-conv-scrim" type="button" aria-label="关闭会话列表" @click="chat.mobileConvsOpen = false"></button>
     <aside v-if="!chat.fullscreen || chat.mobileConvsOpen" class="v-conv-sidebar" :class="{ 'mobile-open': chat.mobileConvsOpen, 'is-fullscreen-drawer': chat.fullscreen }">
       <div class="v-conv-head">
-        <div><strong>会话</strong><span class="foot-note">{{ session.sessions.length }} 个</span></div>
-        <button class="icon-btn xs v-mobile-convs-close" type="button" title="关闭会话列表" aria-label="关闭会话列表" @click="chat.mobileConvsOpen = false">×</button>
-        <button class="btn btn-primary btn-sm" type="button" @click="newConversation">＋ 新会话</button>
+        <div class="v-conv-head-title"><strong>会话</strong><span class="foot-note">{{ session.sessions.length }} 个</span></div>
+        <div class="v-conv-head-actions">
+          <button class="btn btn-primary btn-sm" type="button" @click="newConversation">＋ 新会话</button>
+          <button class="icon-btn xs v-mobile-convs-close" type="button" title="关闭会话列表" aria-label="关闭会话列表" @click="chat.mobileConvsOpen = false">×</button>
+        </div>
       </div>
       <div class="search-box v-conv-search">
         <input id="conv-search" v-model="convQuery" type="text" placeholder="搜索会话…" autocomplete="off" />
@@ -204,7 +207,7 @@ async function removeSession() {
       <div class="v-conv-list">
         <div v-for="s in filteredSessions" :key="s.id" class="v-conv-row" :class="{ active: s.id === session.activeId }">
           <button class="v-conv-select" type="button" :data-id="s.id" @click="switchTo(s.id)">
-            <span class="v-conv-title"><span v-if="s.pinned" class="v-pin">◆</span>{{ s.title }}</span>
+            <span class="v-conv-title"><span v-if="s.pinned" class="v-pin">◆</span><span class="v-conv-title-text">{{ s.title }}</span></span>
             <span class="v-conv-preview">{{ s.preview || '还没有消息' }}</span>
             <span class="v-conv-meta mono">{{ s.messageCount.toLocaleString() }} 条</span>
           </button>
@@ -224,7 +227,7 @@ async function removeSession() {
           <button v-if="chat.fullscreen" class="v-text-btn v-fullscreen-convs-btn" type="button" data-testid="chat-conv-toggle" :aria-expanded="!!chat.mobileConvsOpen" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
           <button v-if="!chat.fullscreen" class="v-text-btn v-mobile-convs-btn" type="button" @click="chat.mobileConvsOpen = !chat.mobileConvsOpen">会话</button>
           <div class="v-thread-title-group">
-            <strong class="thread-title">{{ threadTitle }}<span v-if="char?.version" class="version">{{ char.version }}</span><span v-if="chat.fullscreen" class="v-chat-live-state" :class="{ live: chat.isStreaming, idle: !chat.contextData?.resolvedConfig }" data-testid="chat-live-state"><i></i>{{ chat.isStreaming ? '生成中' : chat.contextData?.resolvedConfig ? '就绪' : '未选择模型' }}</span></strong>
+            <strong class="thread-title"><span class="thread-title-text">{{ threadTitle }}</span><span v-if="char?.version" class="version">{{ char.version }}</span><span v-if="chat.fullscreen" class="v-chat-live-state" :class="{ live: chat.isStreaming, idle: !chat.contextData?.resolvedConfig }" data-testid="chat-live-state"><i></i>{{ chat.isStreaming ? '生成中' : chat.contextData?.resolvedConfig ? '就绪' : '未选择模型' }}</span></strong>
             <span class="v-thread-sub">{{ !char || active.title === char?.name ? (active.preview || '还没有消息') : active.title }}</span>
           </div>
           <div class="v-thread-actions">

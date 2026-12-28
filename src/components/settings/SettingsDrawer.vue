@@ -19,8 +19,9 @@ const plugins = usePluginsStore();
 const toast = useToastStore();
 // Model connections / presets / saved configurations are managed exclusively in the 配置 workspace.
 // Stage/剧情 settings belong to the optional external plugin and are rendered inside its own workspace.
-const tabs = [{ id: 'data', label: '数据备份' }, { id: 'account', label: '账号安全' }] as const;
-const activeTab = ref<'data' | 'account'>('data');
+const tabs = [{ id: 'features', label: '功能开关' }, { id: 'data', label: '数据备份' }, { id: 'account', label: '账号安全' }] as const;
+type SettingsTab = (typeof tabs)[number]['id'];
+const activeTab = ref<SettingsTab>('features');
 const currentPassword = ref(''); const newPassword = ref(''); const confirmPassword = ref('');
 const passwordError = ref(''); const changingPassword = ref(false);
 async function changePassword() {
@@ -52,7 +53,12 @@ async function importState(e: Event) {
     toast.notify(`已导入 ${file.name}：脱敏占位保留本机凭据，新明文已在后台加密`); includeSecrets.value = false;
   } catch (err) { toast.notify('导入失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error' }); } finally { importing.value = false; }
 }
-function setTab(id: 'data' | 'account') { activeTab.value = id; }
+function setTab(id: SettingsTab) { activeTab.value = id; }
+function toggleFeature(key: 'jsonRender' | 'htmlRender' | 'replyOptions', value: boolean) {
+  settings.updatePref(key, value);
+  const label = key === 'jsonRender' ? 'JSON 渲染' : key === 'htmlRender' ? 'HTML 渲染' : '回复选项';
+  toast.notify(`${label}：${value ? '开' : '关'}`);
+}
 function goModels() { app.settingsOpen = false; app.view = 'config'; app.configTab = 'models'; }
 function stamp() { const d = new Date(); const p = (n: number) => String(n).padStart(2, '0'); return `${d.getFullYear()}${p(d.getMonth() + 1)}${p(d.getDate())}-${p(d.getHours())}${p(d.getMinutes())}`; }
 async function exportState() {
@@ -88,7 +94,15 @@ async function doReset() {
           <div class="settings-foot-links"><button class="btn btn-secondary btn-sm" type="button" data-action="settings-go-models" @click="goModels">配置工作区 →</button></div>
         </nav>
         <div class="settings-content">
-          <div v-if="activeTab === 'data'" class="settings-section">
+          <div v-if="activeTab === 'features'" class="settings-section v-settings-features" data-testid="settings-features">
+            <div class="settings-section-title">消息显示与回复<HelpTip text="HTML 渲染会先净化脚本、事件属性和危险 URL。回复选项开启后，每条最终助手回复会额外调用一次当前对话模型生成 4 条短建议，仅填入输入框。" /></div>
+            <div class="settings-feature-list" data-testid="feature-switches">
+              <label class="setting-switch-row compact" data-testid="json-render-setting"><span class="setting-switch-copy"><strong>JSON 渲染</strong></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.jsonRender" aria-label="JSON 渲染" @change="toggleFeature('jsonRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.jsonRender ? '开' : '关' }}</span></label>
+              <label class="setting-switch-row compact" data-testid="html-render-setting"><span class="setting-switch-copy"><strong>HTML 渲染</strong></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.htmlRender" aria-label="HTML 渲染" @change="toggleFeature('htmlRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.htmlRender ? '开' : '关' }}</span></label>
+              <label class="setting-switch-row compact" data-testid="reply-options-setting"><span class="setting-switch-copy"><strong>回复选项</strong><small>回复后生成 · 仅填入</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.replyOptions" aria-label="回复选项" @change="toggleFeature('replyOptions', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.replyOptions ? '开' : '关' }}</span></label>
+            </div>
+          </div>
+          <div v-else-if="activeTab === 'data'" class="settings-section">
             <div class="settings-section-title">数据与备份</div>
             <div class="info-grid">
               <div><span>数据位置</span><strong>本机 SQLite（规范化表 · data/lin-tavern.db）</strong></div>
@@ -134,6 +148,12 @@ async function doReset() {
 </template>
 
 <style scoped>
+.settings-feature-list { display: flex; flex-direction: column; gap: 8px; max-width: 460px; }
+.settings-feature-list .setting-switch-row { margin: 0; align-items: center; min-height: 48px; padding: 10px 12px; border-radius: 8px; }
+.settings-feature-list .setting-switch-row:focus-within { border-color: var(--accent); }
+.settings-feature-list .setting-switch-copy strong { font-size: 12px; }
+.settings-feature-list .setting-switch-copy small { font-size: 11px; }
+.settings-feature-list .switch-state { margin-top: 0; }
 .settings-foot-links { display: flex; flex-direction: column; gap: 6px; margin-top: 16px; padding-top: 12px; border-top: 1px solid var(--line); }
 .settings-foot-links .foot-note { margin: 0; line-height: 1.55; }
 .v-password-form { display: flex; flex-direction: column; gap: 11px; max-width: 460px; }

@@ -147,28 +147,19 @@ async function main() {
   await page.goto(base + '/', { waitUntil: 'domcontentloaded' });
   await page.waitForFunction(() => window.__itavern?.app?.loaded === true, null, { timeout: 18000 });
 
-  await step('桌面外观：可见文案收敛为短句，旧长说明移入 HelpTip；点击 ? 展开、Esc 与外部点击关闭', async () => {
+  await step('桌面外观只保留视觉外观：主题/背景短句保留，渲染与回复开关及其帮助全部移出', async () => {
     await goView(page, 'appearance');
     const view = page.locator('.v-appearance-view'); await view.locator('.theme-card').first().waitFor();
     const text = await textOf(view);
-    await assertPresent(text, ['字体 · 配色 · 背景', '全局配色', '自动配色并设为背景 · ≤12MB', '背景与面板层次', '消息显示与回复', '回复后生成 · 仅填入'], 'appearance');
-    await assertAbsent(text, ['只影响显示', '提取图片主色与明暗', '助手回复后自动给 4 个快捷回复', '更换背景图片会自动重新取色并同步全局配色', '色盘即时生效并自动写入本机 SQLite', '回复后生成 · 仅填入输入框'], 'appearance');
-
-    const trigger = view.locator('.appearance-inline-row .field-label .help-tip-btn');
-    const opened = await openTip(trigger);
-    assert.ok(opened.text.includes('HTML 渲染会先净化脚本'), 'HTML safety detail preserved in tooltip: ' + opened.text);
-    assert.ok(opened.text.includes('额外调用一次当前对话模型') && opened.text.includes('4 条短建议'), 'reply-option cost/limit detail preserved in tooltip: ' + opened.text);
-    await page.keyboard.press('Escape');
-    await expectTipClosed(opened, 'Escape');
+    await assertPresent(text, ['字体 · 配色 · 背景', '全局配色', '自动配色并设为背景 · ≤12MB', '背景与面板层次'], 'appearance');
+    await assertAbsent(text, ['消息显示与回复', 'JSON 渲染', 'HTML 渲染', '回复选项', '回复后生成 · 仅填入', 'HTML 渲染会先净化脚本', '只影响显示', '提取图片主色与明暗', '助手回复后自动给 4 个快捷回复', '更换背景图片会自动重新取色并同步全局配色', '色盘即时生效并自动写入本机 SQLite', '回复后生成 · 仅填入输入框'], 'appearance');
+    assert.equal(await view.locator('.appearance-inline-row, .setting-switch-row, input[role="switch"]').count(), 0, 'appearance renders no feature switches or their help row');
+    const titleTrigger = view.locator('.appearance-section-title .help-tip-btn').first();
+    const titleTip = await openTip(titleTrigger); assert.ok(titleTip.text.includes('图片背景会压缩为 JPEG 保存'), 'visual appearance help remains in appearance: ' + titleTip.text);
+    await page.keyboard.press('Escape'); await expectTipClosed(titleTip, 'Escape');
     assert.equal(await view.isVisible(), true, 'Escape on a HelpTip leaves the workspace rendered');
     assert.equal(await page.evaluate(() => window.__itavern.app.view), 'appearance', 'Escape closes only the tooltip, not the current work view');
-
-    const again = await openTip(trigger);
-    assert.ok(again.text.includes('仅填入输入框'), 'reopened tooltip shows the same detailed copy');
-    await view.locator('.view-title').click();
-    await expectTipClosed(again, 'outside pointerdown');
-    assert.equal(await page.evaluate(() => window.__itavern.app.settingsOpen), false, 'outside dismissal does not open other surfaces');
-    await page.screenshot({ path: path.join(shots, 'v1.4-copy-restraint-appearance.png') });
+    await page.screenshot({ path: path.join(shots, 'v1.5.1-appearance-visual-only.png') });
   });
 
   await step('桌面记忆：检索标题、空态说明简短，HelpTip 给出范围与排除条件', async () => {
@@ -232,10 +223,27 @@ async function main() {
     await opened.btn.click(); await expectTipClosed(opened, 'trigger toggle');
   });
 
-  await step('桌面设置：登录保护/导出边界以短句呈现，详细安全说明点击 ? 可见且外部点击只关说明', async () => {
+  await step('桌面设置：功能开关独立页签保留安全/计费帮助，Esc 与外部点击只关说明；数据页仍为短句', async () => {
     await page.locator('.topbar button[title="设置"]').click();
     const drawer = page.locator('.v-settings-drawer'); await drawer.waitFor({ state: 'visible' });
     const content = drawer.locator('.settings-content');
+    assert.deepEqual(await drawer.locator('.settings-tab').allInnerTexts(), ['功能开关', '数据备份', '账号安全']);
+    let featureText = await textOf(content);
+    await assertPresent(featureText, ['消息显示与回复', 'JSON 渲染', 'HTML 渲染', '回复选项', '回复后生成 · 仅填入'], 'settings features');
+    await assertAbsent(featureText, ['HTML 渲染会先净化脚本', '额外调用一次当前对话模型', '4 条短建议', '仅填入输入框'], 'settings features compact copy');
+    assert.equal(await drawer.locator('[data-testid="feature-switches"] input[role="switch"]').count(), 3, 'all three switches live in the feature tab');
+    const featureTrigger = content.locator('.v-settings-features .help-tip-btn');
+    let featureTip = await openTip(featureTrigger);
+    assert.ok(featureTip.text.includes('HTML 渲染会先净化脚本') && featureTip.text.includes('事件属性和危险 URL'), 'HTML safety detail preserved in settings tooltip: ' + featureTip.text);
+    assert.ok(featureTip.text.includes('额外调用一次当前对话模型') && featureTip.text.includes('4 条短建议'), 'reply-option cost/limit detail preserved in settings tooltip: ' + featureTip.text);
+    await page.keyboard.press('Escape'); await expectTipClosed(featureTip, 'Escape');
+    assert.equal(await drawer.isVisible(), true, 'Escape on the features help leaves settings open');
+    await page.screenshot({ path: path.join(shots, 'v1.5.1-settings-features.png') });
+    featureTip = await openTip(featureTrigger);
+    assert.ok(featureTip.text.includes('仅填入输入框'), 'reopened help shows the same detailed copy');
+    await drawer.locator('.settings-section-title').first().click(); await expectTipClosed(featureTip, 'outside pointerdown');
+    assert.equal(await drawer.isVisible(), true, 'outside dismissal inside the drawer keeps settings open');
+    await drawer.locator('.settings-tab', { hasText: '数据备份' }).click(); await sleep(120);
     const text = await textOf(content);
     await assertPresent(text, ['登录保护已关闭', '请勿在公网使用', '仅导出配置，不是整库备份。', '脱敏导入保留本机凭据'], 'settings data');
     await assertAbsent(text, ['当前访问者无需登录即可打开页面并调用 API；请勿在公网填写重要 Key', '导出仅覆盖可移植配置（模型、预设、配置），不是整库备份。', '会话、消息、上传、插件数据及主密钥不在此 JSON 中', '导入脱敏备份时，同 ID 的本机凭据会保留'], 'settings data');
@@ -418,8 +426,8 @@ async function main() {
 
     await goView(mp, 'appearance', { tap: true });
     const appearance = mp.locator('.v-appearance-view'); await appearance.locator('.theme-card').first().waitFor();
+    assert.equal(await appearance.locator('input[role="switch"], .setting-switch-row, .appearance-inline-row').count(), 0, 'mobile appearance has no feature switches');
     await visit('mobile appearance title', appearance.locator('.appearance-section-title .help-tip-btn').first(), appearance.locator('.view-title'));
-    await visit('mobile appearance inline settings', appearance.locator('.appearance-inline-row .field-label .help-tip-btn'), appearance.locator('.view-title'));
 
     await goView(mp, 'memory', { tap: true });
     const memory = mp.locator('.v-memory-view'); await memory.locator('.retrieval-head').waitFor();
@@ -450,6 +458,8 @@ async function main() {
 
     await mp.locator('.topbar button[title="设置"]').tap();
     const mdrawer = mp.locator('.v-settings-drawer'); await mdrawer.waitFor({ state: 'visible' });
+    await visit('mobile settings feature hint', mdrawer.locator('[data-testid="settings-features"] .help-tip-btn'), mdrawer.locator('.settings-section-title').first());
+    await mdrawer.locator('.settings-tab', { hasText: '数据备份' }).tap(); await sleep(120);
     await visit('mobile settings export hint', mdrawer.locator('.settings-content .settings-hint', { hasText: '仅导出配置' }).first().locator('.help-tip-btn'), mdrawer.locator('.settings-section-title').first());
     await visit('mobile settings auth hint', mdrawer.locator('.settings-content .inline-alert .help-tip-btn'), mdrawer.locator('.settings-section-title').first());
     await mp.screenshot({ path: path.join(shots, 'v1.4-copy-restraint-mobile.png') });
