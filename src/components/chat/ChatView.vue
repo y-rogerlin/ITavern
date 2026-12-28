@@ -5,6 +5,7 @@ import { useAppStore } from '../../stores/app';
 import { useCatalogStore } from '../../stores/catalog';
 import { useSessionStore } from '../../stores/session';
 import { useChatStore } from '../../stores/chat';
+import { useChatOptionsStore } from '../../stores/chatOptions';
 import { useSettingsStore } from '../../stores/settings';
 import { useToastStore } from '../../stores/toast';
 import { conversationBgStyle } from '../../utils/appearance';
@@ -18,6 +19,7 @@ const app = useAppStore();
 const catalog = useCatalogStore();
 const session = useSessionStore();
 const chat = useChatStore();
+const replyOptions = useChatOptionsStore();
 const settings = useSettingsStore();
 const toast = useToastStore();
 
@@ -80,6 +82,31 @@ watch(() => session.activeId, (id) => { if (id) chat.refreshContext().catch(() =
 // Fullscreen is an explicit choice for an open conversation; an empty workspace must always keep host navigation.
 watch(active, (current) => { if (!current && chat.fullscreen) chat.fullscreen = false; }, { immediate: true });
 onMounted(() => { if (session.activeId) chat.refreshContext().catch(() => {}); });
+
+// Suggestions belong only to the latest settled, persisted assistant reply of the visible session.
+watch(() => {
+  const list = session.messages;
+  const last = list[list.length - 1];
+  const ctx = chat.contextData;
+  return [
+    !!settings.prefs.replyOptions, session.activeId, session.messagesSessionId, chat.isStreaming, !!chat.streamingId,
+    last?.id || '', last?.role || '', last?.updatedAt || '', last?.activeSwipe ?? 0, last?.streaming ? '1' : '0',
+    last?.role === 'assistant' ? String(last.candidates[last.activeSwipe] || '').trim() : '',
+    ctx?.sessionId || '', !!ctx?.resolvedConfig, ctx?.configId || '', ctx?.directProviderId || '', ctx?.presetId || '',
+  ];
+}, () => {
+  const list = session.messages;
+  const last = list[list.length - 1];
+  const ctx = chat.contextData;
+  const sid = session.activeId;
+  const text = last?.role === 'assistant' ? String(last.candidates[last.activeSwipe] || '').trim() : '';
+  const available = !!settings.prefs.replyOptions && !!sid && session.messagesSessionId === sid && !!last && last.role === 'assistant'
+    && !chat.isStreaming && !chat.streamingId && !last.streaming && !!last.updatedAt && !!text
+    && !!ctx?.sessionId && ctx.sessionId === sid && !!ctx.resolvedConfig && !!(ctx.configId || ctx.directProviderId);
+  if (!available) { replyOptions.clear(); return; }
+  const route = ctx.configId ? { configId: ctx.configId } : { directProviderId: ctx.directProviderId, presetId: ctx.presetId || null };
+  replyOptions.load(sid, last.id, route, `${last.updatedAt}|${last.activeSwipe}`).catch(() => {});
+}, { immediate: true });
 
 async function newConversation() {
   const created = await chat.createConversation();

@@ -2,12 +2,16 @@
 import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
 import { useChatStore } from '../../stores/chat';
 import { useChatMediaStore } from '../../stores/chatMedia';
+import { useChatOptionsStore } from '../../stores/chatOptions';
 import { useSessionStore } from '../../stores/session';
+import { useSettingsStore } from '../../stores/settings';
 import { useToastStore } from '../../stores/toast';
 
 const chat = useChatStore();
+const replyOptions = useChatOptionsStore();
 const media = useChatMediaStore();
 const session = useSessionStore();
+const settings = useSettingsStore();
 const toast = useToastStore();
 const count = computed(() => chat.contextData?.total ?? 0);
 const windowSize = computed(() => chat.contextData?.window ?? 8192);
@@ -97,6 +101,27 @@ watch(() => media.automation.voiceAutoSend, (enabled) => {
 function manualSend() {
   if (autoSendTimer) cancelAutoSend(false);
   void chat.sendMessage();
+}
+function chooseReplyOption(text: string) {
+  if (!text) return;
+  cancelAutoSend(false);
+  chat.composer = text;
+  replyOptions.clear();
+  void nextTick(() => {
+    const el = composerInput.value;
+    if (!el) return;
+    el.focus();
+    el.setSelectionRange(text.length, text.length);
+  });
+}
+function refreshReplyOptions() {
+  const list = session.messages;
+  const last = list[list.length - 1];
+  const ctx = chat.contextData;
+  const sid = session.activeId;
+  if (!sid || !last || last.role !== 'assistant' || !ctx || ctx.sessionId !== sid) return;
+  const route = ctx.configId ? { configId: ctx.configId } : { directProviderId: ctx.directProviderId, presetId: ctx.presetId || null };
+  void replyOptions.load(sid, last.id, route, `${last.updatedAt || ''}|${last.activeSwipe}`, true).catch(() => {});
 }
 
 function stopMic() {
@@ -246,6 +271,17 @@ onBeforeUnmount(() => {
       <label for="author-note-input">作者注</label>
       <input id="author-note-input" v-model="chat.authorNote" class="input" type="text" placeholder="只影响本轮上下文，不显示为消息；会随上下文估算计入" />
     </div>
+    <div v-if="settings.prefs.replyOptions && (replyOptions.loading || replyOptions.options.length || replyOptions.error)" class="v-reply-options" data-testid="reply-options" aria-label="回复选项">
+      <span class="v-reply-options-label">回复选项</span>
+      <div v-if="replyOptions.loading" class="v-reply-options-status" role="status"><i class="v-reply-spinner" aria-hidden="true"></i>正在想怎么接…</div>
+      <div v-else-if="replyOptions.error" class="v-reply-options-status is-error" role="alert"><span>选项生成失败</span><button type="button" class="v-reply-options-retry" @click="refreshReplyOptions">重试</button></div>
+      <div v-else class="v-reply-options-list">
+        <button v-for="(option, index) in replyOptions.options" :key="index" type="button" class="v-reply-option" :data-testid="`reply-option-${index}`" :title="option" @click="chooseReplyOption(option)">{{ option }}</button>
+      </div>
+      <span class="v-reply-options-spacer"></span>
+      <button v-if="!replyOptions.loading && replyOptions.options.length" type="button" class="v-reply-options-icon" data-testid="reply-options-refresh" title="换一批" aria-label="换一批回复选项" @click="refreshReplyOptions">↻</button>
+      <button type="button" class="v-reply-options-icon" data-testid="reply-options-dismiss" title="收起选项" aria-label="收起回复选项" @click="replyOptions.clear()">×</button>
+    </div>
     <div class="v-composer-inner">
       <textarea
         id="composer-input"
@@ -323,6 +359,19 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.v-reply-options{width:100%;max-width:980px;margin:0 auto 6px;display:flex;align-items:center;gap:6px;min-height:28px;flex-wrap:wrap;flex:none}
+.v-reply-options-label{flex:none;font-size:10px;letter-spacing:.08em;color:var(--text-3);white-space:nowrap}
+.v-reply-options-list{display:flex;align-items:center;flex-wrap:wrap;gap:5px;min-width:0;flex:1}
+.v-reply-option{display:inline-block;max-width:min(240px,100%);height:26px;padding:0 10px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;border:1px solid var(--line-2);border-radius:999px;background:rgba(var(--canvas-rgb),.62);color:var(--text);font-size:11px;line-height:24px;cursor:pointer;transition:border-color .15s ease,color .15s ease,background .15s ease}
+.v-reply-option:hover{border-color:var(--accent);color:var(--text-strong);background:var(--surface-raised)}
+.v-reply-option:focus-visible,.v-reply-options-icon:focus-visible,.v-reply-options-retry:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
+.v-reply-options-status{display:inline-flex;align-items:center;gap:6px;font-size:10.5px;color:var(--text-3);padding:3px 0}
+.v-reply-options-status.is-error{color:var(--danger-text)}
+.v-reply-spinner{display:inline-block;width:11px;height:11px;border:1.5px solid rgba(230,160,105,.25);border-top-color:var(--accent-hover);border-radius:50%;animation:vComposerSpin .8s linear infinite}
+.v-reply-options-retry{height:24px;padding:0 8px;border:1px solid var(--line-2);border-radius:999px;background:transparent;color:var(--text-2);font-size:10px;cursor:pointer}
+.v-reply-options-spacer{flex:none;width:0}
+.v-reply-options-icon{flex:none;display:inline-grid;place-items:center;width:24px;height:24px;padding:0;border:1px solid transparent;border-radius:50%;background:transparent;color:var(--text-3);font-size:14px;line-height:1;cursor:pointer}
+.v-reply-options-icon:hover{color:var(--text-strong);border-color:var(--line);background:var(--surface-raised)}
 .v-composer-media-tools{display:inline-flex;align-items:center;gap:1px;margin-left:1px;padding-left:4px;border-left:1px solid var(--line)}
 .v-composer-icon-btn{display:inline-grid;place-items:center;width:28px;height:26px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text-2);cursor:pointer;transition:color .15s ease,background .15s ease,border-color .15s ease}
 .v-composer-icon-btn:hover{color:var(--accent-hover);background:var(--surface-raised);border-color:var(--line)}
@@ -353,5 +402,6 @@ onBeforeUnmount(() => {
   .v-composer-textarea{font-size:16px;line-height:1.6}
   .v-author-note .input{height:44px;font-size:16px}
   .v-voice-chip-action{min-height:32px;padding:3px 10px}
+  .v-reply-options{margin-bottom:4px;gap:4px}.v-reply-options-label{display:none}.v-reply-options-list{display:grid;grid-template-columns:1fr 1fr;gap:4px;flex-basis:100%}.v-reply-option{height:32px;line-height:30px;max-width:none;font-size:11px;padding:0 8px}.v-reply-options-icon{width:32px;height:32px}.v-reply-options-spacer{display:none}
 }
 </style>

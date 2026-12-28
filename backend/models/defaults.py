@@ -62,7 +62,7 @@ DEFAULT_STAGE_CONFIG: dict[str, object] = {
 
 DEFAULT_SETTINGS = {
     "settings": {
-        "msgSize": 17, "msgLeading": 1.75, "jsonRender": False, "htmlRender": False,
+        "msgSize": 17, "msgLeading": 1.75, "jsonRender": False, "htmlRender": False, "replyOptions": False,
         "theme": "ink-copper",
         "customTheme": {"accent": "#DA702C", "canvas": "#100F0F", "panel": "#1C1B1A", "text": "#CECDC3"},
         "uiBg": {"kind": "none", "custom": "", "dim": 0.58, "opacity": 0.8, "blur": 0, "glass": 0},

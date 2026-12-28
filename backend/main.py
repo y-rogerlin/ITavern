@@ -26,6 +26,7 @@ from backend.services import importer as import_service
 from backend.services import model_runtime as mr
 from backend.chat_media import ChatMediaError, ChatMediaManager
 from backend.chat_orchestrator import ChatToolOrchestrator
+from backend.chat_options import ChatOptionsError, generate_options
 from backend.security import redact_urls_in_text
 from backend.plugins import MAX_INSTALL_JSON_BYTES, MAX_PACKAGE_BYTES, PluginError, PluginManager, decode_base64_package
 from backend.st_compat import ST_THIRD_PARTY_ASSET_PREFIX, ST_VIRTUAL_MODULES, STCompatError, STCompatManager
@@ -346,9 +347,9 @@ class Handler(BaseHTTPRequestHandler):
         try:
             if path == "/api/health":
                 if not AUTH.enabled or AUTH.is_authenticated(self):
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.3.5", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.4.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.3.5", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.4.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -381,7 +382,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.3.5"
+                data["version"] = "1.4.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -629,6 +630,8 @@ class Handler(BaseHTTPRequestHandler):
             self._error(exc.status, exc.message, code=exc.code, **exc.extra)
         except ChatMediaError as exc:
             self._error(exc.status, exc.message, code=exc.code)
+        except ChatOptionsError as exc:
+            self._error(exc.status, exc.message, code=exc.code)
         except KeyError as exc:
             self._error(404, str(exc).strip("'"))
         except ValueError as exc:
@@ -872,6 +875,8 @@ class Handler(BaseHTTPRequestHandler):
             except upstream.UpstreamError as exc:
                 result = {"ok": False, "error": exc.message, "status": exc.status, "detail": exc.detail}
             self._json(200, result); return
+        if path == "/api/chat/options":
+            self._json(200, generate_options(REPO, self._json_body())); return
         if path == "/api/chat/completions":
             self._handle_chat(); return
         self._error(404, "api not found")
@@ -1051,6 +1056,8 @@ class Handler(BaseHTTPRequestHandler):
         except STCompatError as exc:
             self._error(exc.status, exc.message, code=exc.code, **exc.extra)
         except ChatMediaError as exc:
+            self._error(exc.status, exc.message, code=exc.code)
+        except ChatOptionsError as exc:
             self._error(exc.status, exc.message, code=exc.code)
         except KeyError as exc:
             self._error(404, str(exc).strip("'"))

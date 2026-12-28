@@ -27,7 +27,7 @@ export interface Provider { id: string; name: string; template: string; kind?: M
 export interface CustomTheme { accent: string; canvas: string; panel: string; text: string; }
 export interface UiBgPrefs { kind: string; custom: string; dim: number; opacity: number; blur: number; glass: number; paletteSynced?: boolean; }
 export interface ConversationBgPrefs { kind: string; custom: string; dim: number; }
-export interface SettingsPrefs { msgSize: number; msgLeading: number; jsonRender?: boolean; htmlRender?: boolean; theme: string; customTheme: CustomTheme; uiBg: UiBgPrefs; conversationBg: ConversationBgPrefs; }
+export interface SettingsPrefs { msgSize: number; msgLeading: number; jsonRender?: boolean; htmlRender?: boolean; replyOptions?: boolean; theme: string; customTheme: CustomTheme; uiBg: UiBgPrefs; conversationBg: ConversationBgPrefs; }
 export interface MemoryConfig { threshold: number; topK: number; scope: { chat: boolean; character: boolean; global: boolean }; }
 export type StageRole = 'director' | 'world' | 'character' | 'narrator';
 export interface StageRoleRoute { configId: string | null; }

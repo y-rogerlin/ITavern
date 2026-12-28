@@ -81,6 +81,10 @@ async function main() {
       const raw = Buffer.concat(chunks); let body = {}; try { body = JSON.parse(raw.toString('utf8')); } catch { /* multipart/non-json */ }
       lastUpstream.push({ path: url, headers: req.headers, raw, body });
       if (req.method === 'POST' && url.endsWith('/chat/completions')) {
+        if (body.stream === false && String(body.messages?.[0]?.content || '').includes('快捷回复建议器')) {
+          json({ choices: [{ message: { role: 'assistant', content: '```json\n{"options":["先听听窗外雨声","问她铜灯上的刻字","把门掩好再靠近些","笑着递过手中的伞"]}\n```' } }], usage: { prompt_tokens: 44, completion_tokens: 24, total_tokens: 68 }, model: body.model });
+          return;
+        }
         const text = `回声：${Array.isArray(body.messages) ? (body.messages.at(-1)?.content || '') : ''}`;
         if (body.stream) { res.writeHead(200, { 'Content-Type': 'text/event-stream' }); res.write(`data: ${JSON.stringify({ choices: [{ delta: { content: text } }] })}\n\ndata: ${JSON.stringify({ choices: [], usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 } })}\n\ndata: [DONE]\n\n`); res.end(); }
         else json({ choices: [{ message: { role: 'assistant', content: text } }], usage: { prompt_tokens: 4, completion_tokens: 3, total_tokens: 7 }, model: body.model });
@@ -754,6 +758,27 @@ async function main() {
     assert.equal(sent.body.model, 'mock-model'); assert.equal(sent.body.stream, true); assert.equal(sent.body.temperature, 0.6); assert.equal(sent.body.max_tokens, 1024); assert.equal(sent.body.top_k, 20); assert.equal(sent.headers['x-tier'], 'preset');
     await waitUntil(async () => { const users = await page.locator('.v-messages-scroller .v-message.role-user .v-message-content').allInnerTexts(); const replies = await page.locator('.v-messages-scroller .v-message.role-assistant .v-message-content').allInnerTexts(); return users.at(-1)?.includes(promptText) && replies.at(-1)?.includes(expectedReply); }, 6000, 80, 'sent prompt and streamed reply rendered');
     await page.screenshot({ path: path.join(shots, 'vue-e2e-chat-send.png') });
+  });
+
+  await step('回复选项：与渲染开关同区且默认关闭；开启后真实模型自动给四个紧凑选项，点击只填入输入框不发送，可换一批', async () => {
+    await goTab('chat'); await page.waitForSelector('#composer-input');
+    assert.equal(await page.locator('[data-testid="reply-options"]').count(), 0, 'default off: no suggestions strip or options call');
+    await goTab('appearance'); await page.locator('[data-appearance-section="global"]').click(); const optionLabel = page.locator('[data-testid="reply-options-setting"]'); await optionLabel.waitFor(); const toggle = optionLabel.locator('input[role="switch"]'); await toggle.waitFor({ state: 'attached' });
+    assert.equal(await toggle.isChecked(), false); const renderGroup = await page.locator('[data-testid="reply-options-setting"]').evaluate((el) => { const box = el.parentElement; return { text: box.innerText, switches: box.querySelectorAll('input[role="switch"]').length }; });
+    assert.equal(renderGroup.switches, 3); assert.ok(renderGroup.text.includes('JSON 渲染') && renderGroup.text.includes('HTML 渲染') && renderGroup.text.includes('回复选项'));
+    const beforeEnable = lastUpstream.length; await optionLabel.click(); await page.waitForFunction(() => window.__itavern.settings.prefs.replyOptions === true); await waitUntil(async () => (await api('/api/settings')).settings.replyOptions === true, 5000, 80, 'replyOptions preference saved alongside render prefs');
+    await goTab('chat'); await page.waitForSelector('[data-testid="reply-option-0"]', { timeout: 8000 });
+    const shown = await page.locator('.v-reply-option').allInnerTexts(); assert.deepEqual(shown, ['先听听窗外雨声', '问她铜灯上的刻字', '把门掩好再靠近些', '笑着递过手中的伞']);
+    const layout = await page.evaluate(() => { const bar = document.querySelector('[data-testid="reply-options"]'), inner = document.querySelector('.v-composer-inner'), btns = Array.from(document.querySelectorAll('.v-reply-option')); return { barBottom: bar.getBoundingClientRect().bottom, innerTop: inner.getBoundingClientRect().top, barH: inner ? bar.getBoundingClientRect().height : 0, heights: btns.map((b) => b.getBoundingClientRect().height), widths: btns.map((b) => b.getBoundingClientRect().width) }; });
+    assert.ok(layout.barBottom <= layout.innerTop + 1, 'options sit directly above the input box'); assert.ok(layout.barH <= 48, 'compact bar height ' + JSON.stringify(layout)); assert.ok(layout.heights.every((h) => h >= 24 && h <= 30), 'compact option pills'); assert.ok(Math.max(...layout.widths) <= 260);
+    await page.screenshot({ path: path.join(shots, 'vue-e2e-reply-options.png') });
+    const optionCalls = lastUpstream.slice(beforeEnable).filter((r) => r.path.endsWith('/chat/completions')); assert.equal(optionCalls.length, 1, 'one options call, no polluted main-chat call'); assert.equal(optionCalls[0].body.stream, false); assert.equal(optionCalls[0].body.max_tokens, 360); assert.equal(optionCalls[0].body.model, 'mock-model'); assert.ok(String(optionCalls[0].body.messages?.[0]?.content || '').includes('快捷回复建议器')); assert.ok(!JSON.stringify(optionCalls[0].body).includes('sk-'));
+    const countBefore = await page.locator('.v-messages-scroller .v-message').count(); await page.locator('[data-testid="reply-options-refresh"]').click(); await page.waitForSelector('[data-testid="reply-option-0"]'); await waitUntil(async () => lastUpstream.slice(beforeEnable).filter((r) => r.path.endsWith('/chat/completions')).length === 2, 5000, 60, 'refresh forces second generation'); assert.equal(await page.locator('.v-message').count(), countBefore);
+    assert.equal(await page.locator('#composer-input').inputValue(), ''); await page.locator('[data-testid="reply-option-1"]').click();
+    await page.waitForFunction(() => window.__itavern.chat.composer === '问她铜灯上的刻字' && document.activeElement?.id === 'composer-input');
+    assert.equal(await page.locator('#composer-input').inputValue(), '问她铜灯上的刻字'); assert.equal(await page.locator('[data-testid="reply-options"]').count(), 0, 'picking folds suggestions'); assert.equal(await page.locator('.v-message').count(), countBefore, 'picking never sends a message'); assert.equal(await page.evaluate(() => window.__itavern.app.view), 'chat');
+    await goTab('appearance'); await page.locator('[data-appearance-section="global"]').click(); await page.locator('[data-testid="reply-options-setting"]').click(); await page.waitForFunction(() => window.__itavern.settings.prefs.replyOptions === false); await waitUntil(async () => (await api('/api/settings')).settings.replyOptions === false, 5000, 80, 'replyOptions disabled saved');
+    await goTab('chat'); assert.equal(await page.locator('[data-testid="reply-options"]').count(), 0); assert.equal((await page.evaluate(() => window.__itavern.session.messages.length)), countBefore, 'suggestions never alter chat history'); await page.fill('#composer-input', '');
   });
 
   await step('配置切换/删除撤销/模型删除撤销恢复配置；设置仅数据备份；默认脱敏导出模型/预设/配置；重置清空模型与配置', async () => {

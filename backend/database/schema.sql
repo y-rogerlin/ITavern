@@ -290,6 +290,20 @@ CREATE TABLE IF NOT EXISTS chat_media_jobs (
 CREATE INDEX IF NOT EXISTS idx_chat_media_session_created ON chat_media_jobs(session_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_chat_media_status ON chat_media_jobs(status, created_at);
 
+CREATE TABLE IF NOT EXISTS chat_reply_options (
+  id TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES sessions(id) ON DELETE CASCADE,
+  message_id TEXT NOT NULL,
+  anchor_hash TEXT NOT NULL,
+  options_json TEXT NOT NULL,
+  config_id TEXT,
+  model TEXT NOT NULL DEFAULT '',
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  UNIQUE(session_id, message_id, anchor_hash)
+);
+CREATE INDEX IF NOT EXISTS idx_chat_options_session_updated ON chat_reply_options(session_id, updated_at DESC);
+
 CREATE TABLE IF NOT EXISTS archive_items (
   id TEXT PRIMARY KEY,
   kind TEXT NOT NULL,

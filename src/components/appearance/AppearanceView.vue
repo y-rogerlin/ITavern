@@ -105,9 +105,10 @@ async function onUiBgFile(e: Event) {
   finally { uiBgBusy.value = false; }
 }
 function setUiBgNumber(key: 'dim' | 'opacity' | 'blur' | 'glass', e: Event) { settings.updateUiBg({ [key]: Number((e.target as HTMLInputElement).value) }); }
-function toggleRender(key: 'jsonRender' | 'htmlRender', value: boolean) {
+function toggleRender(key: 'jsonRender' | 'htmlRender' | 'replyOptions', value: boolean) {
   settings.updatePref(key, value);
-  toast.notify(`${key === 'jsonRender' ? 'JSON' : 'HTML'} 渲染：${value ? '开' : '关'}`);
+  const label = key === 'jsonRender' ? 'JSON 渲染' : key === 'htmlRender' ? 'HTML 渲染' : '回复选项';
+  toast.notify(`${label}：${value ? '开' : '关'}`);
 }
 async function setScope(next: 'global' | 'conversation', id?: string) {
   const convId = next === 'conversation' ? (id || target.value?.id || null) : (settings.appearanceScope.convId || null);
@@ -217,11 +218,12 @@ function conversationSubtitle(s: any) { const a: any = s.appearance || {}; const
             <div class="setting-row"><label for="ui-bg-glass">面板毛玻璃 <small class="mono">{{ Math.round(Number(uiBg.glass)) }}px</small></label><input id="ui-bg-glass" type="range" min="0" max="24" step="1" :value="uiBg.glass" :disabled="uiBg.kind === 'none'" @input="setUiBgNumber('glass', $event)" /><output class="mono">{{ Math.round(Number(uiBg.glass)) }}px</output></div>
           </div>
           <div class="appearance-inline-row">
-            <span class="field-label">消息渲染</span>
+            <span class="field-label">消息显示与回复</span>
             <label class="setting-switch-row compact"><span class="setting-switch-copy"><strong>JSON 渲染</strong><small>只影响显示</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.jsonRender" aria-label="JSON 渲染" @change="toggleRender('jsonRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.jsonRender ? '开' : '关' }}</span></label>
             <label class="setting-switch-row compact"><span class="setting-switch-copy"><strong>HTML 渲染</strong><small>只影响显示 · 已净化不安全标签</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.htmlRender" aria-label="HTML 渲染" @change="toggleRender('htmlRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.htmlRender ? '开' : '关' }}</span></label>
+            <label class="setting-switch-row compact" data-testid="reply-options-setting"><span class="setting-switch-copy"><strong>回复选项</strong><small>助手回复后自动给 4 个快捷回复 · 仅填入输入框</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.replyOptions" aria-label="回复选项" @change="toggleRender('replyOptions', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.replyOptions ? '开' : '关' }}</span></label>
           </div>
-          <div class="read-note">色盘即时生效并自动写入本机 SQLite；图片背景会压缩为 JPEG 保存在设置中。HTML 渲染先净化脚本、事件属性与危险 URL，默认关闭。</div>
+          <div class="read-note">色盘即时生效并自动写入本机 SQLite；图片背景会压缩为 JPEG 保存在设置中。HTML 渲染先净化脚本、事件属性与危险 URL，默认关闭。回复选项开启后会在助手回复完成时额外调用一次当前对话模型，仅生成短回复建议，默认关闭。</div>
         </div>
       </section>
       <section v-else class="main-pane appearance-main v-appearance-main">
