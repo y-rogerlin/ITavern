@@ -289,6 +289,61 @@ async function main() {
     assert.equal(await notice.isVisible(), true, 'plugin workspace stays visible after dismissing help');
   });
 
+  await step('精简删除项：输入区 placeholder 为空；插件页头副标题、安装引导、ST 上方警告与本地包 Base64 长说明均不再渲染，标签页与导入控件仍可用', async () => {
+    await goView(page, 'chat');
+    const composer = page.locator('#composer-input'); await composer.waitFor({ state: 'visible' });
+    const placeholder = await composer.getAttribute('placeholder');
+    assert.ok(placeholder === null || placeholder === '', 'composer has no visible placeholder copy: ' + JSON.stringify(placeholder));
+    assert.equal(await composer.getAttribute('aria-description'), '输入 /画 加画面描述可在回复内嵌生图', 'non-visual drawing hint stays available to assistive tech');
+    await composer.fill('无占位文案仍可直接输入'); assert.equal(await composer.inputValue(), '无占位文案仍可直接输入', 'composer remains editable without a placeholder');
+    await composer.fill(''); assert.equal(await composer.inputValue(), '', 'composer can be cleared again');
+
+    await goView(page, 'plugins');
+    const view = page.locator('[data-testid="plugin-center"]'); await view.waitFor({ state: 'visible' });
+    await page.waitForFunction(() => window.__itavern.plugins?.loaded === true && window.__itavern.plugins?.stLoaded === true, null, { timeout: 14000 });
+    const header = view.locator('.v-pl-inline-head');
+    assert.equal(await header.locator('.view-sub').count(), 0, 'plugin header subtitle element is gone');
+    const headerText = await textOf(header);
+    assert.ok(headerText.includes('插件'), 'plugin title still renders: ' + headerText);
+    await assertAbsent(await textOf(view), ['管理已安装与发现安装分开', '启停即时生效'], 'plugin header');
+
+    await view.locator('[data-testid="plugin-panel-installed"]').click();
+    assert.equal(await view.locator('[data-plugin-panel="installed"]').getAttribute('aria-selected'), 'true', 'installed tab can still be selected');
+    assert.equal(await view.locator('[data-st-url]').count(), 0, 'installed tab still hides install forms');
+    await view.locator('[data-testid="plugin-panel-install"]').click();
+    const installPanel = view.locator('[data-testid="plugin-install-panel"]'); await installPanel.waitFor({ state: 'visible' });
+    assert.equal((await installPanel.evaluate((el) => el.tagName)).toUpperCase(), 'SECTION', 'plugin-install-panel hook stays on the real ST install section');
+    assert.ok((await installPanel.getAttribute('class') || '').includes('v-st-section-install'), 'test hook is attached to the ST install section itself');
+    assert.equal(await installPanel.locator('[data-st-url]').count(), 1, 'real GitHub repo form remains operable inside the section');
+    assert.equal(await view.locator('.v-pl-install-intro').count(), 0, 'install intro block is gone');
+    assert.equal(await view.locator('.v-st-notice').count(), 0, 'ST top warning banner is gone');
+    assert.equal(await view.locator('.v-pl-inner > .v-pl-notice').count(), 1, 'native plugin risk notice remains the only top notice');
+    const viewText = await textOf(view);
+    await assertAbsent(viewText, ['安装新插件', 'SillyTavern 兼容扩展 · 原生插件 · 本地安装包', '实验性兼容，仅支持部分第三方扩展。', '仅从可信 GitHub 仓库安装。'], 'plugin removed regions');
+
+    const upload = view.locator('.v-pl-upload'); await upload.waitFor({ state: 'visible' });
+    assert.equal(await upload.locator('.v-pl-upload-copy p').count(), 0, 'local package paragraph removed from the upload copy');
+    const uploadText = await textOf(upload);
+    assert.ok(uploadText.includes('选择官方插件安装包'), 'local package label remains: ' + uploadText);
+    await assertAbsent(viewText, ['仅支持 ZIP 格式的 ITavern 插件包', 'Base64 编码提交到本机后端校验', '官方源不可用时仍可在此离线导入'], 'local package Base64 paragraph');
+
+    const fileInput = upload.locator('[data-plugin-file]');
+    await fileInput.setInputFiles({ name: 'not-a-plugin.txt', mimeType: 'text/plain', buffer: Buffer.from('plain text') });
+    const alert = view.locator('.v-pl-alert[role="alert"]'); await alert.waitFor({ state: 'visible' });
+    let alertText = await textOf(alert);
+    assert.ok(alertText.includes('仅支持 .zip 插件安装包。'), 'non-zip selection shows only the short validation message: ' + alertText);
+    await assertAbsent(alertText, ['官方安装包通常命名为', 'Base64', '仅支持 .zip 格式的插件安装包'], 'non-zip validation');
+    const importButton = upload.locator('[data-action="plugin-import"]');
+    assert.equal(await importButton.isEnabled(), true, 'import button remains operable after choosing a local file');
+    await importButton.click(); await sleep(120);
+    alertText = await textOf(alert);
+    assert.ok(alertText.includes('仅支持 .zip 插件安装包。'), 'pressing import revalidates with the same short message: ' + alertText);
+    await assertAbsent(alertText, ['官方安装包通常命名为', 'Base64', '仅支持 .zip 格式的插件安装包'], 'non-zip import validation');
+    await fileInput.setInputFiles([]);
+    await alert.waitFor({ state: 'detached' });
+    assert.equal(await importButton.isDisabled(), true, 'clearing the selection disables local import again');
+  });
+
   await step('桌面对话后台：概览/媒体/自动化短句取代长段落，HelpTip 保留计费、媒体预算与降级说明', async () => {
     await page.evaluate(async (id) => { if (window.__itavern.session.activeId !== id) await window.__itavern.chat.switchConversation(id); }, session.id);
     await goView(page, 'chat');

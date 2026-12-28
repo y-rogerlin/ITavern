@@ -289,7 +289,7 @@ onBeforeUnmount(() => {
         v-model="chat.composer"
         class="v-composer-textarea"
         rows="2"
-        placeholder="输入消息，Shift+Enter 换行" aria-description="输入 /画 加画面描述可在回复内嵌生图"
+        aria-description="输入 /画 加画面描述可在回复内嵌生图"
         spellcheck="false"
         @select="rememberCaret"
         @click="rememberCaret"

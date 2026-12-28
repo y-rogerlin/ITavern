@@ -252,7 +252,7 @@ function onFileChange(event: Event): void {
   selectedFile.value = file;
   actionError.value = '';
   if (file && !/\.zip$/i.test(file.name)) {
-    actionError.value = '仅支持 .zip 格式的插件安装包（官方安装包通常命名为 .itavern-plugin.zip）。';
+    actionError.value = '仅支持 .zip 插件安装包。';
   }
 }
 
@@ -273,7 +273,7 @@ async function importSelected(): Promise<void> {
   if (busy.value) return;
   const file = selectedFile.value;
   if (!file) { actionError.value = '请先选择 .itavern-plugin.zip 安装包。'; return; }
-  if (!/\.zip$/i.test(file.name)) { actionError.value = '仅支持 .zip 格式的插件安装包（官方安装包通常命名为 .itavern-plugin.zip）。'; return; }
+  if (!/\.zip$/i.test(file.name)) { actionError.value = '仅支持 .zip 插件安装包。'; return; }
   if (!file.size) { actionError.value = '安装包为空，无法导入。'; return; }
   pending.value = 'import';
   actionError.value = '';
@@ -298,7 +298,6 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
         <div class="view-heading">
           <h1 class="view-title">插件</h1>
           <span class="view-count">{{ headerSummary }}</span>
-          <span class="view-sub">管理已安装与发现安装分开 · 启停即时生效</span>
         </div>
         <div class="view-actions">
           <button class="btn btn-secondary btn-sm" type="button" :disabled="plugins.loading" data-action="plugin-refresh" @click="refresh">{{ plugins.loading || plugins.stLoading ? '同步中…' : '刷新列表' }}</button>
@@ -525,15 +524,8 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
             </section>
           </template>
           <template v-else>
-            <div class="v-pl-install-intro" data-testid="plugin-install-panel">
-              <strong>安装新插件</strong><p>SillyTavern 兼容扩展 · 原生插件 · 本地安装包</p>
-            </div>
-            <section class="v-pl-section v-st-section v-st-section-install" aria-labelledby="v-pl-st-title">
+            <section class="v-pl-section v-st-section v-st-section-install" data-testid="plugin-install-panel" aria-labelledby="v-pl-st-title">
               <div class="v-pl-sec-head"><div class="v-pl-sec-title"><span class="v-pl-sec-index" aria-hidden="true">01</span><h2 id="v-pl-st-title">安装 SillyTavern 兼容扩展</h2><span class="tag">GitHub</span></div><span class="v-pl-sec-hint">实验性 · 独立沙箱 · 固定提交</span></div>
-          <div class="v-pl-notice v-st-notice" role="note">
-            <span class="v-pl-notice-icon" aria-hidden="true">!</span>
-            <p><strong>实验性兼容，仅支持部分第三方扩展。</strong>仅从可信 GitHub 仓库安装。<HelpTip text="兼容扩展与原生插件独立，运行在隔离沙箱中，不能直接访问宿主 DOM 或凭据。仅支持可静态兼容的 ST 扩展子集；安装会固定到具体提交，不运行 npm、安装钩子或子模块。" /></p>
-          </div>
           <div v-if="stActionError || plugins.stError" class="v-pl-alert v-st-alert" role="alert">
             <span class="v-pl-alert-icon" aria-hidden="true">!</span>
             <div class="v-pl-alert-copy">
@@ -649,7 +641,6 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
           <div class="v-pl-upload" :class="{ 'has-file': !!selectedFile }">
             <div class="v-pl-upload-copy">
               <strong>选择官方插件安装包</strong>
-              <p>仅支持 ZIP 格式的 ITavern 插件包（通常命名为 <code>.itavern-plugin.zip</code>）。选择的文件会以 Base64 编码提交到本机后端校验、解包并安装；官方源不可用时仍可在此离线导入。</p>
             </div>
             <div class="v-pl-upload-controls">
               <input
@@ -779,9 +770,6 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 .v-pl-selected span { color: var(--text-3); font-size: 9.5px; }
 
 /* SillyTavern sandboxed compatibility extensions */
-.v-st-notice { border-color: #5c491e; border-left-color: #d9a441; background: linear-gradient(100deg, rgba(208, 162, 21, .09), rgba(28, 27, 26, .75) 48%); }
-.v-st-notice strong { color: #f1d9ad; }
-.v-st-notice .v-pl-notice-icon { border-color: rgba(229, 196, 142, .55); background: rgba(208, 162, 21, .08); color: #f1d39a; }
 .v-st-install { display: flex; flex-direction: column; gap: 10px; padding: 14px 16px; border: 1px solid var(--line-2); border-radius: 12px; background: linear-gradient(160deg, rgba(36, 34, 31, .72), rgba(22, 21, 20, .9)); }
 .v-st-install-copy strong { display: block; color: var(--text-strong); font-size: 12px; font-weight: 600; }
 .v-st-install-copy p { margin: 4px 0 0; color: var(--text-3); font-size: 10.5px; line-height: 1.7; }
@@ -900,7 +888,6 @@ onMounted(() => { plugins.load(); plugins.loadSt(); });
 .v-plugin-inline .v-pl-notice { border-color: color-mix(in srgb, var(--accent) 32%, transparent); border-left-color: var(--accent); background: linear-gradient(100deg, color-mix(in srgb, var(--accent) 12%, transparent), color-mix(in srgb, var(--surface-panel) 84%, transparent) 48%); }
 .v-plugin-inline .v-pl-notice strong { color: var(--text-strong); }
 .v-plugin-inline .v-pl-notice-icon { border-color: color-mix(in srgb, var(--accent) 55%, transparent); background: color-mix(in srgb, var(--accent) 12%, transparent); color: var(--accent-hover); }
-.v-plugin-inline .v-st-notice { border-color: color-mix(in srgb, var(--warning) 35%, transparent); border-left-color: var(--warning); background: linear-gradient(100deg, color-mix(in srgb, var(--warning) 10%, transparent), color-mix(in srgb, var(--surface-panel) 86%, transparent) 48%); }
 .v-plugin-inline .v-st-field input, .v-plugin-inline .v-pl-file { background: color-mix(in srgb, var(--surface-canvas) 80%, transparent); }
 .v-plugin-inline .v-st-field input:focus { border-color: var(--accent); box-shadow: 0 0 0 2px color-mix(in srgb, var(--accent) 16%, transparent); }
 </style>
