@@ -46,10 +46,12 @@ async function main() {
     assert.equal(await page.locator('.v-conv-sidebar').isVisible(), true, 'normal conversation sidebar stays docked instead of behaving like a fullscreen drawer');
   });
 
-  await step('正常窗口模式左上角为 CSS 字母标识 IT，不含 img 品牌图片；页面没有请求品牌位图', async () => {
+  await step('左上角只保留 ITavern 文字，无方形图标/位图；会话侧栏与聊天主框为直角矩形外框', async () => {
     await page.waitForSelector('.v-chat-layout:not(.is-fullscreen)'); await page.waitForFunction(() => getComputedStyle(document.querySelector('.topbar')).display !== 'none');
-    assert.equal(await page.locator('.brand .brand-mark img').count(), 0); assert.equal(await page.locator('.brand .brand-glyph').innerText(), 'IT'); assert.equal(await page.locator('.brand-name').innerText(), 'ITavern');
-    const style = await page.locator('.brand-glyph').evaluate((el) => { const s = getComputedStyle(el); return { display: s.display, color: s.color, bg: s.backgroundImage, w: s.width, h: s.height }; }); assert.ok(['flex', 'inline-flex'].includes(style.display)); assert.equal(style.w, '29px'); assert.ok(style.bg.includes('linear-gradient'));
+    assert.equal(await page.locator('.brand img, .brand svg, .brand-mark, .brand-glyph').count(), 0, 'brand has no square icon or image'); assert.equal((await page.locator('.brand').innerText()).trim(), 'ITavern'); assert.equal(await page.locator('.brand-name').innerText(), 'ITavern');
+    const frames = await page.evaluate(() => Object.fromEntries(['.v-conv-sidebar', '.v-thread', '.v-composer-inner', '.v-message'].map((sel) => { const el = document.querySelector(sel), s = getComputedStyle(el); return [sel, { top: s.borderTopLeftRadius, bottom: s.borderBottomLeftRadius, right: s.borderTopRightRadius, width: el.getBoundingClientRect().width }]; })));
+    assert.equal(frames['.v-conv-sidebar'].top, '0px', 'conversation sidebar outer frame is square'); assert.equal(frames['.v-conv-sidebar'].bottom, '0px'); assert.equal(frames['.v-thread'].top, '0px', 'chat main frame is square'); assert.equal(frames['.v-thread'].right, '0px'); assert.notEqual(frames['.v-composer-inner'].top, '0px', 'inner composer styling is preserved'); assert.notEqual(frames['.v-message'].top, '0px', 'message bubbles keep their own styling');
+    await page.screenshot({ path: path.join(ROOT, 'screenshots', 'v1.3.5-square-chat-brand.png') });
   });
 
   await step('对话后台头部刷新与关闭按钮同高、等圆、 flex 居中且无 padding/line-height 偏移', async () => {

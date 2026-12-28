@@ -83,7 +83,6 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
   <div id="app" :class="{ 'is-chat-immersive': app.view === 'chat' && chat.fullscreen, 'is-chat-backstage': app.view === 'chat' && chat.backstageOpen }">
     <header class="topbar">
       <button class="brand" type="button" title="ITavern · 对话工作台" @click="app.setView('chat')">
-        <span class="brand-mark brand-glyph" aria-hidden="true">IT</span>
         <span class="brand-name">ITavern</span>
       </button>
       <nav class="ws-tabs" aria-label="工作区">
