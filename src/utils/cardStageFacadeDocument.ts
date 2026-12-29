@@ -22,11 +22,28 @@ export const CARD_STAGE_FACADE_ACK_TYPE = 'itavern-stage-facade-result';
 export const CARD_STAGE_FACADE_TELEMETRY_TYPE = 'itavern-stage-telemetry';
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 
+export interface CardStageFacadeChatReadMessage {
+  message_id: number;
+  name: string;
+  role: string;
+  message: string;
+}
+
+/** Bounded, plain chat view copied from a snapshot lease; never contains other snapshot sections. */
+export interface CardStageFacadeChatReadModel {
+  messages: CardStageFacadeChatReadMessage[];
+}
+
+export interface CardStageFacadePacketOptions {
+  snapshot?: CardStageSnapshot;
+}
+
 export interface CardStageFacadeExecutionPacket {
   type: typeof CARD_STAGE_FACADE_PACKET_TYPE;
   protocolVersion: typeof CARD_STAGE_FACADE_PROTOCOL_VERSION;
   nonce: string;
   scripts: CardStageExecutionPacketScript[];
+  readModel?: CardStageFacadeChatReadModel;
 }
 
 export interface CardStageFacadeScriptError {
@@ -61,13 +78,22 @@ export interface CardStageFacadeHostApiSignature {
   count: number;
 }
 
+export interface CardStageFacadeHostApiRangeStat {
+  label: string;
+  count: number;
+}
+
 export interface CardStageFacadeHostApiCall {
   name: string;
   count: number;
   rejected: number;
   threw: number;
+  succeeded: number;
+  returnedMessageCount: number;
   signatures: CardStageFacadeHostApiSignature[];
   omittedSignatures: number;
+  ranges: CardStageFacadeHostApiRangeStat[];
+  omittedRanges: number;
 }
 
 export interface CardStageFacadeHostEventName {
@@ -84,6 +110,8 @@ export interface CardStageFacadeHostDiagnostics {
     total: number;
     rejected: number;
     threw: number;
+    succeeded: number;
+    returnedMessageCount: number;
     calls: CardStageFacadeHostApiCall[];
     droppedNames: number;
     droppedCalls: number;
@@ -119,7 +147,7 @@ export type CardStageFacadeTelemetryErrorCode =
   | 'error' | 'type-error' | 'reference-error' | 'reference-missing' | 'not-callable' | 'not-iterable'
   | 'null-property-read' | 'null-property-write' | 'null-destructure' | 'syntax-error' | 'security-error'
   | 'dom-exception' | 'range-error' | 'uri-error' | 'eval-error' | 'aggregate-error' | 'quota-exceeded'
-  | 'host-api-unavailable' | 'non-error' | 'non-error-rejection' | 'resource-error';
+  | 'host-api-unavailable' | 'host-api-invalid-arguments' | 'non-error' | 'non-error-rejection' | 'resource-error';
 
 export interface CardStageFacadeTelemetryErrorEntry {
   kind: 'error' | 'unhandledrejection';
@@ -225,19 +253,72 @@ export function buildCardStageFacadeSrcdoc(
   return document;
 }
 
-/** Copies only id/name/source into the in-memory packet; sources are never serialized into srcdoc. */
+const MAX_FACADE_READ_MESSAGES = 512;
+const FACADE_READ_ROLES = new Set(['system', 'user', 'assistant']);
+
+/** Copies only the active swipe text and stable display fields of snapshot messages. */
+export function buildCardStageChatReadModel(snapshot: CardStageSnapshot): CardStageFacadeChatReadModel {
+  if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)
+    || snapshot.kind !== 'card-stage.snapshot' || snapshot.readOnly !== true) {
+    throw new Error('invalid card stage facade read model snapshot');
+  }
+  const chat: unknown = snapshot.chat;
+  if (chat === null || typeof chat !== 'object' || Array.isArray(chat)) {
+    throw new Error('invalid card stage facade read model chat');
+  }
+  const rawMessages = (chat as Record<string, unknown>).messages;
+  if (!Array.isArray(rawMessages) || rawMessages.length > MAX_FACADE_READ_MESSAGES) {
+    throw new Error('invalid card stage facade read model messages');
+  }
+  const messages: CardStageFacadeChatReadMessage[] = [];
+  let expectedIndex: number | null = null;
+  for (const raw of rawMessages) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
+      throw new Error('invalid card stage facade read model message');
+    }
+    const item = raw as Record<string, unknown>;
+    const index = item.index;
+    const role = item.role;
+    const content = item.content;
+    if (typeof index !== 'number' || !Number.isSafeInteger(index) || index < 0) {
+      throw new Error('invalid card stage facade read model message index');
+    }
+    if (typeof role !== 'string' || !FACADE_READ_ROLES.has(role) || typeof content !== 'string') {
+      throw new Error('invalid card stage facade read model message fields');
+    }
+    if (expectedIndex !== null && index !== expectedIndex) {
+      throw new Error('card stage facade read model messages must be contiguous');
+    }
+    const name = typeof item.name === 'string' ? item.name : '';
+    messages.push({ message_id: index, name, role, message: content });
+    expectedIndex = index + 1;
+  }
+  return { messages };
+}
+
+/** Copies only id/name/source and, when supplied, a minimal chat read model; never serializes srcdoc. */
 export function buildCardStageFacadePacket(
   nonce: string,
   scripts: readonly CardStageRuntimeScript[],
+  options?: CardStageFacadePacketOptions,
 ): CardStageFacadeExecutionPacket {
   assertNonce(nonce);
   assertScripts(scripts);
-  return {
+  const packet: CardStageFacadeExecutionPacket = {
     type: CARD_STAGE_FACADE_PACKET_TYPE,
     protocolVersion: CARD_STAGE_FACADE_PROTOCOL_VERSION,
     nonce,
     scripts: scripts.map((script) => ({ id: script.id, name: script.name, source: script.source })),
   };
+  if (options !== undefined) {
+    if (options === null || typeof options !== 'object' || Array.isArray(options)) {
+      throw new Error('invalid card stage facade packet options');
+    }
+    const keys = Object.keys(options);
+    if (keys.some((key) => key !== 'snapshot')) throw new Error('invalid card stage facade packet options');
+    if (options.snapshot !== undefined) packet.readModel = buildCardStageChatReadModel(options.snapshot);
+  }
+  return packet;
 }
 
 const RAW_BOOTSTRAP_OPEN = '<script data-stage-execution-bootstrap="probe-only">';
@@ -251,6 +332,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var nativeParent = nativeWindow.parent;
   var nativePost = nativeParent && typeof nativeParent.postMessage === 'function' ? nativeParent.postMessage.bind(nativeParent) : null;
   var nativeNow = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now.bind(performance) : null;
+  var NativePromise = nativeWindow.Promise;
   // Saved before instrumentation so telemetry polling never counts itself or depends on card-modified globals.
   var nativeTimers = {
     setTimeout: typeof nativeWindow.setTimeout === 'function' ? nativeWindow.setTimeout.bind(nativeWindow) : null,
@@ -463,6 +545,16 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var MAX_HOST_CALL_SIGNATURES = 8;
   var MAX_HOST_CALL_ARGS = 16;
   var MAX_HOST_UNKNOWN_CONSTANTS = 32;
+  var MAX_HOST_RANGE_CATEGORIES = 24;
+  var MAX_CHAT_READ_MESSAGES = 512;
+  var MAX_SAFE_INTEGER = 9007199254740991;
+  var HOST_INVALID_ARGUMENTS_CODE = 'ITA_HOST_API_INVALID_ARGUMENTS';
+  var CHAT_ROLE_VALUES = Object.create(null);
+  CHAT_ROLE_VALUES.system = true;
+  CHAT_ROLE_VALUES.user = true;
+  CHAT_ROLE_VALUES.assistant = true;
+  var chatReadAvailable = false;
+  var chatReadMessages = Object.freeze([]);
   var API_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
   var HOST_EVENT_REPORT_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
   var HOST_EVENT_VALUES = [
@@ -484,7 +576,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   HOST_EVENT_ALIASES.chat_changed = 'chat_id_changed';
   HOST_EVENT_ALIASES.GENERATION_END = 'generation_ended';
   HOST_EVENT_ALIASES.generation_end = 'generation_ended';
-  var hostApiTotals = { total: 0, rejected: 0, threw: 0, droppedNames: 0, droppedCalls: 0 };
+  var hostApiTotals = { total: 0, rejected: 0, threw: 0, succeeded: 0, returnedMessageCount: 0, droppedNames: 0, droppedCalls: 0 };
   var hostApiRecords = new Map();
   var hostEventTotals = { registrations: 0, emits: 0, removals: 0, activeListeners: 0, droppedNames: 0, droppedCalls: 0, droppedUnknownConstants: 0 };
   var hostEventRecords = new Map();
@@ -502,6 +594,18 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   TavernHelperUnavailableError.prototype = Object.create(Error.prototype);
   TavernHelperUnavailableError.prototype.constructor = TavernHelperUnavailableError;
 
+  function TavernHelperInvalidArgumentsError(apiName) {
+    var safeName = safeSymbol(apiName);
+    var error = new Error(safeName ? 'ITA host API invalid arguments: ' + safeName : 'ITA host API invalid arguments');
+    try { Object.setPrototypeOf(error, TavernHelperInvalidArgumentsError.prototype); } catch (ignored) {}
+    error.name = 'TavernHelperInvalidArgumentsError';
+    error.code = HOST_INVALID_ARGUMENTS_CODE;
+    if (safeName) error.api = safeName;
+    return error;
+  }
+  TavernHelperInvalidArgumentsError.prototype = Object.create(Error.prototype);
+  TavernHelperInvalidArgumentsError.prototype.constructor = TavernHelperInvalidArgumentsError;
+
   function argumentTypeName(value) {
     try {
       if (value === null) return 'null';
@@ -509,19 +613,92 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       return typeof value;
     } catch (ignored) { return 'unknown'; }
   }
+  function isChatMessagesApiName(name) {
+    return name === 'getChatMessages' || name === 'TavernHelper.getChatMessages' || name === 'SillyTavern.getChatMessages';
+  }
+  function isSafeInteger(value) {
+    return typeof value === 'number' && isFinite(value) && Math.floor(value) === value && Math.abs(value) <= MAX_SAFE_INTEGER;
+  }
+  function parseRangeInteger(text) {
+    if (!/^-?\\d+$/.test(text)) return null;
+    var value = Number(text);
+    if (!isSafeInteger(value)) return null;
+    return value === 0 ? 0 : value;
+  }
+  function normalizeRangeEndpoint(token) {
+    if (token === 'latest' || token === 'last') return 'latest';
+    return parseRangeInteger(token);
+  }
+  function parseChatRange(value) {
+    if (typeof value === 'number') {
+      if (!isSafeInteger(value)) return null;
+      var number = value === 0 ? 0 : value;
+      return { rawType: 'number', kind: 'single', start: number, end: number };
+    }
+    if (typeof value !== 'string') return null;
+    var text = value.trim().replace(/\\{\\{\\s*lastMessageId\\s*\\}\\}/g, 'latest');
+    text = text.split('$' + '{lastMessageId}').join('latest');
+    if (!text) return null;
+    if (text === 'latest' || text === 'last') return { rawType: 'string', kind: 'single', start: 'latest', end: 'latest' };
+    var single = normalizeRangeEndpoint(text);
+    if (single !== null) return { rawType: 'string', kind: 'single', start: single, end: single };
+    var range = /^(-?\\d+|latest|last)\\s*-\\s*(-?\\d+|latest|last)?$/.exec(text);
+    if (!range) return null;
+    var start = normalizeRangeEndpoint(range[1]);
+    var end = range[2] === undefined ? null : normalizeRangeEndpoint(range[2]);
+    if (start === null || (range[2] !== undefined && end === null)) return null;
+    return { rawType: 'string', kind: 'range', start: start, end: end };
+  }
+  function chatRangeTelemetryLabel(value) {
+    var parsed = parseChatRange(value);
+    if (parsed === null) {
+      if (typeof value === 'number') return 'number:invalid';
+      if (typeof value === 'string') return 'invalid-string:length=' + Math.min(value.length, MAX_COUNTER);
+      return 'invalid:' + argumentTypeName(value);
+    }
+    function endpoint(token) { return token === 'latest' ? 'latest' : String(token); }
+    if (parsed.kind === 'single') return parsed.rawType + ':' + endpoint(parsed.start);
+    return parsed.rawType + '-range:' + endpoint(parsed.start) + '-' + (parsed.end === null ? 'open' : endpoint(parsed.end));
+  }
+  function recordHostApiRange(record, args) {
+    var label;
+    try { label = chatRangeTelemetryLabel(args.length > 0 ? args[0] : undefined); }
+    catch (ignored) { label = 'unreadable'; }
+    var existing = record.rangeIndex.get(label);
+    if (existing) { bump(existing, 'count'); return; }
+    if (record.ranges.length >= MAX_HOST_RANGE_CATEGORIES) { bump(record, 'omittedRanges'); return; }
+    var entry = { label: label, count: 1 };
+    record.ranges.push(entry);
+    record.rangeIndex.set(label, entry);
+  }
+  function bumpHostApiOutcome(record, outcome, returned) {
+    if (outcome !== 'rejected' && outcome !== 'threw' && outcome !== 'succeeded') return;
+    bump(hostApiTotals, outcome);
+    if (record) bump(record, outcome);
+    if (outcome !== 'succeeded') return;
+    if (typeof returned !== 'number' || !isFinite(returned) || returned < 0 || returned > MAX_COUNTER) returned = 0;
+    returned = Math.floor(returned);
+    if (returned > 0) {
+      hostApiTotals.returnedMessageCount = Math.min(MAX_COUNTER, hostApiTotals.returnedMessageCount + returned);
+      if (record) record.returnedMessageCount = Math.min(MAX_COUNTER, record.returnedMessageCount + returned);
+    }
+  }
   function recordHostApiCall(name, outcome, args) {
     bump(hostApiTotals, 'total');
-    if (outcome === 'rejected') bump(hostApiTotals, 'rejected'); else bump(hostApiTotals, 'threw');
     var safeName = typeof name === 'string' ? safeSymbol(name) : null;
-    if (!safeName) { bump(hostApiTotals, 'droppedCalls'); return; }
+    if (!safeName) { bump(hostApiTotals, 'droppedCalls'); bumpHostApiOutcome(null, outcome, 0); return; }
     var record = hostApiRecords.get(safeName);
     if (!record) {
-      if (hostApiRecords.size >= MAX_HOST_API_NAMES) { bump(hostApiTotals, 'droppedNames'); bump(hostApiTotals, 'droppedCalls'); return; }
-      record = { name: safeName, count: 0, rejected: 0, threw: 0, signatures: [], signatureIndex: new Map(), omittedSignatures: 0 };
+      if (hostApiRecords.size >= MAX_HOST_API_NAMES) { bump(hostApiTotals, 'droppedNames'); bump(hostApiTotals, 'droppedCalls'); bumpHostApiOutcome(null, outcome, 0); return; }
+      record = {
+        name: safeName, count: 0, rejected: 0, threw: 0, succeeded: 0, returnedMessageCount: 0,
+        signatures: [], signatureIndex: new Map(), omittedSignatures: 0,
+        ranges: [], rangeIndex: new Map(), omittedRanges: 0
+      };
       hostApiRecords.set(safeName, record);
     }
     bump(record, 'count');
-    bump(record, outcome === 'rejected' ? 'rejected' : 'threw');
+    bumpHostApiOutcome(record, outcome, 0);
     var argCount = 0;
     try { argCount = args.length; } catch (ignored) { argCount = 0; }
     if (!(argCount >= 0) || argCount > MAX_COUNTER) argCount = 0;
@@ -530,19 +707,141 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     for (var i = 0; i < keep; i += 1) types.push(argumentTypeName(args[i]));
     var signatureKey = String(argCount) + ':' + types.join(',');
     var signature = record.signatureIndex.get(signatureKey);
-    if (signature) { bump(signature, 'count'); return; }
-    if (record.signatures.length < MAX_HOST_CALL_SIGNATURES) {
+    if (signature) bump(signature, 'count');
+    else if (record.signatures.length < MAX_HOST_CALL_SIGNATURES) {
       signature = { argCount: argCount, types: types, count: 1 };
       record.signatures.push(signature);
       record.signatureIndex.set(signatureKey, signature);
     } else bump(record, 'omittedSignatures');
+    if (isChatMessagesApiName(safeName)) recordHostApiRange(record, args);
+  }
+  function recordHostApiCompletion(name, outcome, returned) {
+    var safeName = typeof name === 'string' ? safeSymbol(name) : null;
+    bumpHostApiOutcome(safeName ? hostApiRecords.get(safeName) || null : null, outcome, returned);
   }
   function createUnavailableApi(name) {
     return function () {
       var args = arguments;
       recordHostApiCall(name, 'rejected', args);
-      return Promise.reject(new TavernHelperUnavailableError(name));
+      return NativePromise.reject(new TavernHelperUnavailableError(name));
     };
+  }
+  function parseChatOptions(raw) {
+    if (raw === undefined) return { roleFilter: null };
+    if (!isRecord(raw)) return null;
+    var keys = Object.keys(raw);
+    for (var i = 0; i < keys.length; i += 1) {
+      if (keys[i] !== 'role' && keys[i] !== 'hide_state' && keys[i] !== 'include_swipes') return null;
+    }
+    var role = raw.role;
+    var roleFilter = null;
+    if (role !== undefined) {
+      if (typeof role === 'string') {
+        if (role === 'all') roleFilter = null;
+        else if (CHAT_ROLE_VALUES[role] === true) { roleFilter = Object.create(null); roleFilter[role] = true; }
+        else return null;
+      } else if (Array.isArray(role)) {
+        var selected = Object.create(null);
+        var includeAll = false;
+        for (var j = 0; j < role.length; j += 1) {
+          var entry = role[j];
+          if (typeof entry !== 'string') return null;
+          if (entry === 'all') includeAll = true;
+          else if (CHAT_ROLE_VALUES[entry] === true) selected[entry] = true;
+          else return null;
+        }
+        roleFilter = includeAll ? null : selected;
+      } else return null;
+    }
+    if (raw.hide_state !== undefined && raw.hide_state !== 'all') return null;
+    if (raw.include_swipes !== undefined && raw.include_swipes !== false) return null;
+    return { roleFilter: roleFilter };
+  }
+  function queryChatMessages(range, rawOptions) {
+    var parsed = parseChatRange(range);
+    if (parsed === null) return null;
+    var options = parseChatOptions(rawOptions);
+    if (options === null) return null;
+    var length = chatReadMessages.length;
+    if (length === 0) return [];
+    var oldest = chatReadMessages[0].message_id;
+    function position(token) {
+      if (token === 'latest') return length - 1;
+      return token < 0 ? length + token : token - oldest;
+    }
+    var first;
+    var last;
+    if (parsed.kind === 'single') {
+      first = position(parsed.start);
+      last = first;
+    } else {
+      first = Math.max(0, position(parsed.start));
+      last = parsed.end === null ? length - 1 : Math.min(length - 1, position(parsed.end));
+    }
+    if (first < 0) first = 0;
+    if (last > length - 1) last = length - 1;
+    if (first > last) return [];
+    var result = [];
+    for (var i = first; i <= last; i += 1) {
+      var stored = chatReadMessages[i];
+      if (options.roleFilter !== null && options.roleFilter[stored.role] !== true) continue;
+      result.push({ message_id: stored.message_id, name: stored.name, role: stored.role, message: stored.message });
+    }
+    return result;
+  }
+  function invokeGetLastMessageId() {
+    return chatReadMessages.length === 0 ? -1 : chatReadMessages[chatReadMessages.length - 1].message_id;
+  }
+  function createReadApi(name, resultCountsMessages) {
+    return function () {
+      var args = arguments;
+      if (!chatReadAvailable) {
+        recordHostApiCall(name, 'rejected', args);
+        return NativePromise.reject(new TavernHelperUnavailableError(name));
+      }
+      recordHostApiCall(name, 'pending', args);
+      var value;
+      try {
+        value = resultCountsMessages
+          ? queryChatMessages(args.length > 0 ? args[0] : undefined, args.length > 1 ? args[1] : undefined)
+          : invokeGetLastMessageId();
+      } catch (error) {
+        recordHostApiCompletion(name, 'threw', 0);
+        return NativePromise.reject(error);
+      }
+      if (value === null) {
+        recordHostApiCompletion(name, 'rejected', 0);
+        return NativePromise.reject(new TavernHelperInvalidArgumentsError(name));
+      }
+      var returned = resultCountsMessages ? value.length : 0;
+      recordHostApiCompletion(name, 'succeeded', returned);
+      // Upstream getLastMessageId is synchronous; callers interpolate it directly into range strings.
+      if (!resultCountsMessages) return value;
+      return NativePromise.resolve(value);
+    };
+  }
+  function validateChatReadModel(raw) {
+    try {
+      if (!isRecord(raw)) return null;
+      var keys = Object.keys(raw);
+      if (keys.length !== 1 || keys[0] !== 'messages' || !Array.isArray(raw.messages) || raw.messages.length > MAX_CHAT_READ_MESSAGES) return null;
+      var messages = [];
+      var previous = null;
+      for (var i = 0; i < raw.messages.length; i += 1) {
+        var item = raw.messages[i];
+        if (!isRecord(item)) return null;
+        var itemKeys = Object.keys(item);
+        if (itemKeys.length !== 4 || !Object.prototype.hasOwnProperty.call(item, 'message_id')
+          || !Object.prototype.hasOwnProperty.call(item, 'role') || !Object.prototype.hasOwnProperty.call(item, 'name')
+          || !Object.prototype.hasOwnProperty.call(item, 'message')) return null;
+        if (!isSafeInteger(item.message_id) || item.message_id < 0 || CHAT_ROLE_VALUES[item.role] !== true
+          || typeof item.name !== 'string' || typeof item.message !== 'string') return null;
+        if (previous !== null && item.message_id !== previous + 1) return null;
+        messages.push(Object.freeze({ message_id: item.message_id, name: item.name, role: item.role, message: item.message }));
+        previous = item.message_id;
+      }
+      return Object.freeze(messages);
+    } catch (ignored) { return null; }
   }
 
   function eventTelemetryName(key) {
@@ -666,6 +965,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     target.tavern_events = constants;
     var known = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration'];
     for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('TavernHelper.' + known[i]);
+    target.getLastMessageId = createReadApi('TavernHelper.getLastMessageId', false);
+    target.getChatMessages = createReadApi('TavernHelper.getChatMessages', true);
     var cache = new Map();
     return new Proxy(target, {
       get: function (ignored, property) {
@@ -688,6 +989,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     Object.defineProperty(target, 'extensionSettings', { value: undefined, enumerable: true, writable: false, configurable: false });
     var known = ['getRequestHeaders', 'deleteLastMessage', 'stopGeneration', 'stopGenerationById', 'stopAllGeneration', 'generate', 'generateRaw', 'triggerSlash', 'getLastMessageId', 'getChatMessages', 'getLorebookEntries', 'getContext'];
     for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('SillyTavern.' + known[i]);
+    target.getLastMessageId = createReadApi('SillyTavern.getLastMessageId', false);
+    target.getChatMessages = createReadApi('SillyTavern.getChatMessages', true);
     var cache = new Map();
     return new Proxy(target, {
       get: function (ignored, property) {
@@ -721,7 +1024,11 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     provisions.SillyTavern = createHostSillyTavern(bus, constants);
     provisions.TavernHelperUnavailableError = TavernHelperUnavailableError;
     var bare = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
-    for (var i = 0; i < bare.length; i += 1) provisions[bare[i]] = createUnavailableApi(bare[i]);
+    for (var i = 0; i < bare.length; i += 1) {
+      if (bare[i] === 'getLastMessageId') provisions[bare[i]] = createReadApi('getLastMessageId', false);
+      else if (bare[i] === 'getChatMessages') provisions[bare[i]] = createReadApi('getChatMessages', true);
+      else provisions[bare[i]] = createUnavailableApi(bare[i]);
+    }
     return provisions;
   }
   function hostFacadeDiagnostics() {
@@ -729,8 +1036,11 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     hostApiRecords.forEach(function (record) {
       calls.push({
         name: record.name, count: record.count, rejected: record.rejected, threw: record.threw,
+        succeeded: record.succeeded, returnedMessageCount: record.returnedMessageCount,
         signatures: record.signatures.map(function (signature) { return { argCount: signature.argCount, types: signature.types.slice(), count: signature.count }; }),
-        omittedSignatures: record.omittedSignatures
+        omittedSignatures: record.omittedSignatures,
+        ranges: record.ranges.map(function (range) { return { label: range.label, count: range.count }; }),
+        omittedRanges: record.omittedRanges
       });
     });
     var names = [];
@@ -740,7 +1050,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var unknownConstants = [];
     hostUnknownEventConstants.forEach(function (entry) { unknownConstants.push({ name: entry.name, count: entry.count }); });
     return {
-      apiCalls: { total: hostApiTotals.total, rejected: hostApiTotals.rejected, threw: hostApiTotals.threw, calls: calls, droppedNames: hostApiTotals.droppedNames, droppedCalls: hostApiTotals.droppedCalls },
+      apiCalls: { total: hostApiTotals.total, rejected: hostApiTotals.rejected, threw: hostApiTotals.threw, succeeded: hostApiTotals.succeeded, returnedMessageCount: hostApiTotals.returnedMessageCount, calls: calls, droppedNames: hostApiTotals.droppedNames, droppedCalls: hostApiTotals.droppedCalls },
       events: { registrations: hostEventTotals.registrations, emits: hostEventTotals.emits, removals: hostEventTotals.removals, activeListeners: hostEventTotals.activeListeners, names: names, droppedNames: hostEventTotals.droppedNames, droppedCalls: hostEventTotals.droppedCalls, unknownConstants: unknownConstants, droppedUnknownConstants: hostEventTotals.droppedUnknownConstants }
     };
   }
@@ -901,6 +1211,11 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       var unavailableApi = null;
       if (typeof rawMessage === 'string' && rawMessage.indexOf('ITA host API unavailable: ') === 0) unavailableApi = safeSymbol(rawMessage.slice('ITA host API unavailable: '.length));
       return { code: 'host-api-unavailable', name: 'TavernHelperUnavailableError', api: unavailableApi || undefined };
+    }
+    if (rawCode === HOST_INVALID_ARGUMENTS_CODE) {
+      var invalidArgumentsApi = null;
+      if (typeof rawMessage === 'string' && rawMessage.indexOf('ITA host API invalid arguments: ') === 0) invalidArgumentsApi = safeSymbol(rawMessage.slice('ITA host API invalid arguments: '.length));
+      return { code: 'host-api-invalid-arguments', name: 'TavernHelperInvalidArgumentsError', api: invalidArgumentsApi || undefined };
     }
     if (rawName === null && rawMessage === null) return { code: rejection ? 'non-error-rejection' : 'non-error', name: 'NonError' };
     var name = rawName !== null && rawName.length <= 80 && KNOWN_ERROR_NAME_RE.test(rawName) ? rawName : 'Error';
@@ -1287,8 +1602,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       var item = data.scripts[i];
       if (!isRecord(item) || typeof item.id !== 'string' || typeof item.name !== 'string' || typeof item.source !== 'string') return;
     }
+    var incomingReadModel = null;
+    if (data.readModel !== undefined) {
+      incomingReadModel = validateChatReadModel(data.readModel);
+      if (incomingReadModel === null) return;
+    }
     if (!phaseRendered()) { if (pending === null) pending = data; return; }
     started = true;
+    if (incomingReadModel !== null) {
+      chatReadMessages = incomingReadModel;
+      chatReadAvailable = true;
+    }
     run(data.scripts);
   }
 

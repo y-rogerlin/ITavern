@@ -91,6 +91,7 @@ function sanitizeError(rawName, rawMessage) {
   if ((match = /^([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,5}) is not a (function|constructor)$/.exec(message))) return { name, message: match[1] + ' is not a ' + match[2] };
   if ((match = /^([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,5}) is not iterable$/.exec(message))) return { name, message: match[1] + ' is not iterable' };
   if (name === 'TavernHelperUnavailableError' && /^ITA host API unavailable(?:: [A-Za-z_$][A-Za-z0-9_$.]{0,127})?$/.test(message)) return { name, message };
+  if (name === 'TavernHelperInvalidArgumentsError' && /^ITA host API invalid arguments(?:: [A-Za-z_$][A-Za-z0-9_$.]{0,127})?$/.test(message)) return { name, message };
   if (message === 'Cannot convert undefined or null to object' || message === 'Assignment to constant variable.') return { name, message };
   if (name === 'SecurityError' || name === 'DOMException') return { name, message: '<redacted:security:length=' + message.length + ';digest=' + sha256(message).slice(0, 8) + '>' };
   let kind = 'other';
@@ -103,8 +104,9 @@ function sanitizeError(rawName, rawMessage) {
   return { name, message: '<redacted:' + kind + ':' + message.length + ':' + sha256(message).slice(0, 8) + '>' };
 }
 
-const TELEMETRY_ERROR_CODES = new Set(['error', 'type-error', 'reference-error', 'reference-missing', 'not-callable', 'not-iterable', 'null-property-read', 'null-property-write', 'null-destructure', 'syntax-error', 'security-error', 'dom-exception', 'range-error', 'uri-error', 'eval-error', 'aggregate-error', 'quota-exceeded', 'host-api-unavailable', 'non-error', 'non-error-rejection', 'resource-error']);
-const TELEMETRY_ERROR_NAMES = new Set(['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'URIError', 'EvalError', 'AggregateError', 'DOMException', 'SecurityError', 'QuotaExceededError', 'NotAllowedError', 'InvalidStateError', 'DataCloneError', 'AbortError', 'NonError', 'TavernHelperUnavailableError']);
+const TELEMETRY_ERROR_CODES = new Set(['error', 'type-error', 'reference-error', 'reference-missing', 'not-callable', 'not-iterable', 'null-property-read', 'null-property-write', 'null-destructure', 'syntax-error', 'security-error', 'dom-exception', 'range-error', 'uri-error', 'eval-error', 'aggregate-error', 'quota-exceeded', 'host-api-unavailable', 'host-api-invalid-arguments', 'non-error', 'non-error-rejection', 'resource-error']);
+const TELEMETRY_ERROR_NAMES = new Set(['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'URIError', 'EvalError', 'AggregateError', 'DOMException', 'SecurityError', 'QuotaExceededError', 'NotAllowedError', 'InvalidStateError', 'DataCloneError', 'AbortError', 'NonError', 'TavernHelperUnavailableError', 'TavernHelperInvalidArgumentsError']);
+const HOST_RANGE_LABEL_RE = /^(?:number:(?:-?\d{1,16}|invalid)|string:(?:-?\d{1,16}|latest)|string-range:(?:-?\d{1,16}|latest)-(?:-?\d{1,16}|latest|open)|invalid-string:length=\d{1,10}(?::hex=[0-9a-f.]{1,191})?|invalid:[a-z]+|unreadable)$/;
 const HOST_LIMITS = { apiNames: 96, eventNames: 128, signatures: 8, argTypes: 16, unknownConstants: 32, retainedSamples: 8 };
 const HOST_ARG_TYPES = new Set(['undefined', 'null', 'boolean', 'number', 'string', 'function', 'object', 'array', 'bigint', 'symbol', 'unknown']);
 const HOST_API_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}$/;
@@ -131,7 +133,7 @@ function sanitizeTelemetry(raw, nonce) {
       const parts = item.symbol.split('.');
       if (parts.length >= 1 && parts.length <= 5 && parts.every((part) => IDENT_RE.test(part))) entry.symbol = item.symbol;
     }
-    if (code === 'host-api-unavailable' && name === 'TavernHelperUnavailableError' && typeof item.api === 'string' && HOST_API_NAME_RE.test(item.api)) entry.api = item.api;
+    if (((code === 'host-api-unavailable' && name === 'TavernHelperUnavailableError') || (code === 'host-api-invalid-arguments' && name === 'TavernHelperInvalidArgumentsError')) && typeof item.api === 'string' && HOST_API_NAME_RE.test(item.api)) entry.api = item.api;
     if (item.value === 'undefined' || item.value === 'null') entry.value = item.value;
     entry.line = telemetryCount(item.line);
     entry.column = telemetryCount(item.column);
@@ -177,7 +179,14 @@ function sanitizeHostFacade(raw) {
   for (const item of (Array.isArray(a.calls) ? a.calls : []).slice(0, HOST_LIMITS.apiNames)) {
     if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.name !== 'string' || !HOST_API_NAME_RE.test(item.name)) continue;
     const count = telemetryCount(item.count); const rejected = telemetryCount(item.rejected); const threw = telemetryCount(item.threw); const omittedSignatures = telemetryCount(item.omittedSignatures);
-    if (count === null || rejected === null || threw === null || omittedSignatures === null || rejected + threw > count) continue;
+    const succeeded = telemetryCount(item.succeeded); const returnedMessageCount = telemetryCount(item.returnedMessageCount); const omittedRanges = telemetryCount(item.omittedRanges);
+    if (count === null || rejected === null || threw === null || succeeded === null || returnedMessageCount === null || omittedSignatures === null || omittedRanges === null || rejected + threw + succeeded > count) continue;
+    const ranges = [];
+    for (const range of (Array.isArray(item.ranges) ? item.ranges : []).slice(0, 24)) {
+      if (!range || typeof range !== 'object' || Array.isArray(range) || typeof range.label !== 'string' || !HOST_RANGE_LABEL_RE.test(range.label)) continue;
+      const rangeCount = telemetryCount(range.count);
+      if (rangeCount !== null) ranges.push({ label: range.label, count: rangeCount });
+    }
     const signatures = [];
     for (const sig of (Array.isArray(item.signatures) ? item.signatures : []).slice(0, HOST_LIMITS.signatures)) {
       if (!sig || typeof sig !== 'object' || Array.isArray(sig)) continue;
@@ -191,7 +200,7 @@ function sanitizeHostFacade(raw) {
       if (sigCount === null) continue;
       signatures.push({ argCount, types, count: sigCount });
     }
-    calls.push({ name: item.name, count, rejected, threw, signatures, omittedSignatures });
+    calls.push({ name: item.name, count, rejected, threw, succeeded, returnedMessageCount, signatures, omittedSignatures, ranges, omittedRanges });
   }
   const e = raw.events && typeof raw.events === 'object' && !Array.isArray(raw.events) ? raw.events : {};
   const names = [];
@@ -210,7 +219,7 @@ function sanitizeHostFacade(raw) {
   const countOrZero = (value) => telemetryCount(value) ?? 0;
   return {
     apiCalls: {
-      total: countOrZero(a.total), rejected: countOrZero(a.rejected), threw: countOrZero(a.threw), calls,
+      total: countOrZero(a.total), rejected: countOrZero(a.rejected), threw: countOrZero(a.threw), succeeded: countOrZero(a.succeeded), returnedMessageCount: countOrZero(a.returnedMessageCount), calls,
       droppedNames: countOrZero(a.droppedNames), droppedCalls: countOrZero(a.droppedCalls),
     },
     events: {
@@ -447,7 +456,7 @@ async function main() {
 
   const nonce = crypto.randomBytes(32).toString('hex');
   const srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, scripts);
-  const packet = buildCardStageFacadePacket(nonce, scripts);
+  const packet = buildCardStageFacadePacket(nonce, scripts, { snapshot });
   assert.ok(!srcdoc.includes(leaseToken), 'lease token never enters srcdoc');
   assert.ok(!srcdoc.includes('data-stage-execution-bootstrap'), 'raw executor is absent');
 
@@ -553,8 +562,8 @@ async function main() {
   }
   if (hostFacade) {
     const api = hostFacade.apiCalls; const events = hostFacade.events;
-    console.log('    hostFacade apiCalls: total=' + api.total + ' rejected=' + api.rejected + ' threw=' + api.threw + ' names=' + api.calls.length + ' droppedNames=' + api.droppedNames + ' droppedCalls=' + api.droppedCalls);
-    for (const call of api.calls) console.log('      api ' + call.name + ' x' + call.count + ' rejected=' + call.rejected + ' threw=' + call.threw + ' omittedSignatures=' + call.omittedSignatures + (call.signatures.length ? ' | ' + call.signatures.map((sig) => sig.argCount + ':[' + sig.types.join(',') + '] x' + sig.count).join(' ; ') : ''));
+    console.log('    hostFacade apiCalls: total=' + api.total + ' rejected=' + api.rejected + ' threw=' + api.threw + ' succeeded=' + api.succeeded + ' returnedMessageCount=' + api.returnedMessageCount + ' names=' + api.calls.length + ' droppedNames=' + api.droppedNames + ' droppedCalls=' + api.droppedCalls);
+    for (const call of api.calls) console.log('      api ' + call.name + ' x' + call.count + ' rejected=' + call.rejected + ' threw=' + call.threw + ' succeeded=' + call.succeeded + ' returnedMessageCount=' + call.returnedMessageCount + ' omittedSignatures=' + call.omittedSignatures + (call.signatures.length ? ' | ' + call.signatures.map((sig) => sig.argCount + ':[' + sig.types.join(',') + '] x' + sig.count).join(' ; ') : '') + (call.ranges.length ? ' | ranges ' + call.ranges.map((range) => range.label + ' x' + range.count).join(' ; ') + (call.omittedRanges ? ' ; omitted=' + call.omittedRanges : '') : ''));
     console.log('    hostFacade events: registrations=' + events.registrations + ' emits=' + events.emits + ' removals=' + events.removals + ' activeListeners=' + events.activeListeners + ' names=' + events.names.length + ' droppedNames=' + events.droppedNames + ' droppedCalls=' + events.droppedCalls + ' droppedUnknownConstants=' + events.droppedUnknownConstants);
     for (const event of events.names) console.log('      event ' + event.name + ' on=' + event.on + ' once=' + event.once + ' emit=' + event.emit + ' removed=' + event.removed + ' active=' + event.active);
     for (const entry of events.unknownConstants) console.log('      missing event constant ' + entry.name + ' x' + entry.count);

@@ -83,3 +83,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - In-frame eventSource/on/once/emit/remove and read/API call telemetry added; unavailable host helpers reject explicitly without calling host/network. Synthetic proof 7/7; existing facade7/7 and async5/5.
 - Real local card ~3s telemetry: 5 event registrations (chat_id_changed,generation_ended,generation_after_commands,message_deleted,message_swiped), DOM created inside frame (+1 element/+984 text/13 mutations), six helper calls all rejected (getLastMessageId×3, getChatMessages×3), three unhandled rejections attributed to getLastMessageId. Next required step: supply read-only chat data from the already-issued snapshot via controlled bridge. Still no production execution or playability claim.
+
+### v1.16.0 follow-up: snapshot-backed chat reads in facade (prototype only)
+
+- Authorization snapshot read model feeds getLastMessageId/getChatMessages with cloned bounded messages. Critical semantic fix: getLastMessageId is synchronous like upstream; returning a Promise produced `[object Promise]` range. Literal `${lastMessageId}` template placeholder is normalized without interpolation by host.
+- Synthetic chat-read proof 7/7. Real local diagnostic: getLastMessageId 3/3 succeeded; getChatMessages('0-0') 3/3 succeeded returning one message each; zero errors/rejections; DOM unchanged beyond initial 43 elements. Script now awaits host lifecycle events; no generation API invoked yet. Prototype only, production unchanged.
