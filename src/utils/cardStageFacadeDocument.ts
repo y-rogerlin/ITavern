@@ -1437,6 +1437,74 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       }
     };
   }
+  // Upstream getLorebooks returns a synchronous fresh copy of the worldbook name list.
+  function createLorebookNamesApi(name) {
+    return function () {
+      var args = arguments;
+      if (!lorebookReadAvailable) {
+        recordHostApiCall(name, 'rejected', args);
+        return NativePromise.reject(new TavernHelperUnavailableError(name));
+      }
+      recordHostApiCall(name, 'pending', args);
+      try {
+        var names = [];
+        lorebookBooks.forEach(function (ignored, bookName) { names.push(bookName); });
+        recordHostApiCompletion(name, 'succeeded', 0);
+        return names;
+      } catch (error) {
+        recordHostApiCompletion(name, 'threw', 0);
+        return NativePromise.reject(error);
+      }
+    };
+  }
+  // Typed deprecated options: current character only, optional projection over primary/additional.
+  function parseCharLorebooksOptions(args) {
+    if (args.length === 0 || args[0] === undefined) return { type: 'all' };
+    var raw = args[0];
+    if (!isRecord(raw)) return null;
+    var keys = Object.keys(raw);
+    for (var i = 0; i < keys.length; i += 1) {
+      if (keys[i] !== 'name' && keys[i] !== 'type') return null;
+    }
+    if (raw.name !== undefined) {
+      if (typeof raw.name !== 'string') return null;
+      if (raw.name !== 'current' && (snapshotCharacterName === '' || raw.name !== snapshotCharacterName)) return null;
+    }
+    var projection = 'all';
+    if (raw.type !== undefined) {
+      if (raw.type !== 'all' && raw.type !== 'primary' && raw.type !== 'additional') return null;
+      projection = raw.type;
+    }
+    return { type: projection };
+  }
+  // Upstream returns synchronous fresh {primary, additional}; never resolves another character's bindings.
+  function createCharLorebooksApi(name) {
+    return function () {
+      var args = arguments;
+      if (!lorebookReadAvailable) {
+        recordHostApiCall(name, 'rejected', args);
+        return NativePromise.reject(new TavernHelperUnavailableError(name));
+      }
+      recordHostApiCall(name, 'pending', args);
+      var options = parseCharLorebooksOptions(args);
+      if (options === null) {
+        recordHostApiCompletion(name, 'rejected', 0);
+        return NativePromise.reject(new TavernHelperInvalidArgumentsError(name));
+      }
+      try {
+        var primary = lorebookPrimaryName;
+        var additional = [];
+        lorebookBooks.forEach(function (ignored, bookName) { if (bookName !== primary) additional.push(bookName); });
+        if (options.type === 'primary') additional = [];
+        else if (options.type === 'additional') primary = null;
+        recordHostApiCompletion(name, 'succeeded', 0);
+        return { primary: primary, additional: additional };
+      } catch (error) {
+        recordHostApiCompletion(name, 'threw', 0);
+        return NativePromise.reject(error);
+      }
+    };
+  }
   function chatUpdateDiagnostics() {
     return { updatesReceived: chatUpdateStats.updatesReceived, rejected: chatUpdateStats.rejected, revision: chatRevision };
   }
@@ -1565,10 +1633,12 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     target.eventTypes = constants;
     target.event_types = constants;
     target.tavern_events = constants;
-    var known = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration'];
+    var known = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCharLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration'];
     for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('TavernHelper.' + known[i]);
     target.getLastMessageId = createReadApi('TavernHelper.getLastMessageId', false);
     target.getChatMessages = createReadApi('TavernHelper.getChatMessages', true);
+    target.getLorebooks = createLorebookNamesApi('TavernHelper.getLorebooks');
+    target.getCharLorebooks = createCharLorebooksApi('TavernHelper.getCharLorebooks');
     target.getCurrentCharPrimaryLorebook = createPrimaryLorebookApi('TavernHelper.getCurrentCharPrimaryLorebook');
     target.getLorebookEntries = createLorebookEntriesApi('TavernHelper.getLorebookEntries');
     var cache = new Map();
@@ -1868,10 +1938,12 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     provisions.TavernHelper = createHostTavernHelper(bus, constants);
     provisions.SillyTavern = createHostSillyTavern(bus, constants, frameSaveSettings, frameSaveSettingsDebounced);
     provisions.TavernHelperUnavailableError = TavernHelperUnavailableError;
-    var bare = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
+    var bare = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCharLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
     for (var i = 0; i < bare.length; i += 1) {
       if (bare[i] === 'getLastMessageId') provisions[bare[i]] = createReadApi('getLastMessageId', false);
       else if (bare[i] === 'getChatMessages') provisions[bare[i]] = createReadApi('getChatMessages', true);
+      else if (bare[i] === 'getLorebooks') provisions[bare[i]] = createLorebookNamesApi('getLorebooks');
+      else if (bare[i] === 'getCharLorebooks') provisions[bare[i]] = createCharLorebooksApi('getCharLorebooks');
       else if (bare[i] === 'getCurrentCharPrimaryLorebook') provisions[bare[i]] = createPrimaryLorebookApi('getCurrentCharPrimaryLorebook');
       else if (bare[i] === 'getLorebookEntries') provisions[bare[i]] = createLorebookEntriesApi('getLorebookEntries');
       else provisions[bare[i]] = createUnavailableApi(bare[i]);
@@ -1912,7 +1984,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       events: { registrations: hostEventTotals.registrations, emits: hostEventTotals.emits, removals: hostEventTotals.removals, activeListeners: hostEventTotals.activeListeners, names: names, droppedNames: hostEventTotals.droppedNames, droppedCalls: hostEventTotals.droppedCalls, unknownConstants: unknownConstants, droppedUnknownConstants: hostEventTotals.droppedUnknownConstants }
     };
   }
-  var HOST_FACADE_GLOBAL_NAMES = ['TavernHelper', 'SillyTavern', 'TavernHelperUnavailableError', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
+  var HOST_FACADE_GLOBAL_NAMES = ['TavernHelper', 'SillyTavern', 'TavernHelperUnavailableError', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCharLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
   var hostProvisions = createHostFacadeProvisions();
   for (var hostProvisionIndex = 0; hostProvisionIndex < HOST_FACADE_GLOBAL_NAMES.length; hostProvisionIndex += 1) {
     if (typeof hostProvisions[HOST_FACADE_GLOBAL_NAMES[hostProvisionIndex]] === 'undefined') throw new Error('Card Stage facade provision missing: ' + HOST_FACADE_GLOBAL_NAMES[hostProvisionIndex]);

@@ -87,6 +87,10 @@ const POPUP_BLOCKED_CATEGORIES = ['credentials', 'permission', 'destructive', 'e
 // A visible facade DISPLAY popup gets one native Escape and a read-only post-key observation.
 const ESCAPE_OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_ESCAPE_OBSERVE_MS)) ? Math.max(0, Math.min(15000, Math.floor(Number(process.env.FACADE_ESCAPE_OBSERVE_MS)))) : 2500;
 const ESCAPE_SAMPLE_OFFSETS_MS = [0, 250, 750, ESCAPE_OBSERVE_MS].filter((value, index, list) => list.indexOf(value) === index).sort((a, b) => a - b);
+// Optional follow-up diagnostic: after the first active-tab click, consider only the first two
+// visible .acu-tab-button elements in the scoped popup root and click at most one inactive one.
+const SECOND_TAB_ACTION_ENABLED = process.env.FACADE_PROBE_SECOND_TAB !== '0';
+const SECOND_TAB_TELEMETRY_BASELINE = 3;
 const POPUP_CLASSIFIER_KEYWORDS = ['error', 'exception', 'traceback', 'TypeError', 'ReferenceError', 'undefined', 'TavernHelper', 'Mvu', 'AutoCardUpdater', 'ACU', '失败', '错误', '未找到', '初始化', '更新', '帮助', '确认', '设置', '数据库', '脚本'];
 const POPUP_LEADING_CLASSES = new Set(['empty', 'html-doctype', 'html-comment', 'html-tag', 'backtick-fence', 'tilde-fence', 'object-brace', 'array-bracket', 'angle-bracket-other', 'markdown-heading', 'table-pipe', 'blockquote', 'ascii-letter', 'digit', 'sign-or-dot', 'non-ascii-or-other']);
 const POPUP_SHAPES = new Set(['valid-json-object', 'valid-json-array', 'invalid-json-candidate', 'html-like', 'code-fenced', 'markdown-like', 'plain-text', 'other-text', 'empty']);
@@ -1338,7 +1342,7 @@ async function inspectPopupViaCdp(cdp) {
   collectDialogs(root);
   const displayDialogs = dialogs.filter((dialog) => cdpAttribute(dialog, 'data-stage-facade-popup') === 'display');
   const selected = displayDialogs.at(-1) || null;
-  const empty = { observed: false, popupDialogs: dialogs.length, displayDialogs: displayDialogs.length, lightDom: { scopeId: null, scopeRootPresent: false, scopeRootInert: null, rootElementCount: 0, shadowRootPresent: false }, buttons: { total: 0, visible: 0, inPopupRoot: 0, visibleNonCloseInPopupRoot: 0, visibleActiveAcuTab: 0, inClosedShadow: 0, items: [], omittedItems: 0 }, inputs: { total: 0, input: 0, select: 0, textarea: 0, inPopupRoot: 0, inClosedShadow: 0 }, anchors: { total: 0, inPopupRoot: 0, inClosedShadow: 0 } };
+  const empty = { observed: false, popupDialogs: dialogs.length, displayDialogs: displayDialogs.length, lightDom: { scopeId: null, scopeRootPresent: false, scopeRootInert: null, rootElementCount: 0, shadowRootPresent: false }, buttons: { total: 0, visible: 0, inPopupRoot: 0, visibleNonCloseInPopupRoot: 0, visibleActiveAcuTab: 0, visibleAcuTabs: 0, inClosedShadow: 0, items: [], omittedItems: 0 }, inputs: { total: 0, input: 0, select: 0, textarea: 0, inPopupRoot: 0, inClosedShadow: 0 }, anchors: { total: 0, inPopupRoot: 0, inClosedShadow: 0 } };
   if (selected === null) return { summary: empty, targets: [] };
   const limits = CARD_STAGE_FACADE_STRUCTURE_LIMITS;
   const rawButtons = [];
@@ -1390,8 +1394,9 @@ async function inspectPopupViaCdp(cdp) {
     } catch { /* invisible, disconnected or unpainted */ }
     const isFacadeClose = rawClasses.includes('popup-button-close');
     const disabled = cdpAttribute(node, 'disabled') !== null || cdpAttribute(node, 'aria-disabled') === 'true';
-    const isAcuActiveTab = rawClasses.includes('acu-tab-button') && rawClasses.includes('active');
-    const descriptor = { id, classes, omittedClasses: Math.min(1000000000, omittedClasses), textLength: cdpTextLength(node), inClosedShadow: entry.closed, inPopupRoot: entry.inPopupRoot, isAcuActiveTab, visible, rectWidth, rectHeight, disabled, isFacadeClose };
+    const isAcuTab = rawClasses.includes('acu-tab-button');
+    const isAcuActiveTab = isAcuTab && rawClasses.includes('active');
+    const descriptor = { id, classes, omittedClasses: Math.min(1000000000, omittedClasses), textLength: cdpTextLength(node), inClosedShadow: entry.closed, inPopupRoot: entry.inPopupRoot, isAcuTab, isAcuActiveTab, visible, rectWidth, rectHeight, disabled, isFacadeClose };
     targets.push({ backendNodeId: node.backendNodeId, descriptor, localX, localY });
     if (items.length < 32) items.push(descriptor);
   }
@@ -1412,6 +1417,7 @@ async function inspectPopupViaCdp(cdp) {
       inPopupRoot: targets.filter((entry) => entry.descriptor.inPopupRoot).length,
       visibleNonCloseInPopupRoot: targets.filter((entry) => entry.descriptor.visible && entry.descriptor.inPopupRoot && !entry.descriptor.isFacadeClose).length,
       visibleActiveAcuTab: targets.filter((entry) => entry.descriptor.visible && entry.descriptor.inPopupRoot && entry.descriptor.isAcuActiveTab && !entry.descriptor.isFacadeClose).length,
+      visibleAcuTabs: targets.filter((entry) => entry.descriptor.visible && entry.descriptor.inPopupRoot && entry.descriptor.isAcuTab && !entry.descriptor.isFacadeClose).length,
       inClosedShadow: targets.filter((entry) => entry.descriptor.inClosedShadow).length,
       items: buttonItems, omittedItems: Math.max(0, rawButtons.length - buttonItems.length),
     },
@@ -1510,6 +1516,103 @@ async function runDisplayPopupButtonAction(page, frame) {
   }
 }
 /**
+ * Follow-up after the active-tab trial: inspect the same light-DOM popup and click at most one
+ * visible inactive tab among the first two visible .acu-tab-button elements in DOM order.
+ * Uses the existing frame-scoped CDP session and one trusted page.mouse.click; never retries or
+ * clicks links, inputs, forms, outer controls, the close button, or any third/later tab.
+ */
+async function runDisplayPopupSecondTabAction(page, cdp) {
+  const evidence = {
+    enabled: true, attempted: false, succeeded: false, trustedPointer: false, reason: null,
+    method: 'existing frame-scoped Chromium CDP inspection + one Playwright page.mouse.click at the selected inactive ACU tab quad center',
+    policy: 'visible HTML DISPLAY light DOM root only: consider the first two visible non-close .acu-tab-button elements in DOM order; click at most one that is not .active; never click a third/later tab, links, inputs, forms, outer facade controls or close button; no retry; safe id/class tokens, character counts, booleans and dimensions only, never popup text',
+    tabCountsBefore: null, tabCountsAtClick: null, selection: null, selectionAtClick: null, selectedTabOrdinal: null,
+    target: null, clickGeometry: null, click: null, telemetryBaseline: null, telemetryMessagesBeforeClick: null,
+    observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
+    preClick: null, preClickView: null, popupRootBefore: null, samples: [], finalView: null,
+    domDeltaSinceSecondClick: null, popupRootAfter: null, popupRootDelta: null,
+    structureAfter: null, structureChanged: null, dialogStillOpen: null, observedAfterSecondClickMs: null,
+  };
+  try {
+    const eligible = (entry) => entry.descriptor.visible && entry.descriptor.inPopupRoot && !entry.descriptor.isFacadeClose;
+    const pickCandidate = (inspection) => {
+      const tabs = inspection.targets.map((entry, index) => ({ entry, index })).filter((item) => eligible(item.entry) && item.entry.descriptor.isAcuTab === true);
+      const firstTwo = tabs.slice(0, 2);
+      const chosen = firstTwo.find((item) => item.entry.descriptor.isAcuActiveTab !== true);
+      if (chosen === undefined) return { index: -1, strategy: 'no-inactive-tab-among-first-two-visible-acu-tabs', visibleAcuTabs: tabs.length, ordinal: null };
+      return { index: chosen.index, strategy: 'first-two-visible-acu-tabs-first-inactive', visibleAcuTabs: tabs.length, ordinal: firstTwo.indexOf(chosen) + 1 };
+    };
+    const tabCounts = (inspection) => ({ visibleAcuTabs: inspection.summary.buttons.visibleAcuTabs, visibleActiveAcuTab: inspection.summary.buttons.visibleActiveAcuTab, visibleNonCloseInPopupRoot: inspection.summary.buttons.visibleNonCloseInPopupRoot });
+    const before = await inspectPopupViaCdp(cdp);
+    evidence.tabCountsBefore = tabCounts(before);
+    const picked = pickCandidate(before);
+    evidence.selection = picked.strategy;
+    evidence.selectedTabOrdinal = picked.ordinal;
+    if (picked.index < 0) { evidence.reason = picked.strategy; return { evidence, clickedAtEpochMs: null }; }
+    evidence.target = before.targets[picked.index].descriptor;
+    const baseline = await waitForPopupTelemetryBaseline(page, SECOND_TAB_TELEMETRY_BASELINE, 1800);
+    evidence.telemetryBaseline = { targetMessages: SECOND_TAB_TELEMETRY_BASELINE, observedMessages: baseline.messages, waitedMs: baseline.waitedMs };
+    evidence.telemetryMessagesBeforeClick = baseline.messages;
+    const atClick = await inspectPopupViaCdp(cdp);
+    evidence.tabCountsAtClick = tabCounts(atClick);
+    const pickedAtClick = pickCandidate(atClick);
+    const candidate = pickedAtClick.index >= 0 ? atClick.targets[pickedAtClick.index] || null : null;
+    if (candidate === null || !eligible(candidate)) { evidence.reason = 'inactive-tab-not-available-before-click'; return { evidence, clickedAtEpochMs: null }; }
+    evidence.selectionAtClick = pickedAtClick.strategy;
+    evidence.target = candidate.descriptor;
+    let preSecond = null;
+    try { preSecond = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { preSecond = null; }
+    evidence.preClick = preSecond === null ? { observed: false } : buildStageView(preSecond);
+    evidence.popupRootBefore = preSecond?.popupRoot ?? null;
+    const frameBox = await page.locator(CLICK_FRAME_SELECTOR).boundingBox();
+    if (!frameBox || !Number.isFinite(frameBox.x) || !Number.isFinite(frameBox.y) || candidate.localX === null || candidate.localY === null) { evidence.reason = 'second-tab-click-geometry-unavailable'; return { evidence, clickedAtEpochMs: null }; }
+    const pageX = frameBox.x + candidate.localX; const pageY = frameBox.y + candidate.localY;
+    evidence.clickGeometry = { localX: Math.round(candidate.localX), localY: Math.round(candidate.localY), pageX: Math.round(pageX), pageY: Math.round(pageY) };
+    evidence.attempted = true; evidence.trustedPointer = true;
+    const started = Date.now();
+    try {
+      await page.mouse.click(pageX, pageY, { button: 'left' });
+      const clickedAtEpochMs = Date.now();
+      evidence.succeeded = true;
+      evidence.click = { dispatched: true, durationMs: clickedAtEpochMs - started, trustedPointer: true, method: 'Playwright page.mouse.click', button: 'left' };
+      let finalSnapshot = null;
+      for (const offset of ESCAPE_SAMPLE_OFFSETS_MS) {
+        const remaining = clickedAtEpochMs + offset - Date.now();
+        if (remaining > 0) await sleep(remaining);
+        let popup = null; let post = null;
+        try { popup = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { popup = null; }
+        try { post = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { post = null; }
+        const sample = { requestedOffsetMs: offset, actualOffsetMs: Date.now() - clickedAtEpochMs, popupObserved: popup?.observed ?? null, popupOpen: popup?.observed === true ? popup.open : null, popupRendered: popup?.observed === true ? popup.rendered : null, domObserved: post !== null, totals: post?.totals ?? null, popupRoot: post?.popupRoot ?? null };
+        if (post !== null) finalSnapshot = post;
+        evidence.samples.push(sample);
+      }
+      evidence.observedAfterSecondClickMs = Date.now() - clickedAtEpochMs;
+      const last = evidence.samples.at(-1);
+      evidence.dialogStillOpen = last !== undefined && last.popupObserved === true && last.popupOpen === true;
+      if (finalSnapshot !== null) {
+        evidence.finalView = buildStageView(finalSnapshot);
+        evidence.popupRootAfter = finalSnapshot.popupRoot ?? null;
+        evidence.domDeltaSinceSecondClick = preSecond === null ? null : summarizeStageDelta(preSecond, finalSnapshot);
+        evidence.popupRootDelta = summarizePopupRootDelta(preSecond, finalSnapshot);
+        try {
+          const after = await inspectPopupViaCdp(cdp);
+          evidence.structureAfter = after.summary;
+          evidence.structureChanged = JSON.stringify(after.summary) !== JSON.stringify(before.summary);
+        } catch (error) { evidence.structureAfter = null; evidence.structureChanged = null; evidence.structureInspectionError = sanitizeClickError(error); }
+      }
+      return { evidence, clickedAtEpochMs };
+    } catch (error) {
+      evidence.reason = 'second-tab-trusted-pointer-click-failed';
+      evidence.click = { dispatched: false, durationMs: Date.now() - started, trustedPointer: true, error: sanitizeClickError(error) };
+      return { evidence, clickedAtEpochMs: null };
+    }
+  } catch (error) {
+    evidence.reason = 'second-tab-inspection-failed';
+    evidence.error = sanitizeClickError(error);
+    return { evidence, clickedAtEpochMs: null };
+  }
+}
+/**
  * Visible facade DISPLAY popup trial. Plain-text DISPLAY gets aggregate classification and at most
  * one trusted Escape. A statically rendered HTML dialog skips Escape, gets one trusted click on a
  * visible non-close content button when present, and is observed for 2.5s. Closed-shadow details
@@ -1526,7 +1629,7 @@ async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs)
     mode: htmlMode ? 'html-rendered-button-trial' : 'text-escape-trial', htmlRendered: htmlMode, skipped: htmlMode, skipReason: htmlMode ? 'html-rendered-static-no-auto-escape' : null,
     policy: htmlMode ? 'DISPLAY sanitized HTML in frame-local light DOM under a unique scoped root: no Escape, no native dialog. One trusted pointer click is attempted only on a visible non-close content button inside .lts-card-root (prefer .acu-tab-button.active); no links, inputs, forms, outer controls or close button are clicked. Only root structure, lengths and value lengths are reported; text is never returned or logged.' : 'DISPLAY plain text only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
     before, classification: null, classificationError: null, press: null, observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
-    samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null, buttonTrial: null,
+    samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null, buttonTrial: null, secondTabTrial: null,
   };
   if (!htmlMode) {
     try { evidence.classification = sanitizePopupClassification(await frame.evaluate(classifyDisplayPopupInFrame)); } catch (error) { evidence.classificationError = sanitizeClickError(error); }
@@ -1596,6 +1699,11 @@ async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs)
         trial.structureChanged = JSON.stringify(after.summary) !== JSON.stringify(trial.structureBefore);
       } catch (error) {
         trial.structureAfter = null; trial.structureChanged = null; trial.structureInspectionError = sanitizeClickError(error);
+      }
+      if (SECOND_TAB_ACTION_ENABLED && buttonRuntime.clickedAtEpochMs !== null) {
+        const secondRuntime = await runDisplayPopupSecondTabAction(page, buttonRuntime.cdp);
+        trial.secondTabTrial = secondRuntime.evidence;
+        if (secondRuntime.clickedAtEpochMs !== null) evidence.popupSecondTabClickedAtEpochMs = secondRuntime.clickedAtEpochMs;
       }
       try { await buttonRuntime.cdp.detach(); } catch { /* already detached */ }
     }
@@ -2136,7 +2244,9 @@ async function main() {
     const clickOffsetMs = typeof clickResult.clickedAtEpochMs === 'number' && typeof clickResult.ackObservedAtEpochMs === 'number' ? clickResult.clickedAtEpochMs - clickResult.ackObservedAtEpochMs : null;
     const buttonTrial = clickResult.displayPopupEscape?.buttonTrial || null;
     const popupButtonAtEpochMs = typeof clickResult.displayPopupEscape?.popupButtonClickedAtEpochMs === 'number' ? clickResult.displayPopupEscape.popupButtonClickedAtEpochMs : null;
+    const popupSecondTabAtEpochMs = typeof clickResult.displayPopupEscape?.popupSecondTabClickedAtEpochMs === 'number' ? clickResult.displayPopupEscape.popupSecondTabClickedAtEpochMs : null;
     const buttonAfterMenuClickMs = popupButtonAtEpochMs !== null && typeof clickResult.clickedAtEpochMs === 'number' ? popupButtonAtEpochMs - clickResult.clickedAtEpochMs : null;
+    const secondTabAfterMenuClickMs = popupSecondTabAtEpochMs !== null && typeof clickResult.clickedAtEpochMs === 'number' ? popupSecondTabAtEpochMs - clickResult.clickedAtEpochMs : null;
     const telemetryTimeline = telemetrySnapshots.map((sample) => {
       const approx = clickOffsetMs === null ? null : sample.elapsedMs - clickOffsetMs;
       return {
@@ -2234,7 +2344,63 @@ async function main() {
         policy: 'browser page request events only, timestamp + local/external class; no URLs, headers or bodies; probe Node backend calls excluded',
       };
     }
+    const secondTabTrial = buttonTrial?.secondTabTrial || null;
+    if (secondTabTrial) {
+      const baselineMessages = Number.isInteger(secondTabTrial.telemetryMessagesBeforeClick) ? secondTabTrial.telemetryMessagesBeforeClick : null;
+      const baselineTelemetry = baselineMessages === null ? null : telemetrySnapshots.find((sample) => sample.sequence === baselineMessages) || null;
+      const postSecondTabTelemetry = baselineTelemetry === null ? [] : telemetrySnapshots.filter((sample) => sample.sequence > baselineTelemetry.sequence);
+      const postClickObserved = baselineTelemetry !== null && postSecondTabTelemetry.length > 0 && latestTelemetry !== undefined && latestTelemetry.sequence > baselineTelemetry.sequence;
+      const secondHelperDelta = postClickObserved ? summarizeHelperCallsSinceAck(baselineTelemetry.hostFacade, latestTelemetry.hostFacade, latestTelemetry.hostFacade !== undefined && latestTelemetry.hostFacade !== null) : null;
+      const approxFromSecondTab = (sample) => {
+        if (clickOffsetMs === null || secondTabAfterMenuClickMs === null) return null;
+        return sample.elapsedMs - clickOffsetMs - secondTabAfterMenuClickMs;
+      };
+      const secondErrorDelta = postClickObserved ? {
+        windowErrors: latestTelemetry.errors.windowErrors - baselineTelemetry.errors.windowErrors,
+        unhandledRejections: latestTelemetry.errors.unhandledRejections - baselineTelemetry.errors.unhandledRejections,
+        unrecorded: latestTelemetry.errors.unrecorded - baselineTelemetry.errors.unrecorded,
+      } : null;
+      const secondEventDelta = postClickObserved && baselineTelemetry.hostFacade && latestTelemetry.hostFacade ? {
+        registrations: latestTelemetry.hostFacade.events.registrations - baselineTelemetry.hostFacade.events.registrations,
+        emits: latestTelemetry.hostFacade.events.emits - baselineTelemetry.hostFacade.events.emits,
+        removals: latestTelemetry.hostFacade.events.removals - baselineTelemetry.hostFacade.events.removals,
+        activeListenersDelta: latestTelemetry.hostFacade.events.activeListeners - baselineTelemetry.hostFacade.events.activeListeners,
+      } : null;
+      const secondFinalHelperCalls = latestTelemetry?.hostFacade?.apiCalls.calls || [];
+      secondTabTrial.telemetryAfterClick = {
+        source: 'existing facade telemetry only: fixed samples at nominal 100/500/1500/3000ms after script finish. The second-tab action waited until the host had observed >=3 telemetry messages before clicking; counters at the last pre-click sequence are subtracted from the final sample. Times are approximate and show both interactive trials if the baseline precedes the first trial.',
+        secondTabClickAfterMenuClickMs: secondTabAfterMenuClickMs,
+        baselineMessageCountObservedBeforeClick: baselineMessages,
+        baselineSequence: baselineTelemetry === null ? null : baselineTelemetry.sequence,
+        postSecondTabSequences: postSecondTabTelemetry.map((sample) => sample.sequence),
+        postClickObserved,
+        timeline: telemetrySnapshots.map((sample) => ({
+          sequence: sample.sequence, final: sample.final, elapsedMs: sample.elapsedMs,
+          approxMsRelativeToSecondTabClick: approxFromSecondTab(sample),
+          windowErrors: sample.errors.windowErrors, unhandledRejections: sample.errors.unhandledRejections,
+          apiCalls: sample.hostFacade?.apiCalls.total ?? null, apiSucceeded: sample.hostFacade?.apiCalls.succeeded ?? null, apiRejected: sample.hostFacade?.apiCalls.rejected ?? null, apiThrew: sample.hostFacade?.apiCalls.threw ?? null,
+          eventEmits: sample.hostFacade?.events.emits ?? null, domElements: sample.dom.elementCount, domMutations: sample.dom.mutations,
+        })),
+        helperCallsSinceSecondClick: secondHelperDelta,
+        watchedVariableHelperCallsSinceSecondClick: secondHelperDelta ? secondHelperDelta.calls.filter((call) => VARIABLE_HELPER_NAME_RE.test(call.name)) : [],
+        watchedVariableHelperCallsFinal: secondFinalHelperCalls.filter((call) => VARIABLE_HELPER_NAME_RE.test(call.name)).map((call) => ({ name: call.name, count: call.count, succeeded: call.succeeded, rejected: call.rejected, threw: call.threw })),
+        rejectedOrThrewHelperNamesSinceSecondClick: secondHelperDelta ? secondHelperDelta.calls.filter((call) => call.rejected > 0 || call.threw > 0).map((call) => ({ name: call.name, rejected: call.rejected, threw: call.threw })) : [],
+        errorsSinceSecondClick: secondErrorDelta,
+        finalWindowErrors: latestTelemetry?.errors.windowErrors ?? null,
+        finalUnhandledRejections: latestTelemetry?.errors.unhandledRejections ?? null,
+        finalErrorEntries: latestTelemetry?.errors.entries ?? [],
+        facadeEventsSinceSecondClick: secondEventDelta,
+      };
+      secondTabTrial.browserRequests = {
+        totalObserved: browserRequests.length,
+        afterSecondTabClick: popupSecondTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupSecondTabAtEpochMs).length,
+        localDiagnosticHostAfterSecondTabClick: popupSecondTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupSecondTabAtEpochMs && entry.originClass === 'local-diagnostic-host').length,
+        externalAfterSecondTabClick: popupSecondTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupSecondTabAtEpochMs && entry.originClass === 'external').length,
+        policy: 'browser page request events only, timestamp + local/external class; no URLs, headers or bodies; probe Node backend calls excluded',
+      };
+    }
     if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupButtonClickedAtEpochMs;
+    if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupSecondTabClickedAtEpochMs;
     delete clickResult.ackObservedAtEpochMs;
     delete clickResult.clickedAtEpochMs;
     clickResult.dialogs = { dismissed: dialogs.length, types: dialogs.filter((type) => ['alert', 'confirm', 'prompt', 'beforeunload'].includes(type)).slice(0, 16), policy: 'all dismissed; none approved' };
@@ -2271,6 +2437,8 @@ async function main() {
   report.gates.popupContentButtonSucceeded = clickEvidence?.displayPopupEscape?.buttonTrial?.succeeded === true;
   report.gates.popupContentButtonStayedOpen = clickEvidence?.displayPopupEscape?.buttonTrial?.dialogStillOpen === true;
   report.gates.popupContentHandlerObservedDomChange = clickEvidence?.displayPopupEscape?.buttonTrial?.handlerObservedDomChange === true;
+  report.gates.secondTabAttempted = clickEvidence?.displayPopupEscape?.buttonTrial?.secondTabTrial?.attempted === true;
+  report.gates.secondTabSucceeded = clickEvidence?.displayPopupEscape?.buttonTrial?.secondTabTrial?.succeeded === true;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
@@ -2405,6 +2573,22 @@ async function main() {
           console.log('            watchedVariableHelperCallsSinceButtonClick=' + JSON.stringify(btm.watchedVariableHelperCallsSinceButtonClick) + ' final=' + JSON.stringify(btm.watchedVariableHelperCallsFinal));
           console.log('            rejectedOrThrewHelperNamesSinceButtonClick=' + JSON.stringify(btm.rejectedOrThrewHelperNamesSinceButtonClick));
           console.log('            errorsSinceButtonClick=' + JSON.stringify(btm.errorsSinceButtonClick) + ' finalWindowErrors=' + btm.finalWindowErrors + ' finalUnhandledRejections=' + btm.finalUnhandledRejections + ' finalErrorEntries=' + JSON.stringify(btm.finalErrorEntries) + ' eventDelta=' + JSON.stringify(btm.facadeEventsSinceButtonClick));
+        }
+        const st = bt.secondTabTrial;
+        if (st) {
+          console.log('          second-tab trial: enabled=' + st.enabled + ' attempted=' + st.attempted + ' succeeded=' + st.succeeded + ' trustedPointer=' + st.trustedPointer + ' reason=' + (st.reason || 'none') + ' selection=' + st.selection + ' selectionAtClick=' + st.selectionAtClick + ' ordinal=' + st.selectedTabOrdinal + ' tabCountsBefore=' + JSON.stringify(st.tabCountsBefore) + ' tabCountsAtClick=' + JSON.stringify(st.tabCountsAtClick));
+          console.log('            target=' + JSON.stringify(st.target) + ' click=' + JSON.stringify(st.click) + ' dialogStillOpen=' + st.dialogStillOpen + ' observedForMs=' + st.observedAfterSecondClickMs + ' structureChanged=' + st.structureChanged);
+          for (const sample of st.samples || []) console.log('            second-tab sample requested=' + sample.requestedOffsetMs + 'ms actual=' + sample.actualOffsetMs + 'ms DOM=' + sample.domObserved + ' popupOpen=' + sample.popupOpen + ' totals=' + JSON.stringify(sample.totals) + ' rootTotals=' + JSON.stringify(sample.popupRoot ? sample.popupRoot.totals : null));
+          console.log('            domDeltaSinceSecondClick=' + (st.domDeltaSinceSecondClick ? JSON.stringify({ counts: st.domDeltaSinceSecondClick.counts, addedRendered: st.domDeltaSinceSecondClick.addedRenderedTotal, newlyRendered: st.domDeltaSinceSecondClick.newlyRenderedTotal, removedRendered: st.domDeltaSinceSecondClick.removedRenderedBeforeTotal }) : 'null'));
+          console.log('            popupRootDelta=' + (st.popupRootDelta ? JSON.stringify({ counts: st.popupRootDelta.counts, addedRendered: st.popupRootDelta.addedRenderedTotal, newlyRendered: st.popupRootDelta.newlyRenderedTotal, removedRendered: st.popupRootDelta.removedRenderedBeforeTotal, controlStates: st.popupRootDelta.controlStates }) : 'null'));
+          const stm = st.telemetryAfterClick;
+          if (stm) {
+            console.log('            telemetryAfterSecondClick: baselineSequence=' + stm.baselineSequence + ' postSequences=' + JSON.stringify(stm.postSecondTabSequences) + ' postClickObserved=' + stm.postClickObserved + ' approxMs=' + JSON.stringify(stm.timeline.map((sample) => sample.approxMsRelativeToSecondTabClick)));
+            console.log('              helperCallsSinceSecondClick=' + JSON.stringify(stm.helperCallsSinceSecondClick));
+            console.log('              watchedVariableHelperCallsSinceSecondClick=' + JSON.stringify(stm.watchedVariableHelperCallsSinceSecondClick) + ' final=' + JSON.stringify(stm.watchedVariableHelperCallsFinal));
+            console.log('              rejectedOrThrewHelperNamesSinceSecondClick=' + JSON.stringify(stm.rejectedOrThrewHelperNamesSinceSecondClick));
+            console.log('              errorsSinceSecondClick=' + JSON.stringify(stm.errorsSinceSecondClick) + ' finalWindowErrors=' + stm.finalWindowErrors + ' finalUnhandledRejections=' + stm.finalUnhandledRejections + ' finalErrorEntries=' + JSON.stringify(stm.finalErrorEntries) + ' eventDelta=' + JSON.stringify(stm.facadeEventsSinceSecondClick));
+          }
         }
       }
     }
