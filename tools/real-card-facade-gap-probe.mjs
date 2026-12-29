@@ -90,7 +90,16 @@ const ESCAPE_SAMPLE_OFFSETS_MS = [0, 250, 750, ESCAPE_OBSERVE_MS].filter((value,
 // Optional follow-up diagnostic: after the first active-tab click, consider only the first two
 // visible .acu-tab-button elements in the scoped popup root and click at most one inactive one.
 const SECOND_TAB_ACTION_ENABLED = process.env.FACADE_PROBE_SECOND_TAB !== '0';
+const THIRD_TAB_ACTION_ENABLED = process.env.FACADE_PROBE_THIRD_TAB !== '0';
 const SECOND_TAB_TELEMETRY_BASELINE = 3;
+// Independent real light-DOM sampling. Every sample re-resolves the current srcdoc frame.
+const LIVE_SAMPLE_OFFSETS_MS = [0, 100, 500, 1500, 2500];
+const LIVE_FRAME_WAIT_MS = 420;
+const LIVE_TAB_CLICK_TIMEOUT_MS = 2000;
+const LIVE_DOCUMENT_ELEMENT_SCAN_LIMIT = 8000;
+const LIVE_VISIBLE_NODE_LIMIT = 6000;
+const LIVE_KIND_LIMIT = 32;
+const LIVE_MAX_LOG_RECORDS = 64;
 const POPUP_CLASSIFIER_KEYWORDS = ['error', 'exception', 'traceback', 'TypeError', 'ReferenceError', 'undefined', 'TavernHelper', 'Mvu', 'AutoCardUpdater', 'ACU', '失败', '错误', '未找到', '初始化', '更新', '帮助', '确认', '设置', '数据库', '脚本'];
 const POPUP_LEADING_CLASSES = new Set(['empty', 'html-doctype', 'html-comment', 'html-tag', 'backtick-fence', 'tilde-fence', 'object-brace', 'array-bracket', 'angle-bracket-other', 'markdown-heading', 'table-pipe', 'blockquote', 'ascii-letter', 'digit', 'sign-or-dot', 'non-ascii-or-other']);
 const POPUP_SHAPES = new Set(['valid-json-object', 'valid-json-array', 'invalid-json-candidate', 'html-like', 'code-fenced', 'markdown-like', 'plain-text', 'other-text', 'empty']);
@@ -1263,6 +1272,643 @@ function decidePopupAction(inspection) {
   if (!inspection.cancel.visible) return { action: 'stop', reason: 'cancel-button-not-visible' };
   return { action: 'confirm', reason: 'generic-initialization-confirm' };
 }
+/**
+ * Fresh-frame helpers. The srcdoc document can be replaced by navigation or popup work at any time;
+ * no Frame object is retained between observations. Each attempt asks the live iframe for its
+ * contentFrame(), falls back to the current main-frame child whose URL is about:srcdoc, waits for
+ * that document's load state and only then evaluates. Failures are retried with a new resolution.
+ */
+async function resolveLiveStageFrame(page, waitMs = LIVE_FRAME_WAIT_MS) {
+  const started = Date.now();
+  const deadline = started + Math.max(20, waitMs);
+  while (true) {
+    const candidates = [];
+    let handle = null;
+    try {
+      handle = await page.$(CLICK_FRAME_SELECTOR);
+      if (handle) {
+        try { const frame = await handle.contentFrame(); if (frame) candidates.push(frame); } catch { /* iframe may be between navigations */ }
+      }
+    } catch { /* host page may be closing */ }
+    if (handle) { try { await handle.dispose(); } catch { /* already gone */ } }
+    try {
+      for (const frame of page.frames()) {
+        if (candidates.includes(frame)) continue;
+        try {
+          if (frame === page.mainFrame() || frame.parentFrame() !== page.mainFrame()) continue;
+          if (!String(frame.url()).includes('about:srcdoc')) continue;
+          candidates.push(frame);
+        } catch { /* frame vanished */ }
+      }
+    } catch { /* page closing */ }
+    for (const frame of candidates) {
+      try {
+        if (frame.isDetached()) continue;
+        const budget = Math.max(20, Math.min(220, deadline - Date.now()));
+        await frame.waitForLoadState('load', { timeout: budget });
+        if (frame.isDetached()) continue;
+        const state = await frame.evaluate(() => ({ ready: document.readyState, hasBody: !!document.body && !!document.documentElement }));
+        if (!state || !state.hasBody || (state.ready !== 'interactive' && state.ready !== 'complete')) continue;
+        let current = null; let check = null;
+        try { check = await page.$(CLICK_FRAME_SELECTOR); if (check) current = await check.contentFrame(); } catch { current = null; }
+        if (check) { try { await check.dispose(); } catch { /* already gone */ } }
+        if (current === frame) return frame;
+      } catch { /* navigation raced this candidate; retry from scratch */ }
+    }
+    if (Date.now() >= deadline) return null;
+    await sleep(12);
+  }
+}
+async function evaluateInFreshStageFrame(page, fn, arg, waitMs = LIVE_FRAME_WAIT_MS) {
+  let frameResolved = false;
+  let attempts = 0;
+  const deadline = Date.now() + Math.max(30, waitMs);
+  while (true) {
+    attempts += 1;
+    const frame = await resolveLiveStageFrame(page, Math.max(30, deadline - Date.now()));
+    if (frame !== null) {
+      frameResolved = true;
+      try {
+        const value = await frame.evaluate(fn, arg);
+        return { ok: true, value, frameResolved: true, attempts };
+      } catch { /* execution context replaced under us; resolve afresh */ }
+    }
+    if (Date.now() >= deadline) return { ok: false, value: null, frameResolved, attempts };
+    await sleep(10);
+  }
+}
+async function readStageSnapshotFresh(page, waitMs = LIVE_FRAME_WAIT_MS) {
+  const result = await evaluateInFreshStageFrame(page, readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS }, waitMs);
+  return result.ok ? sanitizeRawStageSnapshot(result.value) : null;
+}
+/**
+ * Runs in the current Playwright frame. Read-only light-DOM inspection. Returns only fixed numeric
+ * aggregates, booleans, allowlisted tag/id/class/role tokens and lengths. No text, attribute values,
+ * input values or markup cross this boundary. Per-document WeakMap keys let the Node side attribute
+ * newly visible elements without comparing text.
+ */
+function inspectLivePopupInFrame() {
+  var doc = window.document;
+  var SAFE_TOKEN = /^[A-Za-z0-9_-]{1,64}$/;
+  var SAFE_TAG = /^[a-z][a-z0-9_-]{0,63}$/;
+  var SAFE_ROLE = /^[a-z][a-z0-9_-]{0,31}$/;
+  function token(value, pattern) { return typeof value === 'string' && value.length <= 64 && pattern.test(value) ? value : null; }
+  function int(value, max) { var n = Number(value); if (!isFinite(n) || n < 0) return 0; n = Math.floor(n); return n > max ? max : n; }
+  function describe(element) {
+    var tag = 'unknown';
+    try { var rawTag = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : ''; if (SAFE_TAG.test(rawTag)) tag = rawTag; } catch (ignored) {}
+    var id = null;
+    try { id = token(element.id, SAFE_TOKEN); } catch (ignored) {}
+    var classes = []; var omittedClasses = 0;
+    try {
+      var tokens = element.classList; var total = tokens && typeof tokens.length === 'number' ? tokens.length : 0;
+      var scanned = Math.min(total, 48);
+      for (var c = 0; c < scanned; c += 1) { var cls = token(tokens[c], SAFE_TOKEN); if (cls !== null && classes.length < 16) classes.push(cls); else omittedClasses += 1; }
+      if (total > scanned) omittedClasses += total - scanned;
+    } catch (ignored) {}
+    var role = null;
+    try { var rawRole = element.getAttribute('role'); if (typeof rawRole === 'string') { rawRole = rawRole.trim().toLowerCase(); if (SAFE_ROLE.test(rawRole)) role = rawRole; } } catch (ignored) {}
+    return { tag: tag, id: id, classes: classes, omittedClasses: omittedClasses, role: role };
+  }
+  function visible(element) {
+    try {
+      if (!element || element.isConnected !== true) return false;
+      var rect = element.getBoundingClientRect();
+      if (!(rect.width > 0 && rect.height > 0)) return false;
+      var style = window.getComputedStyle(element);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+      if (typeof element.checkVisibility === 'function' && element.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }) !== true) return false;
+      return true;
+    } catch (ignored) { return false; }
+  }
+  function size(element) {
+    try { var rect = element.getBoundingClientRect(); return { width: int(Math.round(rect.width), 1000000000), height: int(Math.round(rect.height), 1000000000) }; } catch (ignored) { return { width: 0, height: 0 }; }
+  }
+  var SYM = Symbol.for('lin-tavern.card-stage-live-dom-probe.v1');
+  var store = window[SYM];
+  if (!store || typeof store !== 'object' || !(store.ids instanceof WeakMap) || typeof store.docToken !== 'string') {
+    var docToken = '';
+    try { var bytes = new Uint32Array(4); window.crypto.getRandomValues(bytes); for (var bi = 0; bi < bytes.length; bi += 1) docToken += bytes[bi].toString(16).padStart(8, '0'); }
+    catch (ignored) { docToken = Math.random().toString(16).slice(2) + Math.random().toString(16).slice(2); }
+    docToken = /^[0-9a-f]{8,32}$/.test(docToken) ? docToken : '00000000';
+    store = { ids: new WeakMap(), next: 1, docToken: docToken };
+    try { Object.defineProperty(window, SYM, { value: store, configurable: true, enumerable: false, writable: false }); } catch (ignored) { window[SYM] = store; }
+  }
+  function nodeKey(element) {
+    try {
+      var key = store.ids.get(element) || 0;
+      if (!key) { key = store.next; store.next = Math.min(1000000000, store.next + 1); store.ids.set(element, key); }
+      return store.docToken + ':' + String(key);
+    } catch (ignored) { return store.docToken + ':0'; }
+  }
+  var facadeAll = []; var facadeVisible = []; var facadeCounts = { display: 0, confirm: 0, input: 0, text: 0, unknown: 0 };
+  try { facadeAll = Array.prototype.slice.call(doc.querySelectorAll('[data-stage-facade-popup]')); } catch (ignored) {}
+  for (var fi = 0; fi < facadeAll.length; fi += 1) {
+    if (!visible(facadeAll[fi])) continue;
+    facadeVisible.push(facadeAll[fi]);
+    var kind = facadeAll[fi].getAttribute('data-stage-facade-popup');
+    if (kind === 'display' || kind === 'confirm' || kind === 'input' || kind === 'text') facadeCounts[kind] += 1; else facadeCounts.unknown += 1;
+  }
+  var displays = facadeVisible.filter(function (node) { return node.getAttribute('data-stage-facade-popup') === 'display'; });
+  var dialog = displays.length ? displays[displays.length - 1] : null;
+  var allPopups = []; var visiblePopups = 0; var unmanagedVisible = 0;
+  try {
+    allPopups = Array.prototype.slice.call(doc.querySelectorAll('.popup'));
+    for (var pi = 0; pi < allPopups.length; pi += 1) {
+      if (!visible(allPopups[pi])) continue;
+      visiblePopups += 1;
+      if (!allPopups[pi].hasAttribute('data-stage-facade-popup')) unmanagedVisible += 1;
+    }
+  } catch (ignored) {}
+  function outsidePrimary(element) { if (!dialog) return true; try { return !(element === dialog || dialog.contains(element)); } catch (ignored) { return true; } }
+  var outsideDialogLike = 0; var insideDialogLike = 0; var dialogSeen = new Set();
+  try {
+    var dialogLike = doc.querySelectorAll('dialog[open], [role="dialog"], [aria-modal="true"]');
+    for (var di = 0; di < dialogLike.length && di < 2000; di += 1) {
+      var node = dialogLike[di];
+      if (dialogSeen.has(node) || node === dialog || !visible(node)) continue;
+      dialogSeen.add(node);
+      if (outsidePrimary(node)) outsideDialogLike += 1; else insideDialogLike += 1;
+    }
+  } catch (ignored) {}
+  var popup = {
+    primaryDisplayVisible: dialog !== null, visibleFacadeTotal: facadeVisible.length, visibleFacadeCounts: facadeCounts,
+    allPopupCount: allPopups.length, visiblePopupCount: visiblePopups, unmanagedVisiblePopups: unmanagedVisible,
+    visibleDialogLikeOutsidePrimary: outsideDialogLike, visibleDialogLikeInsideRoot: insideDialogLike
+  };
+  var content = null; var root = null; var scopeId = null; var rootId = null;
+  if (dialog) {
+    try { content = dialog.querySelector('.popup-content'); } catch (ignored) {}
+    try { root = content ? content.querySelector(':scope > .lts-card-root') : null; } catch (ignored) { root = null; }
+    if (!root) { try { root = dialog.querySelector('.lts-card-root'); } catch (ignored) { root = null; } }
+    try { scopeId = content && typeof content.id === 'string' && /^itavern-stage-popup-content-[0-9]{1,10}$/.test(content.id) ? content.id : null; } catch (ignored) {}
+    try { rootId = root ? token(root.getAttribute('data-stage-popup-root'), SAFE_TOKEN) : null; } catch (ignored) {}
+  }
+  var controls = { total: 0, input: 0, textarea: 0, select: 0, visible: 0, disabled: 0, valueLengthTotal: 0, nonEmpty: 0, valueLengths: [], valueLengthsOmitted: 0, checkboxTotal: 0, checkboxChecked: 0, checkboxStates: [], checkboxStatesOmitted: 0, radioTotal: 0, radioChecked: 0, items: [], itemsOmitted: 0 };
+  var tabs = { total: 0, visible: 0, unscanned: 0, items: [] };
+  var visibleNodes = [];
+  var rootInfo = { present: false, scopeId: scopeId, rootId: rootId, descendants: 0, renderedDescendants: 0, textLength: 0, rectWidth: 0, rectHeight: 0, childElementCount: 0, controls: controls };
+  if (root) {
+    var rootSize = size(root);
+    rootInfo.present = true;
+    try { rootInfo.descendants = int(root.getElementsByTagName('*').length, 1000000000); } catch (ignored) {}
+    try { rootInfo.childElementCount = int(root.childElementCount, 1000000000); } catch (ignored) {}
+    try { var rootText = root.textContent; if (typeof rootText === 'string') rootInfo.textLength = int(rootText.length, 1000000000); } catch (ignored) {}
+    rootInfo.rectWidth = rootSize.width; rootInfo.rectHeight = rootSize.height;
+    var rootNodes = [];
+    try { rootNodes = [root].concat(Array.prototype.slice.call(root.getElementsByTagName('*'))); } catch (ignored) { rootNodes = [root]; }
+    for (var ri = 0; ri < rootNodes.length && visibleNodes.length < 6000; ri += 1) {
+      var rootNode = rootNodes[ri];
+      if (!visible(rootNode)) continue;
+      if (ri > 0) rootInfo.renderedDescendants += 1;
+      var info = describe(rootNode);
+      visibleNodes.push({ key: nodeKey(rootNode), tag: info.tag, id: info.id, classes: info.classes, omittedClasses: info.omittedClasses, role: info.role });
+    }
+    try {
+      var controlNodes = root.querySelectorAll('input,textarea,select');
+      controls.total = int(controlNodes.length, 1000000000);
+      var controlScan = Math.min(controlNodes.length, 64);
+      for (var ci = 0; ci < controlScan; ci += 1) {
+        var control = controlNodes[ci];
+        var controlInfo = describe(control);
+        var type = null;
+        try { if (controlInfo.tag === 'input') { var rawType = String(control.type || 'text').toLowerCase(); type = token(rawType, /^[a-z][a-z0-9_-]{0,31}$/); } } catch (ignored) {}
+        if (controlInfo.tag === 'input') controls.input += 1; else if (controlInfo.tag === 'textarea') controls.textarea += 1; else if (controlInfo.tag === 'select') controls.select += 1;
+        var valueLength = 0;
+        try { if (typeof control.value === 'string') valueLength = Math.min(control.value.length, 1000000000); } catch (ignored) {}
+        var checked = false; try { checked = control.checked === true; } catch (ignored) {}
+        var disabled = false; try { disabled = control.disabled === true || control.getAttribute('aria-disabled') === 'true'; } catch (ignored) {}
+        var controlVisible = visible(control);
+        if (controlVisible) controls.visible += 1;
+        if (disabled) controls.disabled += 1;
+        controls.valueLengthTotal = Math.min(1000000000, controls.valueLengthTotal + valueLength);
+        if (valueLength > 0) controls.nonEmpty += 1;
+        if (controls.valueLengths.length < 32) controls.valueLengths.push(valueLength); else controls.valueLengthsOmitted += 1;
+        if (type === 'checkbox') {
+          controls.checkboxTotal += 1; if (checked) controls.checkboxChecked += 1;
+          if (controls.checkboxStates.length < 32) controls.checkboxStates.push(checked); else controls.checkboxStatesOmitted += 1;
+        } else if (type === 'radio') {
+          controls.radioTotal += 1; if (checked) controls.radioChecked += 1;
+        }
+        if (controls.items.length < 32) controls.items.push({ tag: controlInfo.tag, id: controlInfo.id, classes: controlInfo.classes, type: type, visible: controlVisible, valueLength: valueLength, checked: checked, disabled: disabled });
+        else controls.itemsOmitted += 1;
+      }
+      if (controlNodes.length > controlScan) controls.itemsOmitted += controlNodes.length - controlScan;
+    } catch (ignored) {}
+  }
+  if (dialog) {
+    try {
+      var rawTabs = dialog.querySelectorAll('.acu-tab-button');
+      tabs.total = int(rawTabs.length, 1000000000);
+      var tabScan = Math.min(rawTabs.length, 64);
+      for (var ti = 0; ti < tabScan; ti += 1) {
+        var tab = rawTabs[ti];
+        if (!visible(tab)) continue;
+        var tabInfo = describe(tab); var tabSize = size(tab);
+        var activeClass = false; var selectedClass = false;
+        try { activeClass = tab.classList.contains('active'); selectedClass = tab.classList.contains('selected'); } catch (ignored) {}
+        var ariaSelected = null;
+        try { var rawAria = tab.getAttribute('aria-selected'); if (rawAria === 'true') ariaSelected = true; else if (rawAria === 'false') ariaSelected = false; } catch (ignored) {}
+        var ariaCurrent = null;
+        try { var rawCurrent = tab.getAttribute('aria-current'); if (typeof rawCurrent === 'string') { rawCurrent = rawCurrent.trim().toLowerCase(); if (SAFE_ROLE.test(rawCurrent)) ariaCurrent = rawCurrent; } } catch (ignored) {}
+        var tabDisabled = false;
+        try { tabDisabled = tab.disabled === true || tab.getAttribute('aria-disabled') === 'true'; } catch (ignored) {}
+        tabs.items.push({ rawIndex: ti, visible: true, tag: tabInfo.tag, id: tabInfo.id, classes: tabInfo.classes, omittedClasses: tabInfo.omittedClasses, role: tabInfo.role, activeClass: activeClass, selectedClass: selectedClass, ariaSelected: ariaSelected, ariaCurrent: ariaCurrent, disabled: tabDisabled, rectWidth: tabSize.width, rectHeight: tabSize.height });
+      }
+      tabs.visible = tabs.items.length;
+      if (rawTabs.length > tabScan) tabs.unscanned = rawTabs.length - tabScan;
+    } catch (ignored) {}
+  }
+  var docNodes = doc.getElementsByTagName('*');
+  var docScanned = Math.min(docNodes.length, 8000); var docRendered = 0;
+  for (var qi = 0; qi < docScanned; qi += 1) { try { if (visible(docNodes[qi])) docRendered += 1; } catch (ignored) {} }
+  return {
+    observed: true, readyState: doc.readyState === 'complete' ? 'complete' : doc.readyState === 'interactive' ? 'interactive' : 'loading',
+    docToken: store.docToken, document: { elements: int(docNodes.length, 1000000000), rendered: docRendered, scanned: docScanned, truncated: docNodes.length > docScanned },
+    popup: popup, root: rootInfo, tabs: tabs, visibleNodes: visibleNodes
+  };
+}
+function sanitizeLivePopupRaw(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.observed !== true) return null;
+  const int = (value) => telemetryCount(value);
+  const bool = (value) => value === true;
+  const docToken = typeof raw.docToken === 'string' && /^[0-9a-f]{8,32}$/.test(raw.docToken) ? raw.docToken : null;
+  if (docToken === null) return null;
+  const d = raw.document && typeof raw.document === 'object' ? raw.document : {};
+  const p = raw.popup && typeof raw.popup === 'object' ? raw.popup : {};
+  const counts = p.visibleFacadeCounts && typeof p.visibleFacadeCounts === 'object' ? p.visibleFacadeCounts : {};
+  const popup = {
+    primaryDisplayVisible: bool(p.primaryDisplayVisible), visibleFacadeTotal: int(p.visibleFacadeTotal) ?? 0,
+    visibleFacadeCounts: { display: int(counts.display) ?? 0, confirm: int(counts.confirm) ?? 0, input: int(counts.input) ?? 0, text: int(counts.text) ?? 0, unknown: int(counts.unknown) ?? 0 },
+    allPopupCount: int(p.allPopupCount) ?? 0, visiblePopupCount: int(p.visiblePopupCount) ?? 0, unmanagedVisiblePopups: int(p.unmanagedVisiblePopups) ?? 0,
+    visibleDialogLikeOutsidePrimary: int(p.visibleDialogLikeOutsidePrimary) ?? 0, visibleDialogLikeInsideRoot: int(p.visibleDialogLikeInsideRoot) ?? 0,
+  };
+  const r = raw.root && typeof raw.root === 'object' ? raw.root : {};
+  const rc = r.controls && typeof r.controls === 'object' ? r.controls : {};
+  const numbers = (value, limit) => (Array.isArray(value) ? value : []).slice(0, limit).map((item) => int(item)).filter((item) => item !== null);
+  const flags = (value, limit) => (Array.isArray(value) ? value : []).slice(0, limit).map((item) => item === true);
+  const controls = {
+    total: int(rc.total) ?? 0, input: int(rc.input) ?? 0, textarea: int(rc.textarea) ?? 0, select: int(rc.select) ?? 0, visible: int(rc.visible) ?? 0, disabled: int(rc.disabled) ?? 0,
+    valueLengthTotal: int(rc.valueLengthTotal) ?? 0, nonEmpty: int(rc.nonEmpty) ?? 0, valueLengths: numbers(rc.valueLengths, 32), valueLengthsOmitted: int(rc.valueLengthsOmitted) ?? 0,
+    checkboxTotal: int(rc.checkboxTotal) ?? 0, checkboxChecked: int(rc.checkboxChecked) ?? 0, checkboxStates: flags(rc.checkboxStates, 32), checkboxStatesOmitted: int(rc.checkboxStatesOmitted) ?? 0,
+    radioTotal: int(rc.radioTotal) ?? 0, radioChecked: int(rc.radioChecked) ?? 0, items: [], itemsOmitted: int(rc.itemsOmitted) ?? 0,
+  };
+  for (const item of (Array.isArray(rc.items) ? rc.items : []).slice(0, 32)) {
+    if (!item || typeof item !== 'object') continue;
+    const ref = sanitizeStructureNodeRef({ tag: item.tag, id: item.id, classes: item.classes, omittedClasses: item.omittedClasses }, false);
+    if (ref === null) continue;
+    controls.items.push({ tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses, type: typeof item.type === 'string' && /^[a-z][a-z0-9_-]{0,31}$/.test(item.type) ? item.type : null, visible: bool(item.visible), valueLength: int(item.valueLength) ?? 0, checked: bool(item.checked), disabled: bool(item.disabled) });
+  }
+  const root = {
+    present: bool(r.present), scopeId: typeof r.scopeId === 'string' && /^itavern-stage-popup-content-[0-9]{1,10}$/.test(r.scopeId) ? r.scopeId : null,
+    rootId: typeof r.rootId === 'string' && /^[A-Za-z0-9_-]{1,64}$/.test(r.rootId) ? r.rootId : null,
+    descendants: int(r.descendants) ?? 0, renderedDescendants: int(r.renderedDescendants) ?? 0, textLength: int(r.textLength) ?? 0, rectWidth: int(r.rectWidth) ?? 0, rectHeight: int(r.rectHeight) ?? 0, childElementCount: int(r.childElementCount) ?? 0,
+    controls,
+  };
+  const t = raw.tabs && typeof raw.tabs === 'object' ? raw.tabs : {};
+  const tabs = { total: int(t.total) ?? 0, visible: 0, unscanned: int(t.unscanned) ?? 0, items: [] };
+  for (const item of (Array.isArray(t.items) ? t.items : []).slice(0, 64)) {
+    if (!item || typeof item !== 'object' || item.visible !== true) continue;
+    const ref = sanitizeStructureNodeRef({ tag: item.tag, id: item.id, classes: item.classes, omittedClasses: item.omittedClasses }, false);
+    const rawIndex = int(item.rawIndex);
+    if (ref === null || rawIndex === null || rawIndex > 100000) continue;
+    tabs.items.push({
+      rawIndex, visible: true, tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses,
+      role: typeof item.role === 'string' && CLICK_ROLE_RE.test(item.role) ? item.role : null,
+      activeClass: bool(item.activeClass), selectedClass: bool(item.selectedClass), ariaSelected: typeof item.ariaSelected === 'boolean' ? item.ariaSelected : null,
+      ariaCurrent: typeof item.ariaCurrent === 'string' && CLICK_ROLE_RE.test(item.ariaCurrent) ? item.ariaCurrent : null,
+      disabled: bool(item.disabled), rectWidth: int(item.rectWidth) ?? 0, rectHeight: int(item.rectHeight) ?? 0,
+    });
+  }
+  tabs.visible = tabs.items.length;
+  const visibleNodes = [];
+  for (const item of (Array.isArray(raw.visibleNodes) ? raw.visibleNodes : []).slice(0, LIVE_VISIBLE_NODE_LIMIT + 1)) {
+    if (visibleNodes.length >= LIVE_VISIBLE_NODE_LIMIT) break;
+    if (!item || typeof item !== 'object' || typeof item.key !== 'string' || !/^[0-9a-f]{8,32}:[0-9]{1,10}$/.test(item.key)) continue;
+    const ref = sanitizeStructureNodeRef({ tag: item.tag, id: item.id, classes: item.classes, omittedClasses: item.omittedClasses }, false);
+    if (ref === null) continue;
+    visibleNodes.push({ key: item.key, tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses, role: typeof item.role === 'string' && CLICK_ROLE_RE.test(item.role) ? item.role : null });
+  }
+  return { observed: true, readyState: raw.readyState === 'complete' ? 'complete' : raw.readyState === 'interactive' ? 'interactive' : 'loading', docToken, document: { elements: int(d.elements) ?? 0, rendered: int(d.rendered) ?? 0, scanned: int(d.scanned) ?? 0, truncated: bool(d.truncated) }, popup, root, tabs, visibleNodes };
+}
+function tabIsActive(tab) {
+  if (!tab) return false;
+  if (tab.activeClass === true || tab.selectedClass === true || tab.ariaSelected === true) return true;
+  return tab.ariaCurrent !== null && tab.ariaCurrent !== 'false';
+}
+function liveTabStates(sanitized) {
+  const items = sanitized.tabs.items;
+  const activeOrdinals = [];
+  for (let i = 0; i < items.length; i += 1) if (tabIsActive(items[i])) activeOrdinals.push(i + 1);
+  const selectedOrdinals = [];
+  for (let i = 0; i < items.length; i += 1) if (items[i].ariaSelected === true) selectedOrdinals.push(i + 1);
+  return { activeOrdinals, selectedOrdinals, activeClassOrdinals: items.map((tab, i) => tab.activeClass ? i + 1 : 0).filter(Boolean) };
+}
+function liveTabCounts(sanitized) {
+  const states = liveTabStates(sanitized);
+  return { totalInDialog: sanitized.tabs.total, visibleAcuTabs: sanitized.tabs.visible, activeClassVisible: states.activeClassOrdinals.length, activeOrSelectedVisible: states.activeOrdinals.length, activeOrdinals: states.activeOrdinals, selectedOrdinals: states.selectedOrdinals };
+}
+function liveTabDescriptor(tab) {
+  if (!tab) return null;
+  return { rawIndex: tab.rawIndex, ordinal: null, visible: true, tag: tab.tag, id: tab.id, classes: tab.classes, omittedClasses: tab.omittedClasses, role: tab.role, activeClass: tab.activeClass, selectedClass: tab.selectedClass, ariaSelected: tab.ariaSelected, ariaCurrent: tab.ariaCurrent, disabled: tab.disabled, rectWidth: tab.rectWidth, rectHeight: tab.rectHeight, isAcuTab: true };
+}
+function pickLiveActiveTab(raw) {
+  for (let i = 0; i < raw.tabs.items.length; i += 1) if (raw.tabs.items[i].activeClass === true) return { tab: raw.tabs.items[i], ordinal: i + 1, strategy: 'first-visible-active-acu-tab-button' };
+  for (let i = 0; i < raw.tabs.items.length; i += 1) if (tabIsActive(raw.tabs.items[i])) return { tab: raw.tabs.items[i], ordinal: i + 1, strategy: 'first-visible-selected-acu-tab-button' };
+  return null;
+}
+function pickLiveInactiveSecond(raw) {
+  const firstTwo = raw.tabs.items.slice(0, 2);
+  for (let i = 0; i < firstTwo.length; i += 1) if (!tabIsActive(firstTwo[i]) && firstTwo[i].disabled !== true) return { tab: firstTwo[i], ordinal: i + 1, strategy: 'first-two-visible-acu-tabs-first-inactive' };
+  return null;
+}
+function pickLiveInactiveNext(raw, clickedRawIndexes, afterRawIndex) {
+  for (let i = 0; i < raw.tabs.items.length; i += 1) {
+    const tab = raw.tabs.items[i];
+    if (tab.rawIndex <= afterRawIndex || clickedRawIndexes.includes(tab.rawIndex)) continue;
+    if (tabIsActive(tab) || tab.disabled === true) continue;
+    return { tab, ordinal: i + 1, strategy: 'next-unclicked-inactive-acu-tab-after-last-click' };
+  }
+  return null;
+}
+function liveTabSelector(raw) {
+  if (raw.root.scopeId !== null) return '#' + raw.root.scopeId + ' .acu-tab-button';
+  return '.popup[data-stage-facade-popup="display"] .acu-tab-button';
+}
+function makeLiveBaseline(raw) {
+  return { keys: new Set(raw.visibleNodes.map((node) => node.key)), docToken: raw.docToken, root: raw.root, popup: raw.popup, scopeId: raw.root.scopeId, capturedAt: Date.now() };
+}
+function summarizeAddedVisibleLive(baseline, raw) {
+  if (baseline === null) return null;
+  const added = raw.visibleNodes.filter((node) => !baseline.keys.has(node.key));
+  const groups = new Map();
+  for (const node of added) {
+    const signature = node.tag + '|' + (node.id ?? '') + '|' + node.classes.join('.') + '|' + (node.role ?? '');
+    const prior = groups.get(signature);
+    if (prior) prior.count += 1;
+    else groups.set(signature, { tag: node.tag, id: node.id, classes: node.classes, omittedClasses: node.omittedClasses, role: node.role, count: 1 });
+  }
+  const kinds = [...groups.values()].sort((a, b) => b.count - a.count || a.tag.localeCompare(b.tag));
+  return { total: added.length, kinds: kinds.slice(0, LIVE_KIND_LIMIT), omittedKinds: Math.max(0, kinds.length - LIVE_KIND_LIMIT) };
+}
+function summarizeLivePopupNesting(raw, baseline, addedVisible) {
+  const reasons = [];
+  const p = raw.popup; const before = baseline?.popup ?? null;
+  if (p.visibleFacadeCounts.confirm > 0) reasons.push('visible-facade-confirm-popup');
+  if (p.visibleFacadeCounts.input > 0) reasons.push('visible-facade-input-popup');
+  if (p.visibleFacadeCounts.text > 0) reasons.push('visible-facade-text-popup');
+  if (p.visibleFacadeCounts.unknown > 0) reasons.push('visible-unknown-facade-popup');
+  if (p.unmanagedVisiblePopups > (before?.unmanagedVisiblePopups ?? 0)) reasons.push('new-unmanaged-visible-popup');
+  if (p.visibleDialogLikeOutsidePrimary > (before?.visibleDialogLikeOutsidePrimary ?? 0)) reasons.push('new-visible-dialog-outside-primary-display');
+  if (p.visibleDialogLikeInsideRoot > (before?.visibleDialogLikeInsideRoot ?? 0)) reasons.push('new-visible-dialog-like-element-inside-root');
+  const suspectClass = /(?:^|[-_])(?:modal|popup|dialog|overlay|drawer|toast)(?:[-_]|$)/i;
+  const addedSuspect = (addedVisible?.kinds ?? []).filter((kind) => kind.classes.some((token) => suspectClass.test(token)) || kind.tag === 'dialog' || kind.role === 'dialog' || kind.role === 'alertdialog');
+  if (addedSuspect.length > 0) reasons.push('new-visible-popup-like-class-or-dialog-role');
+  return { suspected: reasons.length > 0, reasons, addedSuspectKinds: addedSuspect.slice(0, 8) };
+}
+function summarizeLiveRootPublic(root) {
+  return { present: root.present, scopeId: root.scopeId, rootId: root.rootId, elements: root.descendants, rendered: root.renderedDescendants, textLength: root.textLength, rectWidth: root.rectWidth, rectHeight: root.rectHeight, childElementCount: root.childElementCount, controlsTotal: root.controls.total, checkboxTotal: root.controls.checkboxTotal, checkboxChecked: root.controls.checkboxChecked };
+}
+function summarizeLiveSample(raw, baseline, meta) {
+  const root = raw.root; const before = baseline?.root ?? null;
+  const states = liveTabStates(raw);
+  const addedVisible = summarizeAddedVisibleLive(baseline, raw);
+  const nesting = summarizeLivePopupNesting(raw, baseline, addedVisible);
+  const rootDelta = before === null ? null : { elementsDelta: root.descendants - before.descendants, renderedDelta: root.renderedDescendants - before.renderedDescendants, textLengthDelta: root.textLength - before.textLength, rectWidthDelta: root.rectWidth - before.rectWidth, rectHeightDelta: root.rectHeight - before.rectHeight };
+  const rootGrew = rootDelta !== null && (rootDelta.elementsDelta > 0 || rootDelta.renderedDelta > 0 || rootDelta.textLengthDelta > 0);
+  return {
+    requestedOffsetMs: meta.requestedOffsetMs, actualOffsetMs: meta.actualOffsetMs, domObserved: true, frameResolved: true, attempts: meta.attempts ?? 1,
+    documentChangedSinceBaseline: baseline === null ? null : raw.docToken !== baseline.docToken, readyState: raw.readyState,
+    document: raw.document,
+    popup: raw.popup,
+    dialogVisible: raw.popup.primaryDisplayVisible,
+    scopeId: root.scopeId,
+    root: { present: root.present, elements: root.descendants, rendered: root.renderedDescendants, textLength: root.textLength, rectWidth: root.rectWidth, rectHeight: root.rectHeight, childElementCount: root.childElementCount },
+    rootDelta, rootGrew,
+    controls: root.controls,
+    tabs: { totalInDialog: raw.tabs.total, visible: raw.tabs.visible, unscanned: raw.tabs.unscanned, activeClassOrdinal: states.activeClassOrdinals.length ? states.activeClassOrdinals[0] : null, activeClassOrdinals: states.activeClassOrdinals, activeOrSelectedOrdinal: states.activeOrdinals.length ? states.activeOrdinals[0] : null, activeOrSelectedOrdinals: states.activeOrdinals, selectedOrdinal: states.selectedOrdinals.length ? states.selectedOrdinals[0] : null, states: raw.tabs.items.map((tab) => ({ ordinal: raw.tabs.items.indexOf(tab) + 1, rawIndex: tab.rawIndex, id: tab.id, classes: tab.classes, activeClass: tab.activeClass, selectedClass: tab.selectedClass, ariaSelected: tab.ariaSelected, ariaCurrent: tab.ariaCurrent, disabled: tab.disabled, rectWidth: tab.rectWidth, rectHeight: tab.rectHeight })) },
+    addedVisible: addedVisible === null ? null : { total: addedVisible.total, kinds: addedVisible.kinds, omittedKinds: addedVisible.omittedKinds },
+    nestedPopupSuspected: nesting.suspected, nestedReasons: nesting.reasons, addedSuspectKinds: nesting.addedSuspectKinds,
+  };
+}
+async function inspectLivePopupFresh(page, waitMs = LIVE_FRAME_WAIT_MS) {
+  const started = Date.now();
+  let frameResolved = false; let attempts = 0;
+  while (true) {
+    attempts += 1;
+    const evaluated = await evaluateInFreshStageFrame(page, inspectLivePopupInFrame, undefined, Math.max(30, waitMs - (Date.now() - started)));
+    if (evaluated.frameResolved) frameResolved = true;
+    if (evaluated.ok) {
+      const safe = sanitizeLivePopupRaw(evaluated.value);
+      if (safe !== null) return { ok: true, raw: safe, frameResolved: true, attempts, elapsedMs: Date.now() - started };
+    }
+    if (Date.now() - started >= waitMs) return { ok: false, raw: null, frameResolved, attempts, elapsedMs: Date.now() - started };
+    await sleep(10);
+  }
+}
+async function readLiveFacadeSummary(page) {
+  try {
+    const value = await page.evaluate((key) => { const state = window[key]; return state && typeof state === 'object' ? state.liveSummary : null; }, HOST_STATE);
+    if (!value || typeof value !== 'object') return null;
+    const count = (v) => telemetryCount(v);
+    return { sequence: count(value.sequence), windowErrors: count(value.windowErrors), unhandledRejections: count(value.unhandledRejections), apiTotal: count(value.apiTotal), apiRejected: count(value.apiRejected), apiThrew: count(value.apiThrew) };
+  } catch { return null; }
+}
+async function readHostTelemetryCount(page) {
+  try { const value = await page.evaluate((key) => { const state = window[key]; return state && typeof state === 'object' && typeof state.telemetryCount === 'number' ? state.telemetryCount : null; }, HOST_STATE); return telemetryCount(value); } catch { return null; }
+}
+async function collectLiveSamples(page, clickedAtEpochMs, baseline) {
+  const samples = [];
+  for (const offset of LIVE_SAMPLE_OFFSETS_MS) {
+    const remaining = clickedAtEpochMs + offset - Date.now();
+    if (remaining > 0) await sleep(remaining);
+    const captured = await inspectLivePopupFresh(page, LIVE_FRAME_WAIT_MS);
+    const actualOffsetMs = Date.now() - clickedAtEpochMs;
+    if (!captured.ok) {
+      samples.push({ requestedOffsetMs: offset, actualOffsetMs, domObserved: false, frameResolved: captured.frameResolved, attempts: captured.attempts });
+      continue;
+    }
+    samples.push(summarizeLiveSample(captured.raw, baseline, { requestedOffsetMs: offset, actualOffsetMs, attempts: captured.attempts }));
+  }
+  return samples;
+}
+function finalizeLiveTrialEvidence(evidence, baseline) {
+  const observed = evidence.samples.filter((sample) => sample.domObserved === true);
+  const last = evidence.samples.at(-1);
+  const lastObserved = observed.at(-1) ?? null;
+  evidence.samplesObserved = observed.length; evidence.samplesRequested = LIVE_SAMPLE_OFFSETS_MS.length;
+  evidence.dialogStillOpen = last !== undefined && last.domObserved === true ? last.dialogVisible === true : (lastObserved !== null ? lastObserved.dialogVisible === true : null);
+  evidence.dialogClosedObserved = evidence.samples.some((sample) => sample.domObserved === true && sample.dialogVisible !== true);
+  evidence.dialogVisibleInEveryObservedSample = observed.length > 0 && observed.every((sample) => sample.dialogVisible === true);
+  evidence.nestedPopupSuspected = evidence.samples.some((sample) => sample.domObserved === true && sample.nestedPopupSuspected === true);
+  evidence.nestedReasons = [...new Set(evidence.samples.flatMap((sample) => sample.nestedReasons ?? []))];
+  evidence.documentChangedDuringSamples = evidence.samples.some((sample) => sample.documentChangedSinceBaseline === true);
+  evidence.rootGrew = evidence.samples.some((sample) => sample.rootGrew === true);
+  evidence.rootDeltaAtEnd = lastObserved?.rootDelta ?? null;
+  evidence.rootAtEnd = lastObserved?.root ?? null;
+  evidence.rootBefore = baseline ? summarizeLiveRootPublic(baseline.root) : null;
+  const addedKinds = new Map();
+  for (const sample of observed) for (const kind of sample.addedVisible?.kinds ?? []) {
+    const key = kind.tag + '|' + (kind.id ?? '') + '|' + kind.classes.join('.') + '|' + (kind.role ?? '');
+    const prior = addedKinds.get(key);
+    if (prior) prior.count = Math.max(prior.count, kind.count);
+    else addedKinds.set(key, { ...kind });
+  }
+  evidence.addedVisibleKinds = [...addedKinds.values()].slice(0, LIVE_KIND_LIMIT);
+  evidence.addedVisibleKindCount = addedKinds.size;
+  evidence.addedVisiblePeak = observed.reduce((max, sample) => Math.max(max, sample.addedVisible?.total ?? 0), 0);
+  evidence.handlerObservedDomChange = evidence.rootGrew || evidence.addedVisiblePeak > 0 || evidence.samples.some((sample) => sample.documentChangedSinceBaseline === true);
+  evidence.observedAfterClickMs = lastObserved?.actualOffsetMs ?? (evidence.samples.at(-1)?.actualOffsetMs ?? null);
+}
+async function runExtraLiveInactiveTab(page, label, clickedRawIndexes, afterRawIndex) {
+  const evidence = {
+    enabled: true, label, attempted: false, succeeded: false, trustedPointer: false, reason: null,
+    method: 'fresh-frame Playwright locator.click on a visible inactive .acu-tab-button inside the facade display dialog light DOM',
+    policy: 'visible facade DISPLAY dialog only; never auto-confirm or click any nested popup/dialog; at most one inactive .acu-tab-button per extra click; no retries; safe tokens/counts/lengths/booleans only',
+    selection: null, tabCountsBefore: null, selectedTabOrdinal: null, selectedRawIndex: null, target: null,
+    telemetryMessagesBeforeClick: null, telemetryBaseline: null, telemetryBeforeErrorSummary: null,
+    preClickRoot: null, preClickTabs: null, samples: [], sampleOffsetsMs: LIVE_SAMPLE_OFFSETS_MS, observeMs: LIVE_SAMPLE_OFFSETS_MS.at(-1),
+    dialogStillOpen: null, dialogClosedObserved: null, nestedPopupSuspected: null, rootGrew: false, consistentSuccess: false, targetBecameActive: null,
+    rootBefore: null, rootAtEnd: null, rootDeltaAtEnd: null, addedVisibleKinds: [], addedVisibleKindCount: 0, addedVisiblePeak: 0,
+  };
+  let before = null; let picked = null;
+  const deadline = Date.now() + 550;
+  while (true) {
+    const captured = await inspectLivePopupFresh(page, Math.max(100, deadline - Date.now()));
+    if (captured.ok) {
+      before = captured.raw;
+      if (!before.popup.primaryDisplayVisible) { evidence.reason = 'display-dialog-not-open-before-extra-tab-click'; break; }
+      const preNesting = summarizeLivePopupNesting(before, { popup: before.popup }, null);
+      if (preNesting.suspected) {
+        evidence.reason = 'nested-popup-or-dialog-or-other-popup-visible-no-click';
+        evidence.preClickNesting = preNesting.reasons;
+        break;
+      }
+      picked = label === 'third' ? pickLiveInactiveNext(before, clickedRawIndexes, afterRawIndex) : pickLiveInactiveSecond(before);
+      if (picked !== null) break;
+      evidence.reason = label === 'third' ? 'no-next-unclicked-inactive-acu-tab' : 'no-inactive-tab-among-first-two-visible-acu-tabs';
+    }
+    if (Date.now() >= deadline) { if (evidence.reason === null) evidence.reason = before === null ? 'live-popup-not-inspectable-before-extra-tab-click' : evidence.reason || 'extra-tab-target-not-ready'; break; }
+    await sleep(20);
+  }
+  if (before !== null) { evidence.tabCountsBefore = liveTabCounts(before); evidence.preClickRoot = summarizeLiveRootPublic(before.root); evidence.preClickNestedReasons = []; }
+  if (evidence.reason !== null || before === null || picked === null) return { evidence, clickedAtEpochMs: null };
+  const baseline = makeLiveBaseline(before);
+  const target = { ...liveTabDescriptor(picked.tab), ordinal: picked.ordinal };
+  evidence.selection = picked.strategy; evidence.selectionAtClick = picked.strategy; evidence.selectedTabOrdinal = picked.ordinal; evidence.selectedRawIndex = picked.tab.rawIndex;
+  evidence.target = target;
+  evidence.clickGeometry = { rectWidth: picked.tab.rectWidth, rectHeight: picked.tab.rectHeight, ordinal: picked.ordinal, rawIndex: picked.tab.rawIndex };
+  evidence.telemetryMessagesBeforeClick = await readHostTelemetryCount(page);
+  evidence.telemetryBaseline = { targetMessages: 0, observedMessages: evidence.telemetryMessagesBeforeClick, waitedMs: 0, policy: 'dispatched immediately after fresh inspection so the fixed facade telemetry schedule can still observe post-click helper calls when its final snapshot is pending' };
+  evidence.telemetryBeforeErrorSummary = await readLiveFacadeSummary(page);
+  evidence.preClickTabs = { activeClassOrdinal: liveTabStates(before).activeClassOrdinals[0] ?? null, activeOrSelectedOrdinal: liveTabStates(before).activeOrdinals[0] ?? null, states: before.tabs.items.map((tab, i) => ({ ordinal: i + 1, rawIndex: tab.rawIndex, classes: tab.classes, activeClass: tab.activeClass, selectedClass: tab.selectedClass, ariaSelected: tab.ariaSelected, disabled: tab.disabled, rectWidth: tab.rectWidth, rectHeight: tab.rectHeight })) };
+  evidence.attempted = true; evidence.trustedPointer = true;
+  const started = Date.now();
+  let clickedAtEpochMs = null;
+  try {
+    const selector = liveTabSelector(before);
+    await page.frameLocator(CLICK_FRAME_SELECTOR).locator(selector).nth(picked.tab.rawIndex).click({ timeout: LIVE_TAB_CLICK_TIMEOUT_MS });
+    clickedAtEpochMs = Date.now();
+    evidence.succeeded = true;
+    evidence.click = { dispatched: true, durationMs: clickedAtEpochMs - started, trustedPointer: true, method: 'Playwright frameLocator.locator(.acu-tab-button).nth(rawIndex).click', locatorSelectorKind: before.root.scopeId !== null ? 'scoped-content-id' : 'display-dialog-fallback' };
+  } catch (error) {
+    evidence.reason = label + '-tab-locator-click-failed';
+    evidence.click = { dispatched: false, durationMs: Date.now() - started, trustedPointer: true, method: 'fresh-frame Playwright locator.click', error: sanitizeClickError(error) };
+    return { evidence, clickedAtEpochMs: null };
+  }
+  evidence.samples = await collectLiveSamples(page, clickedAtEpochMs, baseline);
+  finalizeLiveTrialEvidence(evidence, baseline);
+  const observed = evidence.samples.filter((sample) => sample.domObserved === true);
+  const targetActive = observed.map((sample) => { const state = sample.tabs.states.find((tab) => tab.rawIndex === picked.tab.rawIndex); return state ? tabIsActive(state) : null; });
+  evidence.targetBecameActive = targetActive.length > 0 ? targetActive.at(-1) : null;
+  evidence.targetActiveInObservedSamples = targetActive.every((value) => value === true);
+  const afterSummary = await readLiveFacadeSummary(page);
+  evidence.telemetryAfterErrorSummary = afterSummary;
+  const errorsIncreased = evidence.telemetryBeforeErrorSummary !== null && afterSummary !== null && (afterSummary.windowErrors > evidence.telemetryBeforeErrorSummary.windowErrors || afterSummary.unhandledRejections > evidence.telemetryBeforeErrorSummary.unhandledRejections || afterSummary.apiRejected > evidence.telemetryBeforeErrorSummary.apiRejected || afterSummary.apiThrew > evidence.telemetryBeforeErrorSummary.apiThrew);
+  evidence.facadeErrorsOrRejectionsObservedDuringSamples = evidence.telemetryBeforeErrorSummary !== null && afterSummary !== null ? errorsIncreased : null;
+  evidence.consistentSuccess = evidence.succeeded && evidence.dialogVisibleInEveryObservedSample && evidence.targetBecameActive === true && evidence.targetActiveInObservedSamples && evidence.nestedPopupSuspected !== true && evidence.documentChangedDuringSamples !== true && errorsIncreased !== true;
+  return { evidence, clickedAtEpochMs };
+}
+/**
+ * HTML DISPLAY live trial. Click the first visible active ACU tab with a trusted locator on a fresh
+ * frame, sample real light DOM at 0/100/500/1500/2500ms using a fresh frame each time, then optionally
+ * one inactive tab and (only after consistent success without errors) one further unclicked inactive tab.
+ * No nested/unknown popup is ever auto-confirmed. Only structural tokens, counts, lengths and flags leave.
+ */
+async function runLivePopupTabTrial(page) {
+  const evidence = {
+    enabled: true, kind: 'live-light-dom-tab-sequence', attempted: false, succeeded: false, trustedPointer: false, reason: null,
+    method: 'fresh-frame resolution for every read/wait + Playwright locator.click on visible .acu-tab-button inside facade display dialog light DOM',
+    policy: 'visible facade HTML DISPLAY light DOM only: first visible active .acu-tab-button; then at most one inactive among first two visible tabs; optionally one next unclicked inactive tab only if the previous extra click was consistently successful without errors; never click non-tab buttons, links, inputs, outer controls or close; never auto-confirm nested/unknown popups; safe tokens/counts/lengths/booleans only, never text',
+    selection: null, selectionAtClick: null, selectedTabOrdinal: null, selectedRawIndex: null, target: null, clickGeometry: null,
+    sampleOffsetsMs: LIVE_SAMPLE_OFFSETS_MS, observeMs: LIVE_SAMPLE_OFFSETS_MS.at(-1),
+    telemetryMessagesBeforeClick: null, telemetryBaseline: null, preClickRoot: null, preClickTabs: null, preClickNestingReasons: [],
+    click: null, samples: [], samplesObserved: 0, samplesRequested: LIVE_SAMPLE_OFFSETS_MS.length,
+    dialogStillOpen: null, dialogClosedObserved: null, dialogVisibleInEveryObservedSample: null, nestedPopupSuspected: null, nestedReasons: [],
+    rootGrew: false, rootBefore: null, rootAtEnd: null, rootDeltaAtEnd: null, addedVisibleKinds: [], addedVisibleKindCount: 0, addedVisiblePeak: 0,
+    handlerObservedDomChange: false, observedAfterClickMs: null, secondTabTrial: null, thirdTabTrial: null,
+  };
+  let baselineRaw = null; let picked = null;
+  const discoverDeadline = Date.now() + 900;
+  while (true) {
+    const captured = await inspectLivePopupFresh(page, Math.max(120, discoverDeadline - Date.now()));
+    if (captured.ok) {
+      baselineRaw = captured.raw;
+      picked = pickLiveActiveTab(baselineRaw);
+      if (picked !== null) break;
+    }
+    if (Date.now() >= discoverDeadline) break;
+    await sleep(20);
+  }
+  if (baselineRaw === null) { evidence.reason = 'light-dom-popup-not-inspectable-after-menu-click'; return { evidence, clickedAtEpochMs: null, secondClickedAtEpochMs: null, thirdClickedAtEpochMs: null }; }
+  evidence.preClickRoot = summarizeLiveRootPublic(baselineRaw.root);
+  evidence.preClickTabs = { tabCounts: liveTabCounts(baselineRaw), states: baselineRaw.tabs.items.map((tab, i) => ({ ordinal: i + 1, rawIndex: tab.rawIndex, id: tab.id, classes: tab.classes, activeClass: tab.activeClass, selectedClass: tab.selectedClass, ariaSelected: tab.ariaSelected, ariaCurrent: tab.ariaCurrent, disabled: tab.disabled, rectWidth: tab.rectWidth, rectHeight: tab.rectHeight })) };
+  if (picked === null) { evidence.reason = 'no-visible-active-or-selected-acu-tab-button'; return { evidence, clickedAtEpochMs: null, secondClickedAtEpochMs: null, thirdClickedAtEpochMs: null }; }
+  const baseline = makeLiveBaseline(baselineRaw);
+  const target = { ...liveTabDescriptor(picked.tab), ordinal: picked.ordinal };
+  evidence.selection = picked.strategy; evidence.selectionAtClick = picked.strategy; evidence.selectedTabOrdinal = picked.ordinal; evidence.selectedRawIndex = picked.tab.rawIndex;
+  evidence.target = target;
+  evidence.clickGeometry = { rectWidth: picked.tab.rectWidth, rectHeight: picked.tab.rectHeight, ordinal: picked.ordinal, rawIndex: picked.tab.rawIndex };
+  evidence.telemetryMessagesBeforeClick = await readHostTelemetryCount(page);
+  evidence.telemetryBaseline = { targetMessages: 0, observedMessages: evidence.telemetryMessagesBeforeClick, waitedMs: 0, policy: 'first active tab is clicked immediately after fresh light-DOM inspection; facade helper deltas use the last telemetry message received before this click, otherwise the ACK snapshot' };
+  evidence.attempted = true; evidence.trustedPointer = true;
+  const started = Date.now();
+  let clickedAtEpochMs = null;
+  try {
+    const selector = liveTabSelector(baselineRaw);
+    await page.frameLocator(CLICK_FRAME_SELECTOR).locator(selector).nth(picked.tab.rawIndex).click({ timeout: LIVE_TAB_CLICK_TIMEOUT_MS });
+    clickedAtEpochMs = Date.now();
+    evidence.succeeded = true;
+    evidence.click = { dispatched: true, durationMs: clickedAtEpochMs - started, trustedPointer: true, method: 'Playwright frameLocator.locator(.acu-tab-button).nth(rawIndex).click', locatorSelectorKind: baselineRaw.root.scopeId !== null ? 'scoped-content-id' : 'display-dialog-fallback' };
+  } catch (error) {
+    evidence.reason = 'active-tab-locator-click-failed';
+    evidence.click = { dispatched: false, durationMs: Date.now() - started, trustedPointer: true, method: 'fresh-frame Playwright locator.click', error: sanitizeClickError(error) };
+    return { evidence, clickedAtEpochMs: null, secondClickedAtEpochMs: null, thirdClickedAtEpochMs: null };
+  }
+  evidence.samples = await collectLiveSamples(page, clickedAtEpochMs, baseline);
+  finalizeLiveTrialEvidence(evidence, baseline);
+  const observed = evidence.samples.filter((sample) => sample.domObserved === true);
+  evidence.targetBecameActive = observed.length > 0 ? observed.at(-1).tabs.states.some((tab) => tab.rawIndex === picked.tab.rawIndex && tabIsActive(tab)) : null;
+  evidence.consistentSuccess = evidence.succeeded && evidence.dialogVisibleInEveryObservedSample && evidence.nestedPopupSuspected !== true && evidence.documentChangedDuringSamples !== true;
+  let secondClickedAtEpochMs = null; let thirdClickedAtEpochMs = null;
+  if (SECOND_TAB_ACTION_ENABLED) {
+    const second = await runExtraLiveInactiveTab(page, 'second', [picked.tab.rawIndex], picked.tab.rawIndex);
+    evidence.secondTabTrial = second.evidence;
+    secondClickedAtEpochMs = second.clickedAtEpochMs;
+    if (THIRD_TAB_ACTION_ENABLED && secondClickedAtEpochMs !== null) {
+      const secondEvidence = second.evidence;
+      if (secondEvidence.consistentSuccess === true && secondEvidence.facadeErrorsOrRejectionsObservedDuringSamples !== true) {
+        const third = await runExtraLiveInactiveTab(page, 'third', [picked.tab.rawIndex, secondEvidence.selectedRawIndex], secondEvidence.selectedRawIndex);
+        evidence.thirdTabTrial = third.evidence;
+        thirdClickedAtEpochMs = third.clickedAtEpochMs;
+      } else {
+        const skipped = { enabled: true, label: 'third', attempted: false, succeeded: false, trustedPointer: false, reason: secondEvidence.facadeErrorsOrRejectionsObservedDuringSamples === true ? 'skipped-because-second-click-showed-facade-errors-rejections-or-throws' : 'skipped-because-second-click-not-consistently-successful', samples: [], sampleOffsetsMs: LIVE_SAMPLE_OFFSETS_MS };
+        evidence.thirdTabTrial = skipped;
+      }
+    }
+  }
+  return { evidence, clickedAtEpochMs, secondClickedAtEpochMs, thirdClickedAtEpochMs };
+}
 async function runPopupConfirmations(page, frame) {
   const evidence = {
     enabled: true, observed: false, maxActions: POPUP_CONFIRM_MAX_ACTIONS, actionCount: 0, confirmClicks: 0, cancelClicks: 0,
@@ -1274,7 +1920,8 @@ async function runPopupConfirmations(page, frame) {
     const deadline = Date.now() + POPUP_CONFIRM_WAIT_MS;
     let inspection = null;
     while (Date.now() < deadline) {
-      try { inspection = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { inspection = null; }
+      const fresh = await evaluateInFreshStageFrame(page, inspectPopupConfirmInFrame, undefined, 180);
+      inspection = fresh.ok ? sanitizePopupInspection(fresh.value) : null;
       if (inspection !== null && (inspection.observed || inspection.unmanagedVisible > 0 || inspection.popupCount > 0)) break;
       await sleep(25);
     }
@@ -1303,8 +1950,8 @@ async function runPopupConfirmations(page, frame) {
       return evidence;
     }
     await sleep(POPUP_CONFIRM_DELAY_MS);
-    let after = null;
-    try { after = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { after = null; }
+    const freshAfter = await evaluateInFreshStageFrame(page, inspectPopupConfirmInFrame, undefined, 200);
+    const after = freshAfter.ok ? sanitizePopupInspection(freshAfter.value) : null;
     record.after = after === null ? { observed: null } : { observed: after.observed, popupCount: after.popupCount };
   }
   evidence.reason = 'max-actions-reached';
@@ -1620,7 +2267,8 @@ async function runDisplayPopupSecondTabAction(page, cdp) {
  */
 async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs) {
   let before = null;
-  try { before = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { before = null; }
+  const freshBefore = await evaluateInFreshStageFrame(page, inspectPopupConfirmInFrame, undefined, 450);
+  if (freshBefore.ok) before = sanitizePopupInspection(freshBefore.value);
   if (before === null || before.observed !== true || before.rendered !== true || before.facadeType !== 'display' || before.unmanagedVisible > 0) return null;
   const htmlMode = before.render.htmlRendered === true && before.render.mode === 'light-dom';
   const evidence = {
@@ -1631,36 +2279,50 @@ async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs)
     before, classification: null, classificationError: null, press: null, observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
     samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null, buttonTrial: null, secondTabTrial: null,
   };
-  if (!htmlMode) {
-    try { evidence.classification = sanitizePopupClassification(await frame.evaluate(classifyDisplayPopupInFrame)); } catch (error) { evidence.classificationError = sanitizeClickError(error); }
+  if (htmlMode) {
+    // Live light-DOM path: fresh frame for every read, trusted locator clicks, real samples and
+    // bounded optional extra tab clicks. No CDP session or previously resolved frame is retained.
+    const liveRuntime = await runLivePopupTabTrial(page);
+    evidence.buttonTrial = liveRuntime.evidence;
+    evidence.liveLightDom = true;
+    if (liveRuntime.clickedAtEpochMs !== null) {
+      evidence.popupButtonClickedAtEpochMs = liveRuntime.clickedAtEpochMs;
+      evidence.pressRelativeToClickMs = liveRuntime.clickedAtEpochMs - clickedEpochMs;
+    }
+    if (liveRuntime.secondClickedAtEpochMs !== null) evidence.popupSecondTabClickedAtEpochMs = liveRuntime.secondClickedAtEpochMs;
+    if (liveRuntime.thirdClickedAtEpochMs !== null) evidence.popupThirdTabClickedAtEpochMs = liveRuntime.thirdClickedAtEpochMs;
+    evidence.observedAfterPressMs = liveRuntime.evidence.observedAfterClickMs;
+    evidence.observedAfterTrialMs = liveRuntime.evidence.observedAfterClickMs;
+    evidence.htmlDialogStayedOpen = liveRuntime.evidence.dialogStillOpen === true;
+    evidence.policy = liveRuntime.evidence.policy;
+    evidence.inputRoute = 'none: HTML-rendered dialog skips Escape; live light-DOM tab diagnostic only';
+    return evidence;
   }
+  try {
+    const freshClassify = await evaluateInFreshStageFrame(page, classifyDisplayPopupInFrame, undefined, 300);
+    if (freshClassify.ok) evidence.classification = sanitizePopupClassification(freshClassify.value);
+  } catch (error) { evidence.classificationError = sanitizeClickError(error); }
   let preEscape = null;
-  try { preEscape = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { preEscape = null; }
+  preEscape = await readStageSnapshotFresh(page);
   let buttonRuntime = null;
   let pressStartedEpochMs = Date.now();
-  if (htmlMode) {
-    buttonRuntime = await runDisplayPopupButtonAction(page, frame);
-    evidence.buttonTrial = buttonRuntime.evidence;
-    if (buttonRuntime.clickedAtEpochMs !== null) pressStartedEpochMs = buttonRuntime.clickedAtEpochMs;
-  }
   evidence.pressRelativeToClickMs = pressStartedEpochMs - clickedEpochMs;
-  if (!htmlMode) {
-    evidence.attempted = true;
-    try {
-      await frame.locator('body').press('Escape');
-      evidence.press = { attempted: true, dispatched: true, durationMs: Date.now() - pressStartedEpochMs, error: null };
-    } catch (error) {
-      evidence.press = { attempted: true, dispatched: false, durationMs: Date.now() - pressStartedEpochMs, error: sanitizeClickError(error) };
-    }
+  evidence.attempted = true;
+  try {
+    const pressFrame = await resolveLiveStageFrame(page, 350);
+    if (pressFrame === null) throw new Error('stage frame unavailable for Escape');
+    await pressFrame.locator('body').press('Escape');
+    evidence.press = { attempted: true, dispatched: true, durationMs: Date.now() - pressStartedEpochMs, error: null };
+  } catch (error) {
+    evidence.press = { attempted: true, dispatched: false, durationMs: Date.now() - pressStartedEpochMs, error: sanitizeClickError(error) };
   }
   let finalSnapshot = null;
   for (const offset of ESCAPE_SAMPLE_OFFSETS_MS) {
     const remaining = pressStartedEpochMs + offset - Date.now();
     if (remaining > 0) await sleep(remaining);
-    let popup = null;
-    try { popup = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { popup = null; }
-    let post = null;
-    try { post = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { post = null; }
+    const freshPopup = await evaluateInFreshStageFrame(page, inspectPopupConfirmInFrame, undefined, 250);
+    const popup = freshPopup.ok ? sanitizePopupInspection(freshPopup.value) : null;
+    const post = await readStageSnapshotFresh(page, 250);
     const sample = { requestedOffsetMs: offset, actualOffsetMs: Date.now() - pressStartedEpochMs, popup, observed: post !== null, popupRoot: post?.popupRoot ?? null };
     if (post !== null) { sample.totals = post.totals; finalSnapshot = post; }
     evidence.samples.push(sample);
@@ -1746,22 +2408,19 @@ async function runStageClick(page, stateKey) {
     if (!out.ackObserved) { out.reason = 'ack-not-observed'; return out; }
     const ackObservedEpochMs = Date.now();
     const entryDeadline = ackObservedEpochMs + CLICK_WAIT_MS;
-    let frame = null;
-    while (Date.now() < entryDeadline && frame === null) {
-      frame = page.frames().find((candidate) => candidate !== page.mainFrame() && candidate.parentFrame() === page.mainFrame()) || null;
-      if (frame === null) await sleep(20);
-    }
-    if (frame === null) { out.reason = 'stage-frame-not-found'; return out; }
-    let chosen = null; let lastProbe = null; let pollAttempts = 0; let pollFailures = 0;
+    let chosen = null; let lastProbe = null; let pollAttempts = 0; let pollFailures = 0; let sawStageFrame = false;
     while (Date.now() < entryDeadline) {
       pollAttempts += 1;
-      try {
-        const probe = await frame.evaluate(selectStageEntryInFrame, { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR });
+      const freshProbe = await evaluateInFreshStageFrame(page, selectStageEntryInFrame, { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, 180);
+      if (freshProbe.frameResolved) sawStageFrame = true;
+      if (freshProbe.ok) {
+        const probe = freshProbe.value;
         if (probe && probe.observed === true) { lastProbe = probe; if (probe.found === true) { chosen = probe; break; } }
-      } catch { pollFailures += 1; }
+      } else pollFailures += 1;
       await sleep(20);
     }
     out.entryPolling = { attempts: pollAttempts, failedEvaluations: pollFailures, elapsedAfterAckMs: Date.now() - ackObservedEpochMs };
+    if (!sawStageFrame && chosen === null) { out.reason = 'stage-frame-not-found'; return out; }
     if (chosen === null) {
       out.entryObservation = sanitizeEntryProbe(lastProbe);
       out.reason = lastProbe && lastProbe.primaryExists === true && lastProbe.primaryVisible !== true && lastProbe.found !== true ? 'primary-entry-exists-but-not-visible-no-visible-container' : 'target-entry-not-visible';
@@ -1771,8 +2430,7 @@ async function runStageClick(page, stateKey) {
     if (!safeChoice.found || safeChoice.target === null) { out.reason = 'target-entry-sanitization-rejected'; return out; }
     out.entrySelection = { strategy: safeChoice.strategy, primaryExists: safeChoice.primaryExists, primaryVisible: safeChoice.primaryVisible, fallbackMatches: safeChoice.fallbackMatches };
     out.target = safeChoice.target;
-    let preClick = null;
-    try { preClick = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { preClick = null; }
+    const preClick = await readStageSnapshotFresh(page);
     out.preClick = preClick === null ? { observed: false } : buildStageView(preClick);
     const clickStartedEpochMs = Date.now();
     const selector = safeChoice.strategy === 'primary-id' ? CLICK_PRIMARY_SELECTOR : CLICK_FALLBACK_SELECTOR;
@@ -1789,18 +2447,17 @@ async function runStageClick(page, stateKey) {
     out.clickedAtEpochMs = clickedEpochMs;
     out.ackObservedAtEpochMs = ackObservedEpochMs;
     if (POPUP_CONFIRM_ENABLED) {
-      if (out.click.attempted && out.click.succeeded) out.popupConfirmations = await runPopupConfirmations(page, frame);
+      if (out.click.attempted && out.click.succeeded) out.popupConfirmations = await runPopupConfirmations(page, null);
       else out.popupConfirmations = { enabled: true, observed: false, reason: 'initial-click-not-dispatched', actions: [], actionCount: 0, confirmClicks: 0, cancelClicks: 0 };
     } else {
       out.popupConfirmations = { enabled: false, observed: false, reason: 'disabled-by-env', actions: [], actionCount: 0, confirmClicks: 0, cancelClicks: 0 };
     }
-    if (out.click.attempted && out.click.succeeded) out.displayPopupEscape = await runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs);
+    if (out.click.attempted && out.click.succeeded) out.displayPopupEscape = await runDisplayPopupEscapeTrial(page, null, preClick, clickedEpochMs);
     let lastSnapshot = null;
     for (const offset of CLICK_SAMPLE_OFFSETS_MS) {
       const remaining = clickedEpochMs + offset - Date.now();
       if (remaining > 0) await sleep(remaining);
-      let post = null;
-      try { post = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { post = null; }
+      const post = await readStageSnapshotFresh(page, 350);
       const sample = { requestedOffsetMs: offset, actualOffsetMs: Date.now() - clickedEpochMs, observed: post !== null };
       if (post !== null) {
         sample.totals = post.totals;
@@ -1837,6 +2494,65 @@ function summarizeHelperCallsSinceAck(before, after, finalObserved) {
     cumulativeFinal: { total: after.apiCalls?.total || 0, succeeded: after.apiCalls?.succeeded || 0, rejected: after.apiCalls?.rejected || 0, threw: after.apiCalls?.threw || 0 },
   };
 }
+/**
+ * Attributes facade telemetry to one click using host receipt timestamps. The facade emits fixed
+ * snapshots at ~100/500/1500/3000ms after script finish, so only messages received after this click
+ * and before the next click belong to this interval. If none exist the interval is explicitly
+ * unavailable rather than misattributed. Names/outcomes are allowlisted facade aggregates only.
+ */
+function buildLiveIntervalTelemetry(label, clickedAtEpochMs, nextClickedAtEpochMs, telemetrySnapshots, receivedAtBySequence, ackHostFacade) {
+  const base = { label, source: 'facade in-frame telemetry snapshots correlated by host receipt epoch; snapshot contents are computed when the facade timer fires, receipt is shortly afterwards. Only messages received inside this click interval are attributed.' };
+  if (typeof clickedAtEpochMs !== 'number' || !Number.isFinite(clickedAtEpochMs)) return { ...base, available: false, observed: false, reason: 'no-click-dispatch-timestamp' };
+  const receiptOf = (sample) => { const value = receivedAtBySequence.get(sample.sequence); return typeof value === 'number' ? value : null; };
+  const prior = telemetrySnapshots.filter((sample) => { const received = receiptOf(sample); return received !== null && received <= clickedAtEpochMs; });
+  const baseline = prior.at(-1) || null;
+  const baselineFacade = baseline?.hostFacade || ackHostFacade || null;
+  const baselineSource = baseline !== null ? 'telemetry sequence ' + baseline.sequence + ' received before click' : (ackHostFacade ? 'facade ACK hostFacade snapshot (no telemetry message received before click)' : 'unavailable');
+  const post = telemetrySnapshots.filter((sample) => { const received = receiptOf(sample); return received !== null && received > clickedAtEpochMs && (nextClickedAtEpochMs === null || received < nextClickedAtEpochMs); });
+  const timeline = telemetrySnapshots.map((sample) => {
+    const received = receiptOf(sample);
+    return {
+      sequence: sample.sequence, final: sample.final, receivedAtEpochMs: received, msRelativeToClick: received === null ? null : received - clickedAtEpochMs,
+      receivedBeforeClick: received !== null && received <= clickedAtEpochMs, receivedAfterClick: received !== null && received > clickedAtEpochMs,
+      windowErrors: sample.errors.windowErrors, unhandledRejections: sample.errors.unhandledRejections, unrecordedErrors: sample.errors.unrecorded, errorEntries: sample.errors.entries.length,
+      apiCalls: sample.hostFacade?.apiCalls.total ?? null, apiSucceeded: sample.hostFacade?.apiCalls.succeeded ?? null, apiRejected: sample.hostFacade?.apiCalls.rejected ?? null, apiThrew: sample.hostFacade?.apiCalls.threw ?? null,
+      eventEmits: sample.hostFacade?.events.emits ?? null, domElements: sample.dom.elementCount, domMutations: sample.dom.mutations,
+    };
+  });
+  const latest = telemetrySnapshots.at(-1) || null;
+  const common = { ...base, clickedAtEpochMs, nextClickedAtEpochMs, baselineSequence: baseline?.sequence ?? null, baselineSource, postSequences: post.map((sample) => sample.sequence), postMsRelativeToClick: post.map((sample) => receiptOf(sample) - clickedAtEpochMs), baselineMessagesObservedBeforeClick: null, postClickObserved: post.length > 0, timeline };
+  if (post.length === 0) {
+    return {
+      ...common, available: false, observed: false,
+      reason: nextClickedAtEpochMs === null ? 'no-facade-telemetry-message-received-after-this-click' : 'no-facade-telemetry-message-received-between-this-click-and-next-click',
+      explanation: 'The fixed facade telemetry schedule had already delivered its last message before this click interval; calls made during it are not observable in the facade aggregate. Real DOM samples remain independent.',
+      latestTelemetrySequence: latest?.sequence ?? null, latestTelemetryWasBeforeClick: latest === null ? null : (receiptOf(latest) !== null && receiptOf(latest) <= clickedAtEpochMs),
+      helperCallsSinceClick: null, newHelperNamesSinceClick: [], rejectedOrThrewHelperNamesSinceClick: [], errorsSinceClick: null, facadeEventsSinceClick: null,
+    };
+  }
+  const last = post.at(-1);
+  const helper = summarizeHelperCallsSinceAck(baselineFacade, last.hostFacade || null, last.hostFacade !== undefined && last.hostFacade !== null);
+  const baselineNames = new Set((baselineFacade?.apiCalls?.calls || []).map((call) => call.name));
+  const baselineErrors = baseline?.errors ?? { windowErrors: 0, unhandledRejections: 0, unrecorded: 0 };
+  const errorDiff = last.errors.windowErrors - baselineErrors.windowErrors; const rejectionDiff = last.errors.unhandledRejections - baselineErrors.unhandledRejections; const unrecordedDiff = last.errors.unrecorded - baselineErrors.unrecorded;
+  const errorsSinceClick = errorDiff >= 0 && rejectionDiff >= 0 && unrecordedDiff >= 0 ? { windowErrors: errorDiff, unhandledRejections: rejectionDiff, unrecorded: unrecordedDiff } : null;
+  const beforeEvents = baselineFacade?.events || null; const afterEvents = last.hostFacade?.events || null;
+  const facadeEventsSinceClick = beforeEvents && afterEvents ? {
+    registrations: afterEvents.registrations - beforeEvents.registrations, emits: afterEvents.emits - beforeEvents.emits, removals: afterEvents.removals - beforeEvents.removals,
+    activeListenersDelta: afterEvents.activeListeners - beforeEvents.activeListeners, unknownConstantsDelta: afterEvents.unknownConstants.length - beforeEvents.unknownConstants.length,
+  } : null;
+  const callDelta = helper?.calls || [];
+  return {
+    ...common, available: helper !== null, observed: true, unavailableReason: helper === null ? 'non-monotonic-or-incomplete-facade-counters' : null,
+    helperCallsSinceClick: helper,
+    newHelperNamesSinceClick: callDelta.filter((call) => !baselineNames.has(call.name)).map((call) => ({ name: call.name, count: call.count, succeeded: call.succeeded, rejected: call.rejected, threw: call.threw })),
+    watchedVariableHelperCallsSinceClick: callDelta.filter((call) => VARIABLE_HELPER_NAME_RE.test(call.name)),
+    rejectedOrThrewHelperNamesSinceClick: callDelta.filter((call) => call.rejected > 0 || call.threw > 0).map((call) => ({ name: call.name, rejected: call.rejected, threw: call.threw })),
+    errorsSinceClick, finalWindowErrors: last.errors.windowErrors, finalUnhandledRejections: last.errors.unhandledRejections, finalUnrecordedErrors: last.errors.unrecorded, finalErrorEntries: last.errors.entries,
+    facadeEventsSinceClick, finalApiCalls: last.hostFacade?.apiCalls ? { total: last.hostFacade.apiCalls.total, succeeded: last.hostFacade.apiCalls.succeeded, rejected: last.hostFacade.apiCalls.rejected, threw: last.hostFacade.apiCalls.threw } : null,
+    popupHtmlFinal: last.popupHtml ?? null,
+  };
+}
 function formatStructureRef(ref) {
   const id = ref.id === null ? '' : '#' + ref.id;
   const classes = ref.classes.length ? '.' + ref.classes.join('.') : '';
@@ -1865,6 +2581,7 @@ function installHost({ fnKey, stateKey }) {
       var ack = null;
       var ackAt = null;
       var telemetry = [];
+      var telemetryReceived = [];
       var telemetryMessages = 0;
       var settled = false;
       var snapshotSent = false;
@@ -1876,7 +2593,7 @@ function installHost({ fnKey, stateKey }) {
       var chatUpdateTimer = null;
       var hostChatUpdatesPosted = 0;
       var mountedAt = performance.now();
-      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), hostChatUpdatesPosted: hostChatUpdatesPosted, elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryReceived: telemetryReceived.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), hostChatUpdatesPosted: hostChatUpdatesPosted, elapsedMs: Math.round(performance.now() - mountedAt) }; }
       function clearLifecycleTimers() { for (var i = 0; i < lifecycleTimers.length; i += 1) clearTimeout(lifecycleTimers[i]); lifecycleTimers = []; if (chatUpdateTimer !== null) { clearTimeout(chatUpdateTimer); chatUpdateTimer = null; } }
       function destroy() {
         window.removeEventListener('message', onMessage);
@@ -1903,6 +2620,7 @@ function installHost({ fnKey, stateKey }) {
         } else if (type === 'itavern-stage-telemetry') {
           if (telemetryMessages < 1000000000) telemetryMessages += 1;
           if (telemetry.length < 8) telemetry.push(data);
+          if (telemetryReceived.length < 64) telemetryReceived.push({ sequence: typeof data.sequence === 'number' && isFinite(data.sequence) ? data.sequence : null, receivedAt: Date.now() });
         } else if (type === 'itavern-stage-facade-result' && ack === null && !settled) {
           ack = data; ackAt = performance.now(); state = 'observing';
           if (timer !== null) { clearTimeout(timer); timer = null; }
@@ -1944,6 +2662,15 @@ function installHost({ fnKey, stateKey }) {
         get phase() { return state; },
         get elapsedMs() { return Math.round(performance.now() - mountedAt); },
         get telemetryCount() { return telemetryMessages; },
+        get liveSummary() {
+          var last = telemetry.length ? telemetry[telemetry.length - 1] : null;
+          if (!last || typeof last !== 'object') return null;
+          var e = last.errors && typeof last.errors === 'object' ? last.errors : {};
+          var f = last.hostFacade && typeof last.hostFacade === 'object' ? last.hostFacade : {};
+          var a = f.apiCalls && typeof f.apiCalls === 'object' ? f.apiCalls : {};
+          var n = function (value) { return typeof value === 'number' && isFinite(value) && value >= 0 ? Math.floor(value) : null; };
+          return { sequence: n(last.sequence), windowErrors: n(e.windowErrors), unhandledRejections: n(e.unhandledRejections), apiTotal: n(a.total), apiRejected: n(a.rejected), apiThrew: n(a.threw) };
+        },
       };
       timer = setTimeout(function () {
         if (settled) return;
@@ -2224,7 +2951,9 @@ async function main() {
     ackPopupHtml = sanitizePopupHtmlDiagnostics(ack.popupHtml);
   }
   const telemetrySnapshots = (Array.isArray(rawResult.telemetry) ? rawResult.telemetry : []).slice(0, HOST_LIMITS.retainedSamples).map((entry) => sanitizeTelemetry(entry, nonce)).filter(Boolean);
-  const telemetryReport = { messagesReceived: telemetryCount(rawResult.telemetryMessages) ?? 0, snapshots: telemetrySnapshots };
+  const telemetryReceipts = (Array.isArray(rawResult.telemetryReceived) ? rawResult.telemetryReceived : []).slice(0, LIVE_MAX_LOG_RECORDS).map((entry) => ({ sequence: telemetryCount(entry?.sequence), receivedAtEpochMs: telemetryCount(entry?.receivedAt) })).filter((entry) => entry.sequence !== null && entry.receivedAtEpochMs !== null);
+  const receivedAtBySequence = new Map(telemetryReceipts.map((entry) => [entry.sequence, entry.receivedAtEpochMs]));
+  const telemetryReport = { messagesReceived: telemetryCount(rawResult.telemetryMessages) ?? 0, snapshots: telemetrySnapshots, receipts: telemetryReceipts };
   const latestTelemetry = telemetrySnapshots.at(-1);
   const hostFacade = latestTelemetry?.hostFacade || ackHostFacade;
   const hostEdits = latestTelemetry?.hostEdits || null;
@@ -2245,6 +2974,7 @@ async function main() {
     const buttonTrial = clickResult.displayPopupEscape?.buttonTrial || null;
     const popupButtonAtEpochMs = typeof clickResult.displayPopupEscape?.popupButtonClickedAtEpochMs === 'number' ? clickResult.displayPopupEscape.popupButtonClickedAtEpochMs : null;
     const popupSecondTabAtEpochMs = typeof clickResult.displayPopupEscape?.popupSecondTabClickedAtEpochMs === 'number' ? clickResult.displayPopupEscape.popupSecondTabClickedAtEpochMs : null;
+    const popupThirdTabAtEpochMs = typeof clickResult.displayPopupEscape?.popupThirdTabClickedAtEpochMs === 'number' ? clickResult.displayPopupEscape.popupThirdTabClickedAtEpochMs : null;
     const buttonAfterMenuClickMs = popupButtonAtEpochMs !== null && typeof clickResult.clickedAtEpochMs === 'number' ? popupButtonAtEpochMs - clickResult.clickedAtEpochMs : null;
     const secondTabAfterMenuClickMs = popupSecondTabAtEpochMs !== null && typeof clickResult.clickedAtEpochMs === 'number' ? popupSecondTabAtEpochMs - clickResult.clickedAtEpochMs : null;
     const telemetryTimeline = telemetrySnapshots.map((sample) => {
@@ -2399,8 +3129,41 @@ async function main() {
         policy: 'browser page request events only, timestamp + local/external class; no URLs, headers or bodies; probe Node backend calls excluded',
       };
     }
+    // Per-click facade attribution for live light-DOM trials: intervals are bounded by actual click epochs.
+    const thirdTabTrial = buttonTrial?.thirdTabTrial || null;
+    if (buttonTrial && buttonTrial.kind === 'live-light-dom-tab-sequence') {
+      buttonTrial.telemetryAfterClick = buildLiveIntervalTelemetry('active-tab click', popupButtonAtEpochMs, popupSecondTabAtEpochMs, telemetrySnapshots, receivedAtBySequence, ackHostFacade);
+      buttonTrial.telemetryAfterClick.browserRequests = {
+        totalObserved: browserRequests.length,
+        afterButtonClick: popupButtonAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupButtonAtEpochMs).length,
+        localDiagnosticHostAfterButtonClick: popupButtonAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupButtonAtEpochMs && entry.originClass === 'local-diagnostic-host').length,
+        externalAfterButtonClick: popupButtonAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupButtonAtEpochMs && entry.originClass === 'external').length,
+        policy: 'browser page request events only, timestamp + local/external class; no URLs, headers or bodies; probe Node backend calls excluded',
+      };
+      if (secondTabTrial) {
+        secondTabTrial.telemetryAfterClick = buildLiveIntervalTelemetry('second-tab click', popupSecondTabAtEpochMs, popupThirdTabAtEpochMs, telemetrySnapshots, receivedAtBySequence, ackHostFacade);
+        secondTabTrial.telemetryAfterClick.browserRequests = {
+          totalObserved: browserRequests.length,
+          afterSecondTabClick: popupSecondTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupSecondTabAtEpochMs).length,
+          localDiagnosticHostAfterSecondTabClick: popupSecondTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupSecondTabAtEpochMs && entry.originClass === 'local-diagnostic-host').length,
+          externalAfterSecondTabClick: popupSecondTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupSecondTabAtEpochMs && entry.originClass === 'external').length,
+          policy: 'browser page request events only, timestamp + local/external class; no URLs, headers or bodies; probe Node backend calls excluded',
+        };
+      }
+      if (thirdTabTrial) {
+        thirdTabTrial.telemetryAfterClick = buildLiveIntervalTelemetry('third-tab click', popupThirdTabAtEpochMs, null, telemetrySnapshots, receivedAtBySequence, ackHostFacade);
+        thirdTabTrial.telemetryAfterClick.browserRequests = {
+          totalObserved: browserRequests.length,
+          afterThirdTabClick: popupThirdTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupThirdTabAtEpochMs).length,
+          localDiagnosticHostAfterThirdTabClick: popupThirdTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupThirdTabAtEpochMs && entry.originClass === 'local-diagnostic-host').length,
+          externalAfterThirdTabClick: popupThirdTabAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupThirdTabAtEpochMs && entry.originClass === 'external').length,
+          policy: 'browser page request events only, timestamp + local/external class; no URLs, headers or bodies; probe Node backend calls excluded',
+        };
+      }
+    }
     if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupButtonClickedAtEpochMs;
     if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupSecondTabClickedAtEpochMs;
+    if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupThirdTabClickedAtEpochMs;
     delete clickResult.ackObservedAtEpochMs;
     delete clickResult.clickedAtEpochMs;
     clickResult.dialogs = { dismissed: dialogs.length, types: dialogs.filter((type) => ['alert', 'confirm', 'prompt', 'beforeunload'].includes(type)).slice(0, 16), policy: 'all dismissed; none approved' };
@@ -2439,6 +3202,9 @@ async function main() {
   report.gates.popupContentHandlerObservedDomChange = clickEvidence?.displayPopupEscape?.buttonTrial?.handlerObservedDomChange === true;
   report.gates.secondTabAttempted = clickEvidence?.displayPopupEscape?.buttonTrial?.secondTabTrial?.attempted === true;
   report.gates.secondTabSucceeded = clickEvidence?.displayPopupEscape?.buttonTrial?.secondTabTrial?.succeeded === true;
+  report.gates.thirdTabAttempted = clickEvidence?.displayPopupEscape?.buttonTrial?.thirdTabTrial?.attempted === true;
+  report.gates.thirdTabSucceeded = clickEvidence?.displayPopupEscape?.buttonTrial?.thirdTabTrial?.succeeded === true;
+  report.gates.liveDomSamplesObserved = clickEvidence?.displayPopupEscape?.buttonTrial?.samplesObserved ?? 0;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
@@ -2555,7 +3321,13 @@ async function main() {
         }
       }
       const bt = esc.buttonTrial;
-      if (bt) {
+      if (bt && bt.kind === 'live-light-dom-tab-sequence') {
+        console.log('        live light-DOM tab trial: attempted=' + bt.attempted + ' succeeded=' + bt.succeeded + ' trustedPointer=' + bt.trustedPointer + ' reason=' + (bt.reason || 'none') + ' method=' + bt.method);
+        console.log('          selection=' + bt.selection + ' selectionAtClick=' + bt.selectionAtClick + ' sampleOffsetsMs=' + JSON.stringify(bt.sampleOffsetsMs));
+        formatLiveTrial('          ', bt);
+        if (bt.secondTabTrial) formatLiveTrial('          ', bt.secondTabTrial);
+        if (bt.thirdTabTrial) formatLiveTrial('          ', bt.thirdTabTrial);
+      } else if (bt) {
         console.log('        popup content-button trial: attempted=' + bt.attempted + ' succeeded=' + bt.succeeded + ' trustedPointer=' + bt.trustedPointer + ' reason=' + (bt.reason || 'none') + ' method=' + bt.method);
         console.log('          locatorCounts=' + JSON.stringify(bt.locatorCounts) + ' errors=' + bt.locatorCountErrors + ' (light-DOM controls are reachable without shadow piercing)');
         console.log('          selection=' + bt.selection + ' selectionAtClick=' + bt.selectionAtClick);
@@ -2607,6 +3379,43 @@ function formatClickDescriptor(entry) {
   const classes = entry.classes.length ? '.' + entry.classes.join('.') : '';
   const omitted = entry.omittedClasses ? '(+' + entry.omittedClasses + ' omitted)' : '';
   return entry.tag + id + classes + omitted + ' role=' + (entry.role ?? 'none') + ' display=' + entry.display + ' visibility=' + entry.visibility + ' rendered=' + entry.rendered + ' rect=' + entry.rectWidth + 'x' + entry.rectHeight + ' children=' + entry.childCount + ' textLength=' + entry.textLength;
+}
+
+function formatLiveTelemetry(tag, tm) {
+  if (!tm) return;
+  if (tm.observed !== true) {
+    console.log(tag + 'telemetry: available=false reason=' + (tm.unavailableReason || tm.reason || 'unavailable') + ' baselineSequence=' + (tm.baselineSequence ?? 'none') + ' baselineSource=' + (tm.baselineSource || 'none') + ' latestTelemetrySequence=' + (tm.latestTelemetrySequence ?? 'none') + ' latestWasBeforeClick=' + tm.latestTelemetryWasBeforeClick + ' postSequences=[]');
+    return;
+  }
+  const helper = tm.helperCallsSinceClick;
+  console.log(tag + 'telemetry: available=' + tm.available + ' baselineSequence=' + (tm.baselineSequence ?? 'none') + ' baselineSource=' + tm.baselineSource + ' postSequences=' + JSON.stringify(tm.postSequences) + ' postMsRelativeToClick=' + JSON.stringify(tm.postMsRelativeToClick) + ' postClickObserved=' + tm.postClickObserved);
+  console.log(tag + 'helperCallsSinceClick=' + JSON.stringify(helper));
+  console.log(tag + 'newHelperNamesSinceClick=' + JSON.stringify(tm.newHelperNamesSinceClick) + ' rejectedOrThrew=' + JSON.stringify(tm.rejectedOrThrewHelperNamesSinceClick));
+  console.log(tag + 'watchedVariableHelperCalls=' + JSON.stringify(tm.watchedVariableHelperCallsSinceClick) + ' errorsSinceClick=' + JSON.stringify(tm.errorsSinceClick) + ' finalWindowErrors=' + tm.finalWindowErrors + ' finalUnhandledRejections=' + tm.finalUnhandledRejections + ' finalErrorEntries=' + JSON.stringify(tm.finalErrorEntries) + ' eventDelta=' + JSON.stringify(tm.facadeEventsSinceClick));
+}
+function formatLiveTrial(prefix, trial) {
+  if (!trial) return;
+  const label = trial.label || 'tab';
+  console.log(prefix + 'live ' + label + '-tab trial: enabled=' + trial.enabled + ' attempted=' + trial.attempted + ' succeeded=' + trial.succeeded + ' trustedPointer=' + trial.trustedPointer + ' reason=' + (trial.reason || 'none') + ' selection=' + trial.selection + ' selectionAtClick=' + trial.selectionAtClick + ' tabCountsBefore=' + JSON.stringify(trial.tabCountsBefore || trial.preClickTabs?.tabCounts || null));
+  if (trial.preClickRoot) console.log(prefix + '  preClickRoot=' + JSON.stringify(trial.preClickRoot));
+  if (trial.preClickNesting) console.log(prefix + '  preClickNesting=' + JSON.stringify(trial.preClickNesting));
+  if (trial.preClickTabs) console.log(prefix + '  preClickTabs=' + JSON.stringify(trial.preClickTabs));
+  console.log(prefix + '  target=' + JSON.stringify(trial.target) + ' clickGeometry=' + JSON.stringify(trial.clickGeometry || null) + ' click=' + JSON.stringify(trial.click) + ' telemetryMessagesBeforeClick=' + trial.telemetryMessagesBeforeClick);
+  console.log(prefix + '  outcome: dialogStillOpen=' + trial.dialogStillOpen + ' dialogVisibleEverySample=' + trial.dialogVisibleInEveryObservedSample + ' dialogClosedObserved=' + trial.dialogClosedObserved + ' nestedPopupSuspected=' + trial.nestedPopupSuspected + ' nestedReasons=' + JSON.stringify(trial.nestedReasons || []) + ' documentChangedDuringSamples=' + trial.documentChangedDuringSamples + ' rootGrew=' + trial.rootGrew + ' rootDeltaAtEnd=' + JSON.stringify(trial.rootDeltaAtEnd || null) + ' handlerObservedDomChange=' + trial.handlerObservedDomChange + ' observedAfterMs=' + (trial.observedAfterClickMs ?? trial.observedAfterSecondClickMs ?? null));
+  console.log(prefix + '  rootBefore=' + JSON.stringify(trial.rootBefore || null) + ' rootAtEnd=' + JSON.stringify(trial.rootAtEnd || null));
+  if (trial.addedVisibleKinds?.length) console.log(prefix + '  addedVisibleKinds totalKinds=' + trial.addedVisibleKindCount + ' peakAddedVisible=' + trial.addedVisiblePeak + ' kinds=' + JSON.stringify(trial.addedVisibleKinds));
+  if (trial.targetBecameActive !== undefined) console.log(prefix + '  targetBecameActive=' + trial.targetBecameActive + ' targetActiveInObservedSamples=' + trial.targetActiveInObservedSamples + ' consistentSuccess=' + trial.consistentSuccess + ' facadeErrorsOrRejectionsObservedDuringSamples=' + trial.facadeErrorsOrRejectionsObservedDuringSamples);
+  if (trial.telemetryBeforeErrorSummary !== undefined || trial.telemetryAfterErrorSummary !== undefined) console.log(prefix + '  liveFacadeErrorSummary before=' + JSON.stringify(trial.telemetryBeforeErrorSummary ?? null) + ' after=' + JSON.stringify(trial.telemetryAfterErrorSummary ?? null));
+  for (const sample of trial.samples || []) {
+    if (sample.domObserved !== true) { console.log(prefix + '  sample requested=' + sample.requestedOffsetMs + 'ms actual=' + sample.actualOffsetMs + 'ms DOM=false frameResolved=' + sample.frameResolved + ' attempts=' + sample.attempts); continue; }
+    console.log(prefix + '  sample requested=' + sample.requestedOffsetMs + 'ms actual=' + sample.actualOffsetMs + 'ms DOM=true ready=' + sample.readyState + ' documentChanged=' + sample.documentChangedSinceBaseline + ' doc=' + JSON.stringify(sample.document) + ' dialogVisible=' + sample.dialogVisible + ' scopeId=' + (sample.scopeId ?? 'none') + ' popup=' + JSON.stringify(sample.popup));
+    console.log(prefix + '    root=' + JSON.stringify(sample.root) + ' rootDelta=' + JSON.stringify(sample.rootDelta) + ' rootGrew=' + sample.rootGrew);
+    console.log(prefix + '    controls=' + JSON.stringify(sample.controls));
+    console.log(prefix + '    tabs=' + JSON.stringify(sample.tabs));
+    if ((sample.addedVisible?.total ?? 0) > 0) console.log(prefix + '    addedVisible=' + JSON.stringify(sample.addedVisible));
+    if (sample.nestedPopupSuspected) console.log(prefix + '    nestedPopupSuspected reasons=' + JSON.stringify(sample.nestedReasons) + ' addedSuspectKinds=' + JSON.stringify(sample.addedSuspectKinds));
+  }
+  formatLiveTelemetry(prefix + '  ', trial.telemetryAfterClick);
 }
 
 export { sanitizeDelayBuckets, sanitizeDomStructure, sanitizePropertyReadStats, sanitizePropertyReads, sanitizeTelemetry, sanitizeWindowGlobals, formatStructureElement };
