@@ -48,6 +48,7 @@ registerHooks({
 const {
   CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER, CARD_STAGE_FACADE_TELEMETRY_TYPE,
   CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, CARD_STAGE_FACADE_LIFECYCLE_EVENTS,
+  CARD_STAGE_FACADE_CHAT_UPDATE_TYPE,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
@@ -60,10 +61,14 @@ const OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_OBSERVE_MS)) ? Math
 // These are diagnostics only: they carry no model output, chat data or message content.
 const HOST_LIFECYCLE_SCHEDULE = [
   { event: 'chat_id_changed', args: [], delayMs: 300 },
-  { event: 'generation_ended', args: [], delayMs: 700 },
+  { event: 'generation_ended', args: [], delayMs: 1100 },
 ];
-if (process.env.FACADE_PROBE_AFTER_COMMANDS === '1') HOST_LIFECYCLE_SCHEDULE.push({ event: 'generation_after_commands', args: [], delayMs: 1100 });
+if (process.env.FACADE_PROBE_AFTER_COMMANDS === '1') HOST_LIFECYCLE_SCHEDULE.push({ event: 'generation_after_commands', args: [], delayMs: 1300 });
 for (const entry of HOST_LIFECYCLE_SCHEDULE) assert.ok(CARD_STAGE_FACADE_LIFECYCLE_EVENTS.includes(entry.event));
+// One host-to-frame read-model replacement: existing snapshot projection plus a synthetic assistant
+// status row. Its payload is never logged, reported or persisted; only counters and the revision are.
+const HOST_CHAT_UPDATE = { revision: 2, delayMs: 900, syntheticText: 'Synthetic Card Stage diagnostic status message only.' };
+const MAX_CHAT_TEXT_BYTES = 4 * 1024 * 1024;
 const HOST_FN = '__cardStageFacadeGapMount';
 const HOST_STATE = '__cardStageFacadeGapState';
 const AUTH_USER = 'facade-gap-temp';
@@ -130,6 +135,14 @@ function sanitizeHostEdits(raw) {
   const hostEventsReceived = telemetryCount(raw.hostEventsReceived);
   return hostEventsReceived === null ? null : { hostEventsReceived };
 }
+function sanitizeChatUpdates(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const updatesReceived = telemetryCount(raw.updatesReceived);
+  const rejected = telemetryCount(raw.rejected);
+  const revision = telemetryCount(raw.revision);
+  if (updatesReceived === null || rejected === null || revision === null || rejected > updatesReceived) return null;
+  return { updatesReceived, rejected, revision };
+}
 /** Frame telemetry is untrusted input: keep only fixed-shape aggregates and redacted error identifiers. */
 function sanitizeTelemetry(raw, nonce) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -162,6 +175,8 @@ function sanitizeTelemetry(raw, nonce) {
   const j = raw.jquery && typeof raw.jquery === 'object' && !Array.isArray(raw.jquery) ? raw.jquery : {};
   const sequence = integerInRange(raw.sequence, 1, 4);
   if (sequence === null) return null;
+  const chatUpdates = sanitizeChatUpdates(raw.chatUpdates);
+  if (chatUpdates === null) return null;
   return {
     sequence, final: telemetryFlag(raw.final),
     elapsedMs: telemetryCount(raw.elapsedMs), sinceFinishMs: telemetryCount(raw.sinceFinishMs),
@@ -183,6 +198,7 @@ function sanitizeTelemetry(raw, nonce) {
     jquery: { active: telemetryFlag(j.active), version: typeof j.version === 'string' && /^\d+\.\d+\.\d+$/.test(j.version) ? j.version : null, ready: telemetryFlag(j.ready) },
     hostFacade: sanitizeHostFacade(raw.hostFacade),
     hostEdits: sanitizeHostEdits(raw.hostEdits),
+    chatUpdates,
   };
 }
 
@@ -268,9 +284,11 @@ function installHost({ fnKey, stateKey }) {
       var lifecycleTimers = [];
       var hostEventsPosted = 0;
       var hostEventsSent = [];
+      var chatUpdateTimer = null;
+      var hostChatUpdatesPosted = 0;
       var mountedAt = performance.now();
-      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), elapsedMs: Math.round(performance.now() - mountedAt) }; }
-      function clearLifecycleTimers() { for (var i = 0; i < lifecycleTimers.length; i += 1) clearTimeout(lifecycleTimers[i]); lifecycleTimers = []; }
+      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), hostChatUpdatesPosted: hostChatUpdatesPosted, elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      function clearLifecycleTimers() { for (var i = 0; i < lifecycleTimers.length; i += 1) clearTimeout(lifecycleTimers[i]); lifecycleTimers = []; if (chatUpdateTimer !== null) { clearTimeout(chatUpdateTimer); chatUpdateTimer = null; } }
       function destroy() {
         window.removeEventListener('message', onMessage);
         if (timer !== null) { clearTimeout(timer); timer = null; }
@@ -299,6 +317,17 @@ function installHost({ fnKey, stateKey }) {
         } else if (type === 'itavern-stage-facade-result' && ack === null && !settled) {
           ack = data; ackAt = performance.now(); state = 'observing';
           if (timer !== null) { clearTimeout(timer); timer = null; }
+          var chatUpdate = config.hostChatUpdate && typeof config.hostChatUpdate === 'object' ? config.hostChatUpdate : null;
+          if (chatUpdate !== null && chatUpdateTimer === null && chatUpdate.message && typeof chatUpdate.message === 'object') {
+            var updateDelay = typeof chatUpdate.delayMs === 'number' && isFinite(chatUpdate.delayMs) && chatUpdate.delayMs >= 0 ? chatUpdate.delayMs : 900;
+            chatUpdateTimer = setTimeout(function () {
+              chatUpdateTimer = null;
+              if (settled) return;
+              hostChatUpdatesPosted += 1;
+              sent.push('chat-update');
+              post(chatUpdate.message);
+            }, updateDelay);
+          }
           var schedule = Array.isArray(config.hostLifecycles) ? config.hostLifecycles : [];
           if (lifecycleTimers.length === 0) {
             for (var s = 0; s < schedule.length; s += 1) {
@@ -392,7 +421,7 @@ const report = {
   startedAt: new Date().toISOString(),
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
-  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) } },
+  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' } },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
@@ -494,6 +523,15 @@ async function main() {
   const packet = buildCardStageFacadePacket(nonce, scripts, { snapshot });
   assert.ok(!srcdoc.includes(leaseToken), 'lease token never enters srcdoc');
   assert.ok(!srcdoc.includes('data-stage-execution-bootstrap'), 'raw executor is absent');
+  const projectedMessages = packet.readModel?.messages || [];
+  assert.ok(projectedMessages.length < 512, 'synthetic assistant row fits the read-model message bound');
+  const updateMessages = projectedMessages.map((row) => ({ message_id: row.message_id, name: row.name, role: row.role, message: row.message }));
+  const lastMessageId = updateMessages.length ? updateMessages[updateMessages.length - 1].message_id : -1;
+  const characterName = typeof snapshot.character?.name === 'string' ? snapshot.character.name : '';
+  updateMessages.push({ message_id: lastMessageId + 1, name: characterName, role: 'assistant', message: HOST_CHAT_UPDATE.syntheticText });
+  const updateTextBytes = updateMessages.reduce((sum, row) => sum + Buffer.byteLength(row.name, 'utf8') + Buffer.byteLength(row.role, 'utf8') + Buffer.byteLength(row.message, 'utf8'), 0);
+  assert.ok(updateTextBytes <= MAX_CHAT_TEXT_BYTES, 'synthetic update fits the read-model text budget');
+  const hostChatUpdateMessage = { type: CARD_STAGE_FACADE_CHAT_UPDATE_TYPE, nonce, revision: HOST_CHAT_UPDATE.revision, messages: updateMessages };
 
   browser = await chromium.launch({ headless: true, executablePath: EDGE, args: ['--disable-gpu', '--disable-background-networking'] });
   const context = await browser.newContext({ viewport: { width: 1200, height: 800 }, deviceScaleFactor: 1 });
@@ -518,9 +556,9 @@ async function main() {
   const started = Date.now();
   let hostUnresponsive = false;
   const rawResult = await withTimeout(
-    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycles: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: entry.event, args: entry.args.slice(), delayMs: entry.delayMs })) } }),
+    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycles: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: entry.event, args: entry.args.slice(), delayMs: entry.delayMs })), hostChatUpdate: { delayMs: HOST_CHAT_UPDATE.delayMs, message: hostChatUpdateMessage } } }),
     TIMEOUT_MS + OBSERVE_MS + 2500,
-    () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], hostEventsPosted: 0, hostEventsSent: [], elapsedMs: Date.now() - started }; },
+    () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], hostEventsPosted: 0, hostEventsSent: [], hostChatUpdatesPosted: 0, elapsedMs: Date.now() - started }; },
   );
   const wallMs = Date.now() - started;
   let errors = [];
@@ -530,6 +568,7 @@ async function main() {
   let vendorStats = null;
   let ackHostFacade = null;
   let ackHostEdits = null;
+  let ackChatUpdates = null;
   let ackShapeValid = false;
   if (rawResult.ack && typeof rawResult.ack === 'object') {
     const ack = rawResult.ack;
@@ -559,12 +598,15 @@ async function main() {
     vendorStats = { requestedVersion: version(v.requestedVersion), loadedVersion: version(v.loadedVersion), loaded: v.loaded === true };
     ackHostFacade = sanitizeHostFacade(ack.hostFacade);
     ackHostEdits = sanitizeHostEdits(ack.hostEdits);
+    ackChatUpdates = sanitizeChatUpdates(ack.chatUpdates);
   }
   const telemetrySnapshots = (Array.isArray(rawResult.telemetry) ? rawResult.telemetry : []).slice(0, HOST_LIMITS.retainedSamples).map((entry) => sanitizeTelemetry(entry, nonce)).filter(Boolean);
   const telemetryReport = { messagesReceived: telemetryCount(rawResult.telemetryMessages) ?? 0, snapshots: telemetrySnapshots };
   const latestTelemetry = telemetrySnapshots.at(-1);
   const hostFacade = latestTelemetry?.hostFacade || ackHostFacade;
   const hostEdits = latestTelemetry?.hostEdits || null;
+  const hostChatUpdates = latestTelemetry?.chatUpdates || null;
+  const hostChatUpdatesPosted = telemetryCount(rawResult.hostChatUpdatesPosted) ?? 0;
   const host = await withTimeout(page.evaluate(({ stateKey, hostFn }) => ({
     canary: window.__cardStageHostProbeCanary,
     hostLocal: localStorage.getItem('__cardStageFacadeHostLocal'), hostLocalKeys: localStorage.length,
@@ -577,13 +619,14 @@ async function main() {
     id: 'facade-host-diagnostic-single-run', instrumented: true, stubbedGlobals: ['TavernHelper', 'SillyTavern', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'bare helper stubs'], hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive,
     ackLatencyMs: telemetryCount(rawResult.ackLatencyMs),
     elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
-    handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution'), ackSeen: !!rawResult.ack, ackShapeValid },
-    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, hostEditsAtAck: ackHostEdits, hostEdits, telemetry: telemetryReport,
+    handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution' || type === 'chat-update'), ackSeen: !!rawResult.ack, ackShapeValid },
+    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, hostEditsAtAck: ackHostEdits, hostEdits, chatUpdatesAtAck: ackChatUpdates, chatUpdates: hostChatUpdates, telemetry: telemetryReport,
     hostLifecycle: {
       mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data',
       schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })),
       posted: telemetryCount(rawResult.hostEventsPosted) ?? 0, sent: (Array.isArray(rawResult.hostEventsSent) ? rawResult.hostEventsSent : []).filter((name) => HOST_LIFECYCLE_SCHEDULE.some((entry) => entry.event === name)).slice(0, HOST_LIFECYCLE_SCHEDULE.length),
     },
+    hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, posted: hostChatUpdatesPosted, payloadLoggedOrPersisted: false },
     hostEvidence: {
       canaryUnchanged: host.canary === 'host-canary-original', hostLocalUnchanged: host.hostLocal === 'host-original' && host.hostLocalKeys === 1,
       hostSessionUnchanged: host.hostSession === 'host-session-original' && host.hostSessionKeys === 1, bodyChildren: typeof host.bodyChildren === 'number' ? host.bodyChildren : null,
@@ -594,6 +637,8 @@ async function main() {
   report.gates.dialogsDismissed = dialogs.length;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
+  report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
+    && hostChatUpdatesPosted === 1 && hostChatUpdates !== null && hostChatUpdates.updatesReceived === 1 && hostChatUpdates.rejected === 0 && hostChatUpdates.revision === HOST_CHAT_UPDATE.revision;
   console.log('  facade-host-diagnostic-single-run: state=' + report.scenario.state + ' | jquery=' + (vendorStats && vendorStats.loaded ? vendorStats.loadedVersion : 'not-loaded') + ' | ack=' + (ackCounts ? ackCounts.executed + '/' + ackCounts.received + ' executed, ' + ackCounts.failed + ' failed' : 'none') + ' | elapsed=' + report.scenario.elapsedMs + 'ms');
   for (const error of errors) console.log('  error[' + error.index + '] ' + error.name + ': ' + error.message + (error.line !== null ? ' @' + error.line + ':' + error.column : ''));
   console.log('  telemetry: messages=' + telemetryReport.messagesReceived + ' valid=' + telemetrySnapshots.length + ' observeMs=' + OBSERVE_MS + ' ackLatencyMs=' + report.scenario.ackLatencyMs);
@@ -613,6 +658,7 @@ async function main() {
     for (const entry of events.unknownConstants) console.log('      missing event constant ' + entry.name + ' x' + entry.count);
   } else console.log('    hostFacade unavailable or malformed in telemetry');
   console.log('    hostEdits: atAck=' + JSON.stringify(ackHostEdits) + ' latest=' + JSON.stringify(hostEdits) + ' | synthetic lifecycle schedule ' + report.scenario.hostLifecycle.schedule.map((entry) => entry.event + '@' + entry.delayMs + 'ms(' + entry.args + ')').join(', ') + ' posted=' + report.scenario.hostLifecycle.posted + ' sent=' + report.scenario.hostLifecycle.sent.join(','));
+  console.log('    chatUpdates: atAck=' + JSON.stringify(ackChatUpdates) + ' latest=' + JSON.stringify(hostChatUpdates) + ' | synthetic revision ' + HOST_CHAT_UPDATE.revision + '@' + HOST_CHAT_UPDATE.delayMs + 'ms posted=' + hostChatUpdatesPosted + ' applied=' + report.gates.chatUpdateApplied);
 }
 
 const startedAt = Date.now();
@@ -639,4 +685,4 @@ catch (error) {
 }
 console.log('\n=== facade real-card diagnostic summary (aggregates only) ===');
 console.log(JSON.stringify(report, null, 2));
-if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true || report.gates.hostFacadeDiagnosticsValid !== true || report.gates.hostLifecycleEventDelivered !== true) process.exitCode = 1;
+if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true || report.gates.hostFacadeDiagnosticsValid !== true || report.gates.hostLifecycleEventDelivered !== true || report.gates.chatUpdateApplied !== true) process.exitCode = 1;

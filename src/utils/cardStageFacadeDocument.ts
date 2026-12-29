@@ -21,6 +21,7 @@ export const CARD_STAGE_FACADE_PACKET_TYPE = 'itavern-stage-facade-execution';
 export const CARD_STAGE_FACADE_ACK_TYPE = 'itavern-stage-facade-result';
 export const CARD_STAGE_FACADE_TELEMETRY_TYPE = 'itavern-stage-telemetry';
 export const CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE = 'itavern-stage-lifecycle-event';
+export const CARD_STAGE_FACADE_CHAT_UPDATE_TYPE = 'itavern-stage-chat-update';
 /** Host-to-frame lifecycle delivery is deliberately narrower than the in-frame event bus. */
 export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed', 'generation_ended', 'generation_after_commands'] as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
@@ -35,6 +36,20 @@ export interface CardStageFacadeChatReadMessage {
 /** Bounded, plain chat view copied from a snapshot lease; never contains other snapshot sections. */
 export interface CardStageFacadeChatReadModel {
   messages: CardStageFacadeChatReadMessage[];
+}
+
+/** Full replacement for the frame-local read model. The implicit initial snapshot revision is 1. */
+export interface CardStageFacadeChatUpdate {
+  type: typeof CARD_STAGE_FACADE_CHAT_UPDATE_TYPE;
+  nonce: string;
+  revision: number;
+  messages: CardStageFacadeChatReadMessage[];
+}
+
+export interface CardStageFacadeChatUpdateStats {
+  updatesReceived: number;
+  rejected: number;
+  revision: number;
 }
 
 export interface CardStageFacadePacketOptions {
@@ -149,6 +164,7 @@ export interface CardStageFacadeResultAck {
   vendor: CardStageFacadeVendorStats;
   hostFacade: CardStageFacadeHostDiagnostics;
   hostEdits: CardStageFacadeHostEdits;
+  chatUpdates: CardStageFacadeChatUpdateStats;
 }
 
 export type CardStageFacadeTelemetryErrorCode =
@@ -223,6 +239,7 @@ export interface CardStageFacadeTelemetry {
   jquery: { active: boolean; version: string | null; ready: boolean };
   hostFacade: CardStageFacadeHostDiagnostics;
   hostEdits: CardStageFacadeHostEdits;
+  chatUpdates: CardStageFacadeChatUpdateStats;
 }
 
 function assertNonce(nonce: string): void {
@@ -263,7 +280,22 @@ export function buildCardStageFacadeSrcdoc(
 }
 
 const MAX_FACADE_READ_MESSAGES = 512;
+const MAX_FACADE_READ_TEXT_BYTES = 4 * 1024 * 1024;
 const FACADE_READ_ROLES = new Set(['system', 'user', 'assistant']);
+
+function utf8ByteLength(text: string): number {
+  let bytes = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    const code = text.charCodeAt(i);
+    if (code < 0x80) bytes += 1;
+    else if (code < 0x800) bytes += 2;
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < text.length) {
+      const next = text.charCodeAt(i + 1);
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i += 1; } else bytes += 3;
+    } else bytes += 3;
+  }
+  return bytes;
+}
 
 /** Copies only the active swipe text and stable display fields of snapshot messages. */
 export function buildCardStageChatReadModel(snapshot: CardStageSnapshot): CardStageFacadeChatReadModel {
@@ -281,6 +313,7 @@ export function buildCardStageChatReadModel(snapshot: CardStageSnapshot): CardSt
   }
   const messages: CardStageFacadeChatReadMessage[] = [];
   let expectedIndex: number | null = null;
+  let textBytes = 0;
   for (const raw of rawMessages) {
     if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) {
       throw new Error('invalid card stage facade read model message');
@@ -299,6 +332,8 @@ export function buildCardStageChatReadModel(snapshot: CardStageSnapshot): CardSt
       throw new Error('card stage facade read model messages must be contiguous');
     }
     const name = typeof item.name === 'string' ? item.name : '';
+    textBytes += utf8ByteLength(name) + utf8ByteLength(role) + utf8ByteLength(content);
+    if (textBytes > MAX_FACADE_READ_TEXT_BYTES) throw new Error('card stage facade read model text is too large');
     messages.push({ message_id: index, name, role, message: content });
     expectedIndex = index + 1;
   }
@@ -563,6 +598,10 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   }
   var hostEditStats = { hostEventsReceived: 0 };
   var MAX_CHAT_READ_MESSAGES = 512;
+  var MAX_CHAT_TEXT_BYTES = 4 * 1024 * 1024;
+  var MAX_CHAT_REVISION = MAX_COUNTER;
+  var chatUpdateStats = { updatesReceived: 0, rejected: 0 };
+  var chatRevision = 0;
   var MAX_SAFE_INTEGER = 9007199254740991;
   var HOST_INVALID_ARGUMENTS_CODE = 'ITA_HOST_API_INVALID_ARGUMENTS';
   var CHAT_ROLE_VALUES = Object.create(null);
@@ -836,28 +875,42 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       return NativePromise.resolve(value);
     };
   }
+  function validateChatMessages(rawMessages) {
+    if (!Array.isArray(rawMessages) || rawMessages.length > MAX_CHAT_READ_MESSAGES) return null;
+    var messages = [];
+    var previous = null;
+    var textBytes = 0;
+    for (var i = 0; i < rawMessages.length; i += 1) {
+      var item = rawMessages[i];
+      if (!isRecord(item)) return null;
+      var itemKeys = Object.keys(item);
+      if (itemKeys.length !== 4 || !Object.prototype.hasOwnProperty.call(item, 'message_id')
+        || !Object.prototype.hasOwnProperty.call(item, 'role') || !Object.prototype.hasOwnProperty.call(item, 'name')
+        || !Object.prototype.hasOwnProperty.call(item, 'message')) return null;
+      if (!isSafeInteger(item.message_id) || item.message_id < 0 || CHAT_ROLE_VALUES[item.role] !== true
+        || typeof item.name !== 'string' || typeof item.message !== 'string') return null;
+      if (previous !== null && item.message_id !== previous + 1) return null;
+      // UTF-8 bytes are never fewer than UTF-16 code units, so this rejects oversized text before scanning it.
+      if (item.name.length + item.role.length + item.message.length > MAX_CHAT_TEXT_BYTES - textBytes) return null;
+      textBytes += utf8ByteLength(item.name) + utf8ByteLength(item.role) + utf8ByteLength(item.message);
+      if (textBytes > MAX_CHAT_TEXT_BYTES) return null;
+      messages.push(Object.freeze({ message_id: item.message_id, name: item.name, role: item.role, message: item.message }));
+      previous = item.message_id;
+    }
+    return Object.freeze(messages);
+  }
   function validateChatReadModel(raw) {
     try {
       if (!isRecord(raw)) return null;
       var keys = Object.keys(raw);
-      if (keys.length !== 1 || keys[0] !== 'messages' || !Array.isArray(raw.messages) || raw.messages.length > MAX_CHAT_READ_MESSAGES) return null;
-      var messages = [];
-      var previous = null;
-      for (var i = 0; i < raw.messages.length; i += 1) {
-        var item = raw.messages[i];
-        if (!isRecord(item)) return null;
-        var itemKeys = Object.keys(item);
-        if (itemKeys.length !== 4 || !Object.prototype.hasOwnProperty.call(item, 'message_id')
-          || !Object.prototype.hasOwnProperty.call(item, 'role') || !Object.prototype.hasOwnProperty.call(item, 'name')
-          || !Object.prototype.hasOwnProperty.call(item, 'message')) return null;
-        if (!isSafeInteger(item.message_id) || item.message_id < 0 || CHAT_ROLE_VALUES[item.role] !== true
-          || typeof item.name !== 'string' || typeof item.message !== 'string') return null;
-        if (previous !== null && item.message_id !== previous + 1) return null;
-        messages.push(Object.freeze({ message_id: item.message_id, name: item.name, role: item.role, message: item.message }));
-        previous = item.message_id;
-      }
+      if (keys.length !== 1 || keys[0] !== 'messages') return null;
+      var messages = validateChatMessages(raw.messages);
+      if (messages === null) return null;
       return Object.freeze(messages);
     } catch (ignored) { return null; }
+  }
+  function chatUpdateDiagnostics() {
+    return { updatesReceived: chatUpdateStats.updatesReceived, rejected: chatUpdateStats.rejected, revision: chatRevision };
   }
 
   function eventTelemetryName(key) {
@@ -1509,7 +1562,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         ready: jqueryRuntime !== null && jqueryRuntime.isReady === true
       },
       hostFacade: hostFacadeDiagnostics(),
-      hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived }
+      hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived },
+      chatUpdates: chatUpdateDiagnostics()
     };
   }
   function scheduleTelemetry() {
@@ -1603,7 +1657,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
           }
         },
         hostFacade: hostFacadeDiagnostics(),
-        hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived }
+        hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived },
+        chatUpdates: chatUpdateDiagnostics()
       });
       scheduleTelemetry();
     }
@@ -1630,6 +1685,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     if (incomingReadModel !== null) {
       chatReadMessages = incomingReadModel;
       chatReadAvailable = true;
+      chatRevision = 1;
     }
     run(data.scripts);
   }
@@ -1640,7 +1696,30 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     if (typeof value === 'string') return value.length <= MAX_LIFECYCLE_STRING_LENGTH;
     return false;
   }
-  // The only host-to-frame channel: authenticated lifecycle names, delivered to the frame-local bus.
+  // Full immutable chat replacements: authenticated, strictly newer safe-integer revisions only.
+  // The frame validates and copies the whole payload before atomically swapping its local read model.
+  // Rejected deliveries only bump bounded counters; no content, revision value or error text is retained.
+  function acceptHostChatUpdate(data) {
+    if (!isRecord(data) || data.type !== 'itavern-stage-chat-update') return false;
+    bump(chatUpdateStats, 'updatesReceived');
+    function rejectUpdate() { bump(chatUpdateStats, 'rejected'); return true; }
+    try {
+      if (data.nonce !== expectedNonce || !started || !chatReadAvailable) return rejectUpdate();
+      var keys = Object.keys(data);
+      if (keys.length !== 4) return rejectUpdate();
+      for (var k = 0; k < keys.length; k += 1) {
+        if (keys[k] !== 'type' && keys[k] !== 'nonce' && keys[k] !== 'revision' && keys[k] !== 'messages') return rejectUpdate();
+      }
+      var revision = data.revision;
+      if (!isSafeInteger(revision) || revision < 1 || revision > MAX_CHAT_REVISION || revision <= chatRevision) return rejectUpdate();
+      var incomingMessages = validateChatMessages(data.messages);
+      if (incomingMessages === null) return rejectUpdate();
+      chatReadMessages = incomingMessages;
+      chatRevision = revision;
+      return true;
+    } catch (ignored) { return rejectUpdate(); }
+  }
+  // The only host-to-frame event channel: authenticated lifecycle names, delivered to the frame-local bus.
   // It cannot select a helper, set a global or carry objects/functions into the frame.
   function acceptHostLifecycleEvent(data) {
     if (!isRecord(data) || data.type !== 'itavern-stage-lifecycle-event') return false;
@@ -1664,6 +1743,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
 
   nativeWindow.addEventListener('message', function (event) {
     if (event.source !== nativeParent) return;
+    if (acceptHostChatUpdate(event.data)) return;
     if (acceptHostLifecycleEvent(event.data)) return;
     accept(event.data);
   });

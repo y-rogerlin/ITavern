@@ -98,3 +98,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - Host event allowlist expands to chat_id_changed, generation_ended, generation_after_commands with nonce + bounded primitives. New gen-ended synthetic proof 6/6, lifecycle6/6.
 - Real local runs delivering generation_ended and optionally generation_after_commands (empty args, no model output): 2/3 events accepted, all gates pass, reads still exactly10 succeeded; zero errors/network/dialogs, no generate calls, DOM unchanged at43 elements. Synthetic lifecycle alone does not advance card logic; needs genuine host flags/message state and more missing APIs. Prototype only, prod unchanged.
+
+### v1.16.0 follow-up: versioned read-only chat mirror updates (prototype only)
+
+- Nonce-authenticated `itavern-stage-chat-update` atomically replaces frozen frame-local read model only for strictly increasing revision; bounded 512 messages/4MiB total text, rejects malformed/stale updates. Synthetic proof7/7; existing read/lifecycle/facade suites pass.
+- Real local run: initial rev1 then host rev2 adding synthetic assistant message accepted once. Polling switched to getChatMessages range0-1 returning two messages each; 10 calls succeeded, zero errors/rejections/network/dialogs. No getVariables calls, no generate calls, DOM still43 elements and no post-update growth. Reading new data alone does not activate the card interface. Prototype only, prod unchanged.
