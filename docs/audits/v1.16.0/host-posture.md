@@ -1,0 +1,33 @@
+# Production host posture — frozen 2026-12-29 22:28 CST
+
+Read-only inspection of the live Linux host. No credentials, tokens, certificate private keys, or card text are reproduced here.
+
+## Verified controls that work
+
+- systemd service `lin-tavern-v07.service`: active/running, `User=ubuntu`, `Group=ubuntu`, `Restart=on-failure`.
+- Only application listener is `0.0.0.0:8000` (HTTP), PID verified as service process. Native TLS/443 is not deployed on this instance; 80/443 were not occupied at freeze.
+- `/opt/lin-tavern-v07/data` is `700`, SQLite DB `600`, `.secrets` `700`, master key `600`.
+- Backup directory root and platform files were excluded from output; baseline backup has `600` archives and checksum file under a `700` per-backup directory.
+- Recent 30-minute journal at warning-or-higher was empty.
+- HTTP login response includes nosniff, no-referrer, SAMEORIGIN, restrictive Permissions-Policy (microphone self), form CSP, CSRF cookie SameSite=Lax. These headers are useful but do not replace transport encryption.
+
+## Risks requiring phase-3 action
+
+| Priority | Finding | Evidence | Required direction |
+|---|---|---|---|
+| P1 | Public cleartext HTTP login and session | production URL is HTTP :8000; `lin_csrf` cookie has no Secure attribute because site is HTTP. Admin password, session cookie, messages and decrypted provider keys can cross the network in clear. | Put TLS in front on a reachable endpoint or constrain network reachability to a trusted tunnel/VPN. If cleartext is temporarily unavoidable, label it explicitly and minimize session lifetime; do not call it secure public production. |
+| P1 | Local privilege escalation from mutable application code | `/opt/lin-tavern-v07/backend` and `dist` are `drwxrwxrwx`; service runs as `ubuntu` and can write/read its data and key file. Any local account able to write these directories can inject code that executes with the service identity and read data/key. | Root-owned read-only code (`root:root 755`, files644, no group/other write), deploy as root/controlled deployment user; service may write only data/plugin-runtime paths. |
+| P1 | systemd sandbox largely unused | NoNewPrivileges=no, PrivateTmp=no, ProtectSystem=no, ProtectHome=no, ProtectKernelTunables=no, RestrictSUIDSGID=no, RestrictRealtime=no, MemoryMax=infinity, TasksMax≈4323. | Add `NoNewPrivileges`, `PrivateTmp`, `ProtectSystem=strict`, `ProtectHome=true`, restricted address families, capability bounding, `ReadWritePaths` only for data/plugin install locations, `TasksMax`/Memory high-water limits. Validate plugin installation still works before production cutover. |
+| P1 | Network exposure not minimized | Host firewall reports inactive. sshd effective configuration permits root login and password authentication, MaxAuthTries 6 on configured ports 22 and 23 (cloud/NAT reachability was not independently enumerated). | Disable SSH password login and root login after a verified key-based admin session and console recovery path exist; restrict admin ports and app port by cloud firewall/security group or VPN. Do not lock out the only operator; test from second session before closing current one. |
+| P2 | Growing backup exposure | 82 backup directories/1.6GiB under `/opt/lin-tavern-v07-backups`; 24 files have world-readable mode bits, though parent is `750` and ordinary other users cannot traverse. Many historical backups include pre-encryption plaintext or old app state; service user owns the backup parent. | Separate offline/encrypted archives with retention, restrict backups from service user write access after creation, remove old plaintext backups only after explicit retention decision and verification. |
+| P2 | No WAF / app-layer connection quotas | Direct Python server on public interface; security report documents unbounded accept requests and missing socket timeouts. | Set bounded concurrency/timeouts in server code; reverse proxy with body, header, request-rate and connection limits once TLS endpoint exists. |
+
+## Freeze backup
+
+`/opt/lin-tavern-v07-backups/20261229-222851-stage1-freeze/`
+
+- `runtime-data-code.tar.gz` + `host-config.tar.gz`, total about 52 MiB.
+- Both SHA-256 checks OK; directory `700`, archives `600`.
+- Contains encrypted runtime data and host config/cert material, so treat as sensitive; this is not evidence that pre-encryption historical backups are safe.
+- Before backup: service active and health version 1.16.0. After clean stop/restart: active; `/api/health` returns 1.16.0/auth required; SQLite read-only `PRAGMA quick_check=ok`, `foreign_key_check` violations 0.
+- Two initial backup attempts failed on missing `package-lock.json` and shell glob permission. Error recovery restarted service; no runtime/data replacement occurred. Third run with explicit actual file list and root-side chmod/checksum succeeded.
