@@ -321,3 +321,11 @@ node tools/mobile-layout-e2e.mjs       # 360px 安卓视口 + 760px 平板响应
 - 只读快照仅提供协议版本、脱敏角色身份、当前会话最近 200 条/2MiB 以内消息、本会话变量、直接关联世界书（512 条/4MiB 内）及附件元数据；不包含密钥、脚本正文、系统提示、其他会话、全局变量或无关世界书。
 - 新增认证宿主路由 `POST /api/card-stage/leases` 与 `GET /api/card-stage/snapshot`（租约头，不支持查询参数）；业务版本升级。
 - **仍无 JavaScript 执行引擎；授权仅代表同意记录，网关快照目前只供后续隔离舞台消费。** 网关与授权回归 45/45。
+
+## v1.15.0 — 只读 Card Stage 隔离预览原型
+
+- 「卡片脚本 · 高权限」中，全局开关与单卡授权有效后出现「只读预览」；显示当前卡会话的租赁快照，**不运行卡片或第三方脚本**。
+- iframe 严格 sandbox="allow-scripts"，不授予同源；父页面生成随机 nonce，固定首方运行时只按 textContent 渲染消息，不执行正则输出的 HTML/脚本。
+- 快照通过需认证的 POST 租约与请求头 GET 获取，令牌不写 DOM、URL、存储、frame 源码或日志；CSP connect-src none 阻止外部请求；模拟父 DOM/Storage 访问抛 SecurityError。
+- 撤销/过期后取快照 403；关闭卸载 iframe。当前关闭只丢弃本地令牌，租约依 TTL 到期（上限 300 秒）；未提供单次手动回收 API。
+- 真实登录 Edge E2E 13/13；授权回归 11/11。

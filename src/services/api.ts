@@ -1,6 +1,7 @@
 import { markRaw, reactive } from 'vue';
 import { normalizeRegexRules, type StRegexRule } from '../utils/stRegex';
 import type { CardActionSpec } from '../utils/safeCardHtml';
+import { CARD_STAGE_LEASE_HEADER, type CardStageLeaseGrant, type CardStageSnapshot } from '../utils/cardStageDocument';
 
 export class ApiError extends Error {
   status: number;
@@ -48,8 +49,8 @@ export function csrfHeaders(method = 'GET'): Record<string, string> {
   return match ? { 'X-CSRF-Token': decodeURIComponent(match.slice('lin_csrf='.length)) } : {};
 }
 
-export async function api<T = any>(method: string, path: string, body?: unknown): Promise<T> {
-  const opts: RequestInit = { method, headers: csrfHeaders(method) };
+export async function api<T = any>(method: string, path: string, body?: unknown, extraHeaders?: Record<string, string>): Promise<T> {
+  const opts: RequestInit = { method, headers: { ...csrfHeaders(method), ...extraHeaders } };
   if (body !== undefined) {
     (opts.headers as Record<string, string>)['Content-Type'] = 'application/json';
     opts.body = JSON.stringify(body);
@@ -495,4 +496,22 @@ export async function revokeCardScript(characterId: string): Promise<CardScriptI
   if (!id) throw new ApiError('缺少角色 ID', 400);
   const raw = asRecord(await post<unknown>(`/api/card-scripts/${encodeURIComponent(id)}/revoke`, { confirm: true }));
   return asCardScriptItem(raw.item);
+}
+
+// ---------- Read-only Card Stage: short-lived lease + bearer snapshot (never a URL or storage value) ----------
+/** Issues a fresh TTL-bound lease through the CSRF-protected POST wrapper. The token stays in caller memory. */
+export async function issueCardStageLease(characterId: string, sessionId: string, ttlSeconds = 60): Promise<CardStageLeaseGrant> {
+  const raw = asRecord(await post<unknown>('/api/card-stage/leases', { characterId, sessionId, ttlSeconds }));
+  const lease = asRecord(raw.lease);
+  if (typeof raw.leaseToken !== 'string' || !raw.leaseToken || raw.kind !== 'card-stage.lease' || typeof lease.expiresAt !== 'string') {
+    throw new ApiError('只读舞台租约响应无效', 0, null, 'invalid_lease_response');
+  }
+  return raw as unknown as CardStageLeaseGrant;
+}
+/** Reads one snapshot; the lease travels only in the dedicated header, never in the query string. */
+export async function fetchCardStageSnapshot(leaseToken: string): Promise<CardStageSnapshot> {
+  if (!leaseToken) throw new ApiError('缺少只读舞台租约', 400, null, 'invalid_lease');
+  const raw = asRecord(await api<unknown>('GET', '/api/card-stage/snapshot', undefined, { [CARD_STAGE_LEASE_HEADER]: leaseToken }));
+  if (raw.kind !== 'card-stage.snapshot' || raw.readOnly !== true) throw new ApiError('只读舞台快照响应无效', 0, null, 'invalid_snapshot_response');
+  return raw as unknown as CardStageSnapshot;
 }

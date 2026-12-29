@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
+import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue';
 import { useCatalogStore } from '../../stores/catalog';
 import { useToastStore } from '../../stores/toast';
 import {
@@ -7,6 +7,17 @@ import {
   type CardScriptItem, type CardScriptOverview,
 } from '../../services/api';
 import HelpTip from '../ui/HelpTip.vue';
+
+const CardStageProbe = defineAsyncComponent(() => import('../card-stage/CardStageProbe.vue'));
+const previewTarget = ref<CardScriptItem | null>(null);
+function openPreview(item: CardScriptItem) {
+  if (!isGranted(item) || !globalEnabled.value || busy[item.characterId] || busy.global) return;
+  grantTarget.value = null;
+  revokeTarget.value = null;
+  globalConfirm.value = false;
+  previewTarget.value = { ...item };
+}
+function closePreview() { previewTarget.value = null; }
 
 const catalog = useCatalogStore();
 const toast = useToastStore();
@@ -336,6 +347,7 @@ watch(
               <span class="script-trust-fp-label">指纹</span>
               <code class="script-trust-fp-code" data-testid="script-fingerprint" :title="card.fingerprint || '无指纹'">{{ shortFingerprint(card.fingerprint) }}</code>
             </span>
+            <button v-if="isGranted(card) && globalEnabled" class="btn btn-secondary btn-sm" type="button" :disabled="!!busy[card.characterId] || busy.global" data-action="script-preview" :data-character-id="card.characterId" title="在隔离的只读舞台中查看快照，不执行卡片脚本" @click="openPreview(card)">只读预览</button>
             <button v-if="isGranted(card)" class="btn btn-secondary btn-sm" type="button" :disabled="!!busy[card.characterId] || busy.global" data-action="script-revoke" :data-character-id="card.characterId" @click="openRevoke(card)">撤销授权</button>
             <button v-else class="btn btn-primary btn-sm" type="button" :disabled="!!grantBlockedReason(card)" :title="grantBlockedReason(card) || undefined" data-action="script-grant" :data-character-id="card.characterId" @click="openGrant(card)">授权运行</button>
           </div>
@@ -374,6 +386,7 @@ watch(
         </div>
       </div>
     </template>
+    <CardStageProbe v-if="previewTarget" :character-id="previewTarget.characterId" :character-name="previewTarget.name" :ttl-seconds="60" @close="closePreview" />
   </section>
 </template>
 

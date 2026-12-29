@@ -46,3 +46,7 @@ This matrix records what is wired into the running product. A passing pure modul
 
 - Read-only Card Stage host snapshot/lease backend exists, authenticated and fail-closed; no stage UI or script runtime consumes it yet.
 - Privileged scripts remain disabled; consent `active` is not execution.
+
+## v1.15.0 addendum
+
+- A real read-only isolated Card Stage probe consumes leases/snapshots under explicit global+card consent. Still no third-party or card JavaScript executed. Closing does not server-revoke; leases use short TTL.
