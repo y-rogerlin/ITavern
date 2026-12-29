@@ -44,6 +44,39 @@ export interface CardStageFacadeChatReadModel {
   messages: CardStageFacadeChatReadMessage[];
 }
 
+/**
+ * Safe old-style TavernHelper worldbook entry shape, projected from the stage lorebook snapshot.
+ * Native ST names (key/keysecondary/constant/selective/disable) and the legacy helper aliases
+ * (keys/enabled/type) are derived only from fields already present in the snapshot projection.
+ */
+export interface CardStageFacadeLorebookEntry {
+  uid: number;
+  key: string[];
+  keysecondary: string[];
+  keys: string[];
+  comment: string;
+  content: string;
+  constant: boolean;
+  selective: boolean;
+  enabled: boolean;
+  disable: boolean;
+  type: 'constant' | 'selective' | 'vectorized';
+  order: number;
+  position: string;
+  probability: number;
+  depth: number | null;
+}
+
+export interface CardStageFacadeLorebookBook {
+  name: string;
+  entries: CardStageFacadeLorebookEntry[];
+}
+
+/** Bounded worldbooks associated with the current card; delivered only over postMessage. */
+export interface CardStageFacadeLorebookReadModel {
+  books: CardStageFacadeLorebookBook[];
+}
+
 /** Full replacement for the frame-local read model. The implicit initial snapshot revision is 1. */
 export interface CardStageFacadeChatUpdate {
   type: typeof CARD_STAGE_FACADE_CHAT_UPDATE_TYPE;
@@ -68,6 +101,7 @@ export interface CardStageFacadeExecutionPacket {
   nonce: string;
   scripts: CardStageExecutionPacketScript[];
   readModel?: CardStageFacadeChatReadModel;
+  lorebookReadModel?: CardStageFacadeLorebookReadModel;
 }
 
 export interface CardStageFacadeScriptError {
@@ -408,6 +442,11 @@ export function buildCardStageFacadeSrcdoc(
 const MAX_FACADE_READ_MESSAGES = 512;
 const MAX_FACADE_READ_TEXT_BYTES = 4 * 1024 * 1024;
 const FACADE_READ_ROLES = new Set(['system', 'user', 'assistant']);
+const MAX_FACADE_READ_LOREBOOK_BOOKS = 1024;
+const MAX_FACADE_READ_LOREBOOK_ENTRIES = 512;
+const MAX_FACADE_READ_LOREBOOK_NAME_CHARS = 512;
+const MAX_FACADE_READ_LOREBOOK_BYTES = 16 * 1024 * 1024;
+const MAX_FACADE_READ_LOREBOOK_STRING_ITEMS = 4096;
 
 function utf8ByteLength(text: string): number {
   let bytes = 0;
@@ -466,7 +505,110 @@ export function buildCardStageChatReadModel(snapshot: CardStageSnapshot): CardSt
   return { messages };
 }
 
-/** Copies only id/name/source and, when supplied, a minimal chat read model; never serializes srcdoc. */
+function facadeStringArray(value: unknown, label: string): string[] {
+  if (!Array.isArray(value) || value.length > MAX_FACADE_READ_LOREBOOK_STRING_ITEMS) {
+    throw new Error('invalid card stage facade lorebook entry ' + label);
+  }
+  const result: string[] = [];
+  for (const item of value) {
+    if (typeof item !== 'string') throw new Error('invalid card stage facade lorebook entry ' + label);
+    result.push(item);
+  }
+  return result;
+}
+
+/**
+ * Projects only safe, already-snapshotted worldbook fields. Internal ids, raw JSON, scripts,
+ * metadata and host paths never enter this model; callers receive fresh plain clones on each API call.
+ */
+export function buildCardStageLorebookReadModel(snapshot: CardStageSnapshot): CardStageFacadeLorebookReadModel {
+  if (snapshot === null || typeof snapshot !== 'object' || Array.isArray(snapshot)
+    || snapshot.kind !== 'card-stage.snapshot' || snapshot.readOnly !== true) {
+    throw new Error('invalid card stage facade lorebook snapshot');
+  }
+  const lorebook: unknown = snapshot.lorebook;
+  if (lorebook === null || typeof lorebook !== 'object' || Array.isArray(lorebook)
+    || (lorebook as Record<string, unknown>).kind !== 'lorebook') {
+    throw new Error('invalid card stage facade lorebook projection');
+  }
+  const rawBooks = (lorebook as Record<string, unknown>).books;
+  if (!Array.isArray(rawBooks) || rawBooks.length > MAX_FACADE_READ_LOREBOOK_BOOKS) {
+    throw new Error('invalid card stage facade lorebook books');
+  }
+  const books: CardStageFacadeLorebookBook[] = [];
+  let totalEntries = 0;
+  let totalBytes = 0;
+  let nameBytes = 0;
+  for (const rawBook of rawBooks) {
+    if (rawBook === null || typeof rawBook !== 'object' || Array.isArray(rawBook)) {
+      throw new Error('invalid card stage facade lorebook book');
+    }
+    const book = rawBook as Record<string, unknown>;
+    if (typeof book.name !== 'string' || book.name.length > MAX_FACADE_READ_LOREBOOK_NAME_CHARS
+      || !Array.isArray(book.entries)) {
+      throw new Error('invalid card stage facade lorebook book');
+    }
+    nameBytes += utf8ByteLength(book.name);
+    if (nameBytes > MAX_FACADE_READ_LOREBOOK_BYTES) throw new Error('card stage facade lorebook model is too large');
+    const entries: CardStageFacadeLorebookEntry[] = [];
+    for (const rawEntry of book.entries) {
+      if (rawEntry === null || typeof rawEntry !== 'object' || Array.isArray(rawEntry)) {
+        throw new Error('invalid card stage facade lorebook entry');
+      }
+      const entry = rawEntry as Record<string, unknown>;
+      const title = entry.title;
+      const content = entry.content;
+      const strategy = entry.strategy;
+      const position = entry.position;
+      const order = entry.order;
+      const probability = entry.probability;
+      if (typeof title !== 'string' || typeof content !== 'string' || typeof strategy !== 'string'
+        || typeof position !== 'string' || typeof entry.enabled !== 'boolean') {
+        throw new Error('invalid card stage facade lorebook entry fields');
+      }
+      if (typeof order !== 'number' || !Number.isSafeInteger(order)
+        || typeof probability !== 'number' || !Number.isSafeInteger(probability) || probability < 0 || probability > 100) {
+        throw new Error('invalid card stage facade lorebook entry numbers');
+      }
+      const depth = entry.depth;
+      if (depth !== undefined && depth !== null && (typeof depth !== 'number' || !Number.isSafeInteger(depth) || depth < 0)) {
+        throw new Error('invalid card stage facade lorebook entry depth');
+      }
+      const key = facadeStringArray(entry.keys, 'keys');
+      const keysecondary = facadeStringArray(entry.secondaryKeys, 'secondaryKeys');
+      const constant = strategy === '常驻' || strategy === 'constant';
+      const vectorized = !constant && (strategy === '向量化' || strategy === 'vectorized');
+      const enabled = entry.enabled === true && strategy !== '禁用';
+      const projected: CardStageFacadeLorebookEntry = {
+        uid: entries.length,
+        key,
+        keysecondary,
+        keys: key.slice(),
+        comment: title,
+        content,
+        constant,
+        selective: keysecondary.length > 0,
+        enabled,
+        disable: !enabled,
+        type: constant ? 'constant' : vectorized ? 'vectorized' : 'selective',
+        order,
+        position,
+        probability,
+        depth: typeof depth === 'number' ? depth : null,
+      };
+      const size = utf8ByteLength(JSON.stringify(projected));
+      totalEntries += 1;
+      totalBytes += size;
+      if (totalEntries > MAX_FACADE_READ_LOREBOOK_ENTRIES) throw new Error('card stage facade lorebook model has too many entries');
+      if (totalBytes > MAX_FACADE_READ_LOREBOOK_BYTES) throw new Error('card stage facade lorebook model is too large');
+      entries.push(projected);
+    }
+    books.push({ name: book.name, entries });
+  }
+  return { books };
+}
+
+/** Copies only id/name/source and, when supplied, minimal read-only models; never serializes srcdoc. */
 export function buildCardStageFacadePacket(
   nonce: string,
   scripts: readonly CardStageRuntimeScript[],
@@ -486,7 +628,14 @@ export function buildCardStageFacadePacket(
     }
     const keys = Object.keys(options);
     if (keys.some((key) => key !== 'snapshot')) throw new Error('invalid card stage facade packet options');
-    if (options.snapshot !== undefined) packet.readModel = buildCardStageChatReadModel(options.snapshot);
+    if (options.snapshot !== undefined) {
+      packet.readModel = buildCardStageChatReadModel(options.snapshot);
+      const lorebook: unknown = options.snapshot.lorebook;
+      if (lorebook !== null && typeof lorebook === 'object' && !Array.isArray(lorebook)
+        && (lorebook as Record<string, unknown>).kind === 'lorebook') {
+        packet.lorebookReadModel = buildCardStageLorebookReadModel(options.snapshot);
+      }
+    }
   }
   return packet;
 }
@@ -532,7 +681,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var MAX_PROPERTY_READS = ${CARD_STAGE_FACADE_PROPERTY_READ_LIMITS.reads};
   var propertyReadRecords = new Map();
   var propertyReadTotals = { total: 0, recorded: 0, missing: 0, droppedNames: 0, droppedReads: 0, excludedReads: 0, trackingCapped: false };
-  var GLOBAL_API_NAMES = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getLorebookEntries', 'toastr', 'Mvu'];
+  var GLOBAL_API_NAMES = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'toastr', 'Mvu'];
   // Pinned vendor text is fixed at build time, never accepted from a packet or card.
   var JQUERY_VERSION = '${CARD_STAGE_VENDOR_JQUERY_VERSION}';
   var JQUERY_SOURCE = ${JSON.stringify(getVendorJquerySource())};
@@ -758,6 +907,19 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   CHAT_ROLE_VALUES.assistant = true;
   var chatReadAvailable = false;
   var chatReadMessages = Object.freeze([]);
+  var lorebookReadAvailable = false;
+  var lorebookBooks = new Map();
+  var lorebookPrimaryName = null;
+  var MAX_LOREBOOK_BOOKS = ${MAX_FACADE_READ_LOREBOOK_BOOKS};
+  var MAX_LOREBOOK_ENTRIES = ${MAX_FACADE_READ_LOREBOOK_ENTRIES};
+  var MAX_LOREBOOK_NAME_CHARS = ${MAX_FACADE_READ_LOREBOOK_NAME_CHARS};
+  var MAX_LOREBOOK_STRING_ITEMS = ${MAX_FACADE_READ_LOREBOOK_STRING_ITEMS};
+  var MAX_LOREBOOK_MODEL_BYTES = ${MAX_FACADE_READ_LOREBOOK_BYTES};
+  var LOREBOOK_ENTRY_KEYS = ['uid', 'key', 'keysecondary', 'keys', 'comment', 'content', 'constant', 'selective', 'enabled', 'disable', 'type', 'order', 'position', 'probability', 'depth'];
+  var LOREBOOK_ENTRY_TYPES = Object.create(null);
+  LOREBOOK_ENTRY_TYPES.constant = true;
+  LOREBOOK_ENTRY_TYPES.selective = true;
+  LOREBOOK_ENTRY_TYPES.vectorized = true;
   var API_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
   var HOST_EVENT_REPORT_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
   var HOST_EVENT_VALUES = [
@@ -1118,6 +1280,138 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       return Object.freeze(messages);
     } catch (ignored) { return null; }
   }
+  function addLorebookModelBytes(budget, text) {
+    budget.bytes += utf8ByteLength(text);
+    return budget.bytes <= MAX_LOREBOOK_MODEL_BYTES;
+  }
+  function copyLorebookStringArray(raw, budget) {
+    if (!Array.isArray(raw) || raw.length > MAX_LOREBOOK_STRING_ITEMS) return null;
+    var copy = [];
+    for (var i = 0; i < raw.length; i += 1) {
+      var item = raw[i];
+      if (typeof item !== 'string' || !addLorebookModelBytes(budget, item)) return null;
+      copy.push(item);
+    }
+    return copy;
+  }
+  // Validates and freezes the packet's lorebook projection; returned entry objects are never shared with scripts.
+  function validateLorebookEntry(raw, index, budget) {
+    if (!isRecord(raw)) return null;
+    var names = Object.keys(raw);
+    if (names.length !== LOREBOOK_ENTRY_KEYS.length) return null;
+    for (var n = 0; n < names.length; n += 1) {
+      if (LOREBOOK_ENTRY_KEYS.indexOf(names[n]) < 0) return null;
+    }
+    if (!isSafeInteger(raw.uid) || raw.uid !== index) return null;
+    if (typeof raw.constant !== 'boolean' || typeof raw.selective !== 'boolean'
+      || typeof raw.enabled !== 'boolean' || typeof raw.disable !== 'boolean') return null;
+    if (typeof raw.type !== 'string' || LOREBOOK_ENTRY_TYPES[raw.type] !== true) return null;
+    if (!isSafeInteger(raw.order) || !isSafeInteger(raw.probability) || raw.probability < 0 || raw.probability > 100) return null;
+    if (raw.depth !== null && (!isSafeInteger(raw.depth) || raw.depth < 0)) return null;
+    if (typeof raw.comment !== 'string' || typeof raw.content !== 'string' || typeof raw.position !== 'string') return null;
+    if (!addLorebookModelBytes(budget, raw.comment) || !addLorebookModelBytes(budget, raw.content)
+      || !addLorebookModelBytes(budget, raw.position)) return null;
+    var key = copyLorebookStringArray(raw.key, budget);
+    var keysecondary = copyLorebookStringArray(raw.keysecondary, budget);
+    var keys = copyLorebookStringArray(raw.keys, budget);
+    if (key === null || keysecondary === null || keys === null) return null;
+    if (keys.length !== key.length) return null;
+    for (var i = 0; i < key.length; i += 1) if (keys[i] !== key[i]) return null;
+    if (raw.disable !== !raw.enabled) return null;
+    if (raw.constant !== (raw.type === 'constant') || raw.selective !== (keysecondary.length > 0)) return null;
+    return Object.freeze({
+      uid: raw.uid, key: Object.freeze(key), keysecondary: Object.freeze(keysecondary), keys: Object.freeze(keys),
+      comment: raw.comment, content: raw.content, constant: raw.constant, selective: raw.selective,
+      enabled: raw.enabled, disable: raw.disable, type: raw.type, order: raw.order, position: raw.position,
+      probability: raw.probability, depth: raw.depth
+    });
+  }
+  function validateLorebookReadModel(raw) {
+    try {
+      if (!isRecord(raw)) return null;
+      var topKeys = Object.keys(raw);
+      if (topKeys.length !== 1 || topKeys[0] !== 'books') return null;
+      if (!Array.isArray(raw.books) || raw.books.length > MAX_LOREBOOK_BOOKS) return null;
+      var books = new Map();
+      var primaryName = null;
+      var totalEntries = 0;
+      var budget = { bytes: 0 };
+      for (var b = 0; b < raw.books.length; b += 1) {
+        var rawBook = raw.books[b];
+        if (!isRecord(rawBook)) return null;
+        var bookKeys = Object.keys(rawBook);
+        if (bookKeys.length !== 2 || !Object.prototype.hasOwnProperty.call(rawBook, 'name')
+          || !Object.prototype.hasOwnProperty.call(rawBook, 'entries')) return null;
+        var name = rawBook.name;
+        var rawEntries = rawBook.entries;
+        if (typeof name !== 'string' || name.length > MAX_LOREBOOK_NAME_CHARS || !Array.isArray(rawEntries)) return null;
+        if (!addLorebookModelBytes(budget, name)) return null;
+        var entries = [];
+        for (var e = 0; e < rawEntries.length; e += 1) {
+          totalEntries += 1;
+          if (totalEntries > MAX_LOREBOOK_ENTRIES) return null;
+          var entry = validateLorebookEntry(rawEntries[e], entries.length, budget);
+          if (entry === null) return null;
+          entries.push(entry);
+        }
+        var frozenEntries = Object.freeze(entries);
+        if (!books.has(name)) books.set(name, frozenEntries);
+        if (primaryName === null && name.length > 0) primaryName = name;
+      }
+      return { primaryName: primaryName, books: books };
+    } catch (ignored) { return null; }
+  }
+  // Ordinary fresh clones: callers may reorder, add, remove or mutate entries without touching the cache.
+  function cloneLorebookEntries(storedEntries) {
+    var result = [];
+    for (var i = 0; i < storedEntries.length; i += 1) {
+      var entry = storedEntries[i];
+      result.push({
+        uid: entry.uid, key: entry.key.slice(), keysecondary: entry.keysecondary.slice(), keys: entry.keys.slice(),
+        comment: entry.comment, content: entry.content, constant: entry.constant, selective: entry.selective,
+        enabled: entry.enabled, disable: entry.disable, type: entry.type, order: entry.order, position: entry.position,
+        probability: entry.probability, depth: entry.depth
+      });
+    }
+    return result;
+  }
+  function createPrimaryLorebookApi(name) {
+    return function () {
+      var args = arguments;
+      if (!lorebookReadAvailable) {
+        recordHostApiCall(name, 'rejected', args);
+        return NativePromise.reject(new TavernHelperUnavailableError(name));
+      }
+      recordHostApiCall(name, 'pending', args);
+      recordHostApiCompletion(name, 'succeeded', 0);
+      // Upstream declares this accessor as synchronous string|null; await still works for callers that wrap it.
+      return lorebookPrimaryName;
+    };
+  }
+  function createLorebookEntriesApi(name) {
+    return function () {
+      var args = arguments;
+      if (!lorebookReadAvailable) {
+        recordHostApiCall(name, 'rejected', args);
+        return NativePromise.reject(new TavernHelperUnavailableError(name));
+      }
+      recordHostApiCall(name, 'pending', args);
+      var requested = args.length > 0 ? args[0] : undefined;
+      var stored = typeof requested === 'string' ? lorebookBooks.get(requested) : undefined;
+      if (typeof requested !== 'string' || stored === undefined) {
+        recordHostApiCompletion(name, 'rejected', 0);
+        return NativePromise.reject(new TavernHelperInvalidArgumentsError(name));
+      }
+      try {
+        var entries = cloneLorebookEntries(stored);
+        recordHostApiCompletion(name, 'succeeded', 0);
+        return NativePromise.resolve(entries);
+      } catch (error) {
+        recordHostApiCompletion(name, 'threw', 0);
+        return NativePromise.reject(error);
+      }
+    };
+  }
   function chatUpdateDiagnostics() {
     return { updatesReceived: chatUpdateStats.updatesReceived, rejected: chatUpdateStats.rejected, revision: chatRevision };
   }
@@ -1246,10 +1540,12 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     target.eventTypes = constants;
     target.event_types = constants;
     target.tavern_events = constants;
-    var known = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration'];
+    var known = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration'];
     for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('TavernHelper.' + known[i]);
     target.getLastMessageId = createReadApi('TavernHelper.getLastMessageId', false);
     target.getChatMessages = createReadApi('TavernHelper.getChatMessages', true);
+    target.getCurrentCharPrimaryLorebook = createPrimaryLorebookApi('TavernHelper.getCurrentCharPrimaryLorebook');
+    target.getLorebookEntries = createLorebookEntriesApi('TavernHelper.getLorebookEntries');
     var cache = new Map();
     return new Proxy(target, {
       get: function (ignored, property) {
@@ -1328,10 +1624,12 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     provisions.TavernHelper = createHostTavernHelper(bus, constants);
     provisions.SillyTavern = createHostSillyTavern(bus, constants, frameSaveSettings, frameSaveSettingsDebounced);
     provisions.TavernHelperUnavailableError = TavernHelperUnavailableError;
-    var bare = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
+    var bare = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
     for (var i = 0; i < bare.length; i += 1) {
       if (bare[i] === 'getLastMessageId') provisions[bare[i]] = createReadApi('getLastMessageId', false);
       else if (bare[i] === 'getChatMessages') provisions[bare[i]] = createReadApi('getChatMessages', true);
+      else if (bare[i] === 'getCurrentCharPrimaryLorebook') provisions[bare[i]] = createPrimaryLorebookApi('getCurrentCharPrimaryLorebook');
+      else if (bare[i] === 'getLorebookEntries') provisions[bare[i]] = createLorebookEntriesApi('getLorebookEntries');
       else provisions[bare[i]] = createUnavailableApi(bare[i]);
     }
     return provisions;
@@ -1370,7 +1668,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       events: { registrations: hostEventTotals.registrations, emits: hostEventTotals.emits, removals: hostEventTotals.removals, activeListeners: hostEventTotals.activeListeners, names: names, droppedNames: hostEventTotals.droppedNames, droppedCalls: hostEventTotals.droppedCalls, unknownConstants: unknownConstants, droppedUnknownConstants: hostEventTotals.droppedUnknownConstants }
     };
   }
-  var HOST_FACADE_GLOBAL_NAMES = ['TavernHelper', 'SillyTavern', 'TavernHelperUnavailableError', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
+  var HOST_FACADE_GLOBAL_NAMES = ['TavernHelper', 'SillyTavern', 'TavernHelperUnavailableError', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
   var hostProvisions = createHostFacadeProvisions();
   for (var hostProvisionIndex = 0; hostProvisionIndex < HOST_FACADE_GLOBAL_NAMES.length; hostProvisionIndex += 1) {
     if (typeof hostProvisions[HOST_FACADE_GLOBAL_NAMES[hostProvisionIndex]] === 'undefined') throw new Error('Card Stage facade provision missing: ' + HOST_FACADE_GLOBAL_NAMES[hostProvisionIndex]);
@@ -2225,12 +2523,22 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       incomingReadModel = validateChatReadModel(data.readModel);
       if (incomingReadModel === null) return;
     }
+    var incomingLorebookModel = null;
+    if (data.lorebookReadModel !== undefined) {
+      incomingLorebookModel = validateLorebookReadModel(data.lorebookReadModel);
+      if (incomingLorebookModel === null) return;
+    }
     if (!phaseRendered()) { if (pending === null) pending = data; return; }
     started = true;
     if (incomingReadModel !== null) {
       chatReadMessages = incomingReadModel;
       chatReadAvailable = true;
       chatRevision = 1;
+    }
+    if (incomingLorebookModel !== null) {
+      lorebookBooks = incomingLorebookModel.books;
+      lorebookPrimaryName = incomingLorebookModel.primaryName;
+      lorebookReadAvailable = true;
     }
     run(data.scripts);
   }

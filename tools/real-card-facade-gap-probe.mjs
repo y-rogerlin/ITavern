@@ -5,7 +5,8 @@
  * The local card is imported into a throwaway backend data directory and read in place only.
  * Its lease-gated runtime bundle is passed in memory to a fresh sandboxed srcdoc iframe mounted on
  * a minimal localhost host page. The frame receives only the diagnostic in-frame event bus and
- * unavailable helper stubs; no real TavernHelper, SillyTavern or backend capability is connected.
+ * typed read-only helper projections (no writes); no real TavernHelper, SillyTavern or backend
+ * capability is connected.
  * Nothing is written to the repository or card; stdout contains only counts, booleans, timings,
  * allowlisted API/event identifiers, argument type names and redacted error shapes (never argument
  * values, event payloads, script source, script names, bundle text, snapshot text or raw errors).
@@ -128,7 +129,7 @@ const HOST_LIMITS = { apiNames: 96, eventNames: 128, signatures: 8, argTypes: 16
 const HOST_ARG_TYPES = new Set(['undefined', 'null', 'boolean', 'number', 'string', 'function', 'object', 'array', 'bigint', 'symbol', 'unknown']);
 const HOST_API_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}$/;
 const HOST_EVENT_NAME_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
-const TELEMETRY_GLOBALS = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getLorebookEntries', 'toastr', 'Mvu'];
+const TELEMETRY_GLOBALS = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'toastr', 'Mvu'];
 const TIMER_BUCKET_KEYS = ['zero', 'le16', 'le100', 'le500', 'le2000', 'gt2000'];
 const STRUCTURE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
 const STRUCTURE_TAG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
@@ -640,9 +641,10 @@ const report = {
   startedAt: new Date().toISOString(),
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
-  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
+  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
+  snapshotLorebook: null,
   gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
   scenario: null,
 };
@@ -705,6 +707,20 @@ async function main() {
   assert.equal(snap.status, 200, 'lease-gated snapshot available');
   snapshot = snap.body;
   assert.equal(snapshot.kind, 'card-stage.snapshot'); assert.equal(snapshot.readOnly, true);
+  {
+    const lore = snapshot.lorebook && typeof snapshot.lorebook === 'object' && !Array.isArray(snapshot.lorebook) ? snapshot.lorebook : null;
+    const books = lore && Array.isArray(lore.books) ? lore.books : [];
+    const count = (value) => Number.isInteger(value) && value >= 0 ? value : null;
+    report.snapshotLorebook = lore === null ? null : {
+      kind: typeof lore.kind === 'string' ? lore.kind : null,
+      books: books.length,
+      entriesReturned: books.reduce((sum, book) => sum + (Array.isArray(book.entries) ? book.entries.length : 0), 0),
+      totalBooks: count(lore.totalBooks), returnedBooks: count(lore.returnedBooks),
+      totalEntries: count(lore.totalEntries), returnedEntries: count(lore.returnedEntries),
+      omittedEntries: count(lore.omittedEntries), truncated: lore.truncated === true,
+    };
+    console.log('snapshot lorebook (aggregate only): ' + JSON.stringify(report.snapshotLorebook));
+  }
   const denied = await directStage('/api/card-stage/runtime-bundle');
   assert.equal(denied.status, 403, 'bundle refused without lease header');
   const raw = await directStage('/api/card-stage/runtime-bundle', leaseToken);

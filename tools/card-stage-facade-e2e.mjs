@@ -244,7 +244,12 @@ async function main() {
     srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, syntheticScripts);
     packet = buildCardStageFacadePacket(nonce, syntheticScripts);
     assert.equal(srcdoc, buildCardStageFacadeSrcdoc(nonce, snapshot, []), 'script sources do not influence srcdoc');
-    assert.equal(srcdoc, buildCardStageFacadeSrcdoc(nonce, { ...snapshot, character: { name: 'DIFFERENT_SENTINEL' } }, syntheticScripts), 'snapshot does not influence srcdoc');
+    const untouchedIdentity = buildCardStageFacadeSrcdoc(nonce, { ...snapshot, persona: { description: 'DIFFERENT_SENTINEL' }, chat: { title: 'DIFFERENT_SENTINEL', messages: [{ role: 'user', content: 'DIFFERENT_SENTINEL' }] }, variables: { chat: { secret: 'DIFFERENT_SENTINEL' } }, lorebook: { books: [{ name: 'DIFFERENT_SENTINEL' }] }, lease: { sessionId: undefined, leaseToken: 'DIFFERENT_SENTINEL' } }, syntheticScripts);
+    assert.equal(srcdoc, untouchedIdentity, 'non-identity snapshot fields do not influence srcdoc');
+    const renamed = buildCardStageFacadeSrcdoc(nonce, { ...snapshot, character: { name: 'DIFFERENT_SENTINEL' } }, syntheticScripts);
+    assert.notEqual(renamed, srcdoc, 'only the safe character display name changes the identity projection');
+    assert.ok(renamed.includes('"characterName":"DIFFERENT_SENTINEL"'));
+    assert.ok(srcdoc.includes('"chatId":"","characterName":"Synthetic facade character"'));
     assert.equal(srcdoc.split(nonce).length - 1, 1, 'only the fixed template nonce is interpolated');
     assert.ok(srcdoc.includes('<body data-stage-execution="facade-experiment" data-stage-facade="memory-shadow">'));
     assert.ok(srcdoc.includes('<script data-stage-facade-bootstrap="experiment">'));
