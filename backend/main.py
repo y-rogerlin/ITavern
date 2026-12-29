@@ -6,6 +6,7 @@ import argparse
 import json
 import mimetypes
 import os
+import ipaddress
 import pathlib
 import re
 import socket
@@ -52,7 +53,7 @@ AUTH = legacy_auth.AuthGate(
     session_ttl=int(os.environ.get("LIN_TAVERN_SESSION_TTL", str(7 * 24 * 3600)) or 7 * 24 * 3600),
 )
 PING = "\u4e00"
-APP_VERSION = "1.17.0"
+APP_VERSION = "1.17.1"
 
 
 def _character_regex_payload(character_id: str) -> dict:
@@ -467,9 +468,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.1", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -1659,12 +1660,36 @@ class PluginHTTPServerV6(PluginHTTPServer):
     address_family = socket.AF_INET6
 
 
+def _is_loopback_bind_host(host: str) -> bool:
+    value = str(host or "").strip().strip("[]").lower()
+    if value == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(value).is_loopback
+    except ValueError:
+        return False
+
+
+def _assert_safe_web_bind(host: str, auth_enabled: bool, *, native_mode: bool = False) -> None:
+    """Refuse an unauthenticated browser API on a non-loopback interface unless explicitly overridden."""
+    if native_mode or auth_enabled or _is_loopback_bind_host(host):
+        return
+    if os.environ.get("LIN_TAVERN_ALLOW_INSECURE_NO_AUTH", "").strip() == "1":
+        return
+    raise RuntimeError(
+        "Refusing to expose an unauthenticated web API on a non-loopback address. "
+        "Enable LIN_TAVERN_AUTH_REQUIRED=1, bind 127.0.0.1, or explicitly set "
+        "LIN_TAVERN_ALLOW_INSECURE_NO_AUTH=1 for an isolated development network."
+    )
+
+
 def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | None = None, data_dir: str | None = None, auth_enabled: bool | None = None,
                   plugins_dir: str | None = None, package_dir: str | None = None, tls_cert: str | None = None, tls_key: str | None = None):
     global REPO, SITE_DIR, AUTH, STAGE, PLUGIN_MANAGER, ST_COMPAT_MANAGER, SUMMARY_ADAPTER, CHAT_MEDIA, CHAT_ORCHESTRATOR
     native_gate = native_auth_mode.resolve()
     if native_gate is not None and not native_auth_mode.is_loopback_bind_host(host):
         raise native_auth_mode.NativeAuthError("native mode only binds loopback hosts: 127.0.0.1 or ::1")
+    _assert_safe_web_bind(host, AUTH.enabled if auth_enabled is None else bool(auth_enabled), native_mode=native_gate is not None)
     if data_dir:
         REPO = Repo(data_dir)
     REPO.init()
