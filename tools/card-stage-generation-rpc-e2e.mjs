@@ -11,6 +11,7 @@ import { createRequire, registerHooks } from 'node:module';
 import { randomBytes } from 'node:crypto';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
+import { sanitizeTelemetry } from './real-card-facade-gap-probe.mjs';
 
 const require = createRequire(import.meta.url);
 registerHooks({
@@ -35,7 +36,7 @@ registerHooks({
 });
 const {
   CARD_STAGE_FACADE_GENERATION_GRANT_TYPE, CARD_STAGE_FACADE_GENERATION_REQUEST_TYPE, CARD_STAGE_FACADE_GENERATION_RESPONSE_TYPE,
-  CARD_STAGE_FACADE_GENERATION_LIMITS, buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
+  CARD_STAGE_FACADE_GENERATION_LIMITS, CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS, buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter((p) => fs.existsSync(p))[0];
@@ -54,7 +55,10 @@ const ERROR_SECRET = 'SYNTHETIC_GEN_HOST_ERROR_SECRET';
 const BUDGET_SECRET = 'SYNTHETIC_GEN_HOST_BUDGET_SECRET';
 const WRONG_NONCE_REPLY = 'SYNTHETIC_GEN_WRONG_NONCE_REPLY';
 const WRONG_ID_REPLY = 'SYNTHETIC_GEN_WRONG_ID_REPLY';
-const FORBIDDEN = [PROMPT_A, PROMPT_B, USER_A, ASSISTANT_A, REPLY_A, REPLY_B, API_KEY_SECRET, BASE_URL_SECRET, ERROR_SECRET, BUDGET_SECRET, WRONG_NONCE_REPLY, WRONG_ID_REPLY, 'STOP_SYNTHETIC_A', 'STOP_SYNTHETIC_B'];
+const SHAPE_VALUE_SECRET = 'SYNTHETIC_GEN_REJECTED_SHAPE_VALUE_MUST_NOT_LEAVE';
+const SHAPE_NESTED_SECRET = 'SYNTHETIC_GEN_NESTED_SHAPE_VALUE_MUST_NOT_LEAVE';
+const SHAPE_LIST_SECRET = 'SYNTHETIC_GEN_LIST_SHAPE_VALUE_MUST_NOT_LEAVE';
+const FORBIDDEN = [PROMPT_A, PROMPT_B, USER_A, ASSISTANT_A, REPLY_A, REPLY_B, API_KEY_SECRET, BASE_URL_SECRET, ERROR_SECRET, BUDGET_SECRET, WRONG_NONCE_REPLY, WRONG_ID_REPLY, SHAPE_VALUE_SECRET, SHAPE_NESTED_SECRET, SHAPE_LIST_SECRET, 'STOP_SYNTHETIC_A', 'STOP_SYNTHETIC_B'];
 const results = [];
 const failures = [];
 async function step(name, fn) {
@@ -263,6 +267,18 @@ const SCRIPT_INVALID_OPTIONS = probeScript([
   '  p.done = true;',
 ].join('\n'));
 
+const SCRIPT_REJECTION_SHAPES = probeScript([
+  "  var sensitiveKeys = { prompt: PROMPT_A, api_key: '" + API_KEY_SECRET + "', access_token: '" + SHAPE_VALUE_SECRET + "', password: '" + SHAPE_VALUE_SECRET + "', cookie: '" + SHAPE_VALUE_SECRET + "', authorization: '" + SHAPE_VALUE_SECRET + "', request_headers: {}, base_url: '" + BASE_URL_SECRET + "' };",
+  "  attempt('sensitiveKeys', function () { return TavernHelper.generateRaw(sensitiveKeys); });",
+  "  attempt('nonIdentifierKey', function () { return TavernHelper.generateRaw({ prompt: PROMPT_A, 'not a name': '" + SHAPE_VALUE_SECRET + "' }); });",
+  "  var manyKeys = { prompt: PROMPT_A };",
+  "  for (var i = 0; i < 45; i += 1) manyKeys['option_' + i] = '" + SHAPE_VALUE_SECRET + "';",
+  "  attempt('manyKeys', function () { return TavernHelper.generateRaw(manyKeys); });",
+  "  var kinds = { prompt: PROMPT_A, flag: true, count: 7, missing: undefined, nested: { hidden: '" + SHAPE_NESTED_SECRET + "' }, list: ['" + SHAPE_LIST_SECRET + "'], callback: function () { return '" + SHAPE_VALUE_SECRET + "'; }, nil: null };",
+  "  attempt('kinds', function () { return TavernHelper.generateRaw(kinds); });",
+  '  p.done = true;',
+].join('\n'));
+
 const SCRIPT_SUCCESS_CONCURRENT = probeScript([
   "  attempt('firstPrompt', function () { return TavernHelper.generateRaw({ prompt: PROMPT_A, temperature: 0.3, top_p: 0.9, max_tokens: 64, stop: ['STOP_SYNTHETIC_A', 'STOP_SYNTHETIC_B'] }); }, REPLY_A);",
   "  attempt('secondMessages', function () { return TavernHelper.generateRaw({ messages: [{ role: 'user', content: USER_A }, { role: 'assistant', content: ASSISTANT_A }], stop: 'STOP_SYNTHETIC_A' }); }, REPLY_B);",
@@ -308,6 +324,7 @@ async function main() {
     assert.equal(CARD_STAGE_FACADE_GENERATION_REQUEST_TYPE, 'itavern-stage-generation-request');
     assert.equal(CARD_STAGE_FACADE_GENERATION_RESPONSE_TYPE, 'itavern-stage-generation-response');
     assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_LIMITS }, { maxPending: 4, maxRequestsPerGrant: 8, defaultMaxOutputChars: 100000, maxOutputChars: 100000, defaultTimeoutMs: 60000, minTimeoutMs: 50, maxTimeoutMs: 60000, maxInputBytes: 262144, maxMessages: 64, maxStopSequences: 4 });
+    assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS }, { records: 16, keys: 40, nameLength: 64, reasonLength: 96 });
     const nonce = randomBytes(32).toString('hex');
     const snapshot = newSnapshot();
     const srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, [{ id: 'synthetic-gen', name: 'SyntheticGeneration', source: SCRIPT_NO_GRANT }]);
@@ -360,7 +377,9 @@ async function main() {
       const helper = (latestFacade.apiCalls?.calls || []).find((call) => call.name === 'TavernHelper.generateRaw') || null;
       const serialized = JSON.stringify({ ack: result.ack, telemetry: result.telemetry, events: result.events, frameProbe: frameProbe.probe, hostGeneration: result.generation });
       for (const forbidden of FORBIDDEN) assert.equal(serialized.includes(forbidden), false, 'diagnostics leaked a synthetic prompt/reply/host error value');
-      return { result, frameProbe: frameProbe.probe, diagnostics, helper, generation: result.generation, serialized };
+      const sanitizedTelemetry = latestTelemetry ? sanitizeTelemetry(latestTelemetry, nonce) : null;
+      assert.ok(sanitizedTelemetry && sanitizedTelemetry.hostFacade && sanitizedTelemetry.hostFacade.generation, 'host sanitizer accepts frame generation diagnostics');
+      return { result, frameProbe: frameProbe.probe, diagnostics, helper, generation: result.generation, serialized, nonce, latestTelemetry, sanitizedGeneration: sanitizedTelemetry.hostFacade.generation };
     }
 
     await step('no grant: TavernHelper.generateRaw, bare generateRaw, SillyTavern.generateRaw and generate keep the structured unavailable rejection; nothing is posted', async () => {
@@ -390,6 +409,58 @@ async function main() {
       assert.equal(run.generation.requestsReceived, 0, 'no rejected option reached the host'); assert.equal(run.generation.responsesSent, 0);
       assert.equal(run.diagnostics.granted, true); assert.equal(run.diagnostics.requests, 0); assert.equal(run.diagnostics.inFlight, 0); assert.equal(run.diagnostics.invalidArguments, INVALID_KEYS.length); assert.equal(run.diagnostics.succeeded, 0); assert.equal(run.diagnostics.rejected, 0);
       assert.equal(run.helper.count, INVALID_KEYS.length); assert.equal(run.helper.rejected, INVALID_KEYS.length); assert.equal(run.helper.succeeded, 0);
+      assert.deepEqual(run.diagnostics.generateRawRejections, [
+        { reason: 'argumentCount', keys: [], count: 0 },
+        { reason: 'argumentCount', keys: [{ name: 'prompt', kind: 'string' }], count: 1 },
+        { reason: 'invalidValue:temperature', keys: [{ name: 'prompt', kind: 'string' }, { name: 'temperature', kind: 'function' }], count: 2 },
+        { reason: 'accessorProperty:prompt', keys: [{ name: 'prompt', kind: 'other' }], count: 1 },
+        { reason: 'circular', keys: [{ name: 'prompt', kind: 'string' }, { name: 'self', kind: 'object' }], count: 2 },
+        { reason: 'nonPlainRecord', keys: [], count: 0 },
+        { reason: 'unsupportedKeyName:__proto__', keys: [{ name: 'prompt', kind: 'string' }, { name: '__proto__', kind: 'object' }], count: 2 },
+        { reason: 'forbiddenKey', keys: [{ name: 'prompt', kind: 'string' }], count: 2 },
+        { reason: 'forbiddenKey', keys: [{ name: 'prompt', kind: 'string' }], count: 2 },
+        { reason: 'invalidMessageRole', keys: [{ name: 'messages', kind: 'array' }], count: 1 },
+        { reason: 'unsupportedKeyName:name', keys: [{ name: 'messages', kind: 'array' }], count: 1 },
+        { reason: 'conflictingInput', keys: [{ name: 'prompt', kind: 'string' }, { name: 'messages', kind: 'array' }], count: 2 },
+        { reason: 'inputTooLarge', keys: [{ name: 'prompt', kind: 'string' }], count: 1 },
+        { reason: 'invalidValue:top_p', keys: [{ name: 'prompt', kind: 'string' }, { name: 'top_p', kind: 'number' }], count: 2 },
+        { reason: 'invalidValue:max_tokens', keys: [{ name: 'prompt', kind: 'string' }], count: 2 },
+        { reason: 'symbolKey', keys: [{ name: 'prompt', kind: 'string' }], count: 1 },
+      ], 'bounded rejection shapes carry only sanitized reasons, safe key names and value kinds');
+      assert.deepEqual(run.sanitizedGeneration.generateRawRejections, run.diagnostics.generateRawRejections, 'host sanitizer preserves only the sanitized rejection shapes');
+    });
+
+    await step('rejection shapes: sensitive/non-identifier names are omitted, kinds are coarse, counts stay exact and host telemetry drops injected fields and secrets', async () => {
+      const run = await runCase({ script: SCRIPT_REJECTION_SHAPES, grant: { enabled: true }, behavior: 'ok', text: REPLY_A });
+      const entries = run.diagnostics.generateRawRejections;
+      assert.equal(entries.length, 4);
+      assert.deepEqual(entries[0], { reason: 'forbiddenKey', keys: [{ name: 'prompt', kind: 'string' }], count: 8 });
+      assert.deepEqual(entries[1], { reason: 'unsupportedKeyName', keys: [{ name: 'prompt', kind: 'string' }], count: 2 });
+      assert.equal(entries[2].reason, 'tooManyKeys'); assert.equal(entries[2].count, 46); assert.equal(entries[2].keys.length, 40);
+      assert.deepEqual(entries[2].keys[0], { name: 'prompt', kind: 'string' });
+      assert.equal(entries[2].keys.some((key) => !/^option_\d+$/.test(key.name) && key.name !== 'prompt'), false);
+      assert.deepEqual(entries[3], {
+        reason: 'unsupportedKeyName:flag', count: 8,
+        keys: [{ name: 'prompt', kind: 'string' }, { name: 'flag', kind: 'boolean' }, { name: 'count', kind: 'number' }, { name: 'missing', kind: 'undefined' }, { name: 'nested', kind: 'object' }, { name: 'list', kind: 'array' }, { name: 'callback', kind: 'function' }, { name: 'nil', kind: 'object' }],
+      });
+      assert.deepEqual(run.sanitizedGeneration.generateRawRejections, entries);
+      const malicious = structuredClone(run.latestTelemetry);
+      malicious.hostFacade.generation.generateRawRejections = [
+        { reason: 'unsupportedKeyName:ordered_prompts', count: 8, note: SHAPE_VALUE_SECRET, keys: [{ name: 'ordered_prompts', kind: 'array', value: SHAPE_VALUE_SECRET }, { name: 'api_key', kind: 'string' }, { name: 'access_token', kind: 'string' }, { name: 'bad name', kind: 'string' }, { name: 'kind_checked', kind: 'secret-kind' }, { name: 'prompt', kind: 'string', raw: SHAPE_VALUE_SECRET }] },
+        { reason: 'invalidValue:prompt', count: 0, keys: [{ name: 'prompt', kind: 'string' }], value: SHAPE_VALUE_SECRET },
+        { reason: 'unsupportedKeyName:api_key', count: 1, keys: [], value: SHAPE_VALUE_SECRET },
+        { reason: SHAPE_VALUE_SECRET, count: 0, keys: [] },
+        { reason: 'circular', count: 1, keys: [{ name: 'prompt', kind: 'string' }] },
+      ];
+      const clean = sanitizeTelemetry(malicious, run.nonce);
+      assert.ok(clean && clean.hostFacade && clean.hostFacade.generation);
+      assert.deepEqual(clean.hostFacade.generation.generateRawRejections, [
+        { reason: 'unsupportedKeyName:ordered_prompts', keys: [{ name: 'ordered_prompts', kind: 'array' }, { name: 'prompt', kind: 'string' }], count: 8 },
+        { reason: 'circular', keys: [{ name: 'prompt', kind: 'string' }], count: 1 },
+      ]);
+      const cleanText = JSON.stringify(clean);
+      for (const forbidden of FORBIDDEN) assert.equal(cleanText.includes(forbidden), false, 'sanitized generation diagnostics leaked a synthetic value');
+      for (const field of ['"value":', '"raw":', '"note":', '"api_key":', '"access_token":', '"secret-kind"']) assert.equal(cleanText.includes(field), false, 'sanitized generation diagnostics retained an unexpected field: ' + field);
     });
 
     await step('granted success + concurrency: two out-of-order responses resolve the matching strings; only TavernHelper.generateRaw is enabled and the forwarded payload uses whitelisted keys', async () => {

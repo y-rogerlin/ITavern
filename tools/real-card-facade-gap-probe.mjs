@@ -54,6 +54,7 @@ const {
   CARD_STAGE_FACADE_STRUCTURE_SELECTORS, CARD_STAGE_FACADE_STRUCTURE_LIMITS,
   CARD_STAGE_FACADE_PROPERTY_READ_LABELS, CARD_STAGE_FACADE_PROPERTY_READ_KINDS,
   CARD_STAGE_FACADE_PROPERTY_READ_LIMITS, CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED,
+  CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
@@ -176,6 +177,10 @@ const HOST_LIMITS = { apiNames: 96, eventNames: 128, signatures: 8, argTypes: 16
 const ONDEMAND_TELEMETRY_DELAY_MS = Number.isFinite(Number(process.env.FACADE_TELEMETRY_REQUEST_DELAY_MS)) ? Math.max(0, Math.min(2000, Math.floor(Number(process.env.FACADE_TELEMETRY_REQUEST_DELAY_MS)))) : 500;
 const ONDEMAND_TELEMETRY_RESPONSE_TIMEOUT_MS = 1500;
 const HOST_ARG_TYPES = new Set(['undefined', 'null', 'boolean', 'number', 'string', 'function', 'object', 'array', 'bigint', 'symbol', 'unknown']);
+const GENERATION_REJECTION_KINDS = new Set(['undefined', 'string', 'number', 'boolean', 'object', 'array', 'function', 'other']);
+const GENERATION_REJECTION_SIMPLE_REASONS = new Set(['argumentCount', 'invalidArguments', 'notRecord', 'nonPlainRecord', 'unreadable', 'circular', 'tooManyKeys', 'symbolKey', 'forbiddenKey', 'unsupportedKeyName', 'accessorProperty', 'missingInput', 'conflictingInput', 'invalidMessageFields', 'invalidMessageRole', 'inputTooLarge']);
+const GENERATION_REJECTION_VALUE_SUFFIXES = new Set(['prompt', 'messages', 'temperature', 'top_p', 'max_tokens', 'stop', 'content']);
+const GENERATION_REJECTION_EXCLUDED = ['token', 'secret', 'password', 'cookie', 'auth', 'header', 'key', 'url'];
 const HOST_API_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}$/;
 const HOST_EVENT_NAME_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
 const TELEMETRY_GLOBALS = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'toastr', 'Mvu'];
@@ -482,7 +487,43 @@ function sanitizeTelemetry(raw, nonce) {
   };
 }
 
-/** Generation transport diagnostics: fixed counters and flags only, never request ids or text. */
+/** Rejection diagnostics are untrusted: allowlist reason codes, safe key identifiers and value kinds only. */
+function sanitizeGenerationRejections(raw) {
+  const entries = [];
+  if (!Array.isArray(raw)) return entries;
+  const limits = CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS;
+  for (const item of raw.slice(0, limits.records)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    if (typeof item.reason !== 'string' || item.reason.length > limits.reasonLength) continue;
+    let reason = null;
+    if (GENERATION_REJECTION_SIMPLE_REASONS.has(item.reason)) reason = item.reason;
+    else {
+      const split = item.reason.indexOf(':');
+      if (split > 0 && item.reason.indexOf(':', split + 1) < 0) {
+        const code = item.reason.slice(0, split); const suffix = item.reason.slice(split + 1);
+        if (code === 'invalidValue' && GENERATION_REJECTION_VALUE_SUFFIXES.has(suffix)) reason = item.reason;
+        else if ((code === 'unsupportedKeyName' || code === 'accessorProperty' || code === 'forbiddenKey') && IDENT_RE.test(suffix) && !GENERATION_REJECTION_EXCLUDED.some((term) => suffix.toLowerCase().includes(term))) reason = item.reason;
+      }
+    }
+    if (reason === null) continue;
+    const count = telemetryCount(item.count);
+    if (count === null) continue;
+    const keys = [];
+    const seen = new Set();
+    for (const entry of (Array.isArray(item.keys) ? item.keys : []).slice(0, limits.keys)) {
+      if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+      if (typeof entry.name !== 'string' || entry.name.length > limits.nameLength || !IDENT_RE.test(entry.name)) continue;
+      if (GENERATION_REJECTION_EXCLUDED.some((term) => entry.name.toLowerCase().includes(term))) continue;
+      if (typeof entry.kind !== 'string' || !GENERATION_REJECTION_KINDS.has(entry.kind) || seen.has(entry.name)) continue;
+      seen.add(entry.name);
+      keys.push({ name: entry.name, kind: entry.kind });
+    }
+    if (keys.length > count) continue;
+    entries.push({ reason, keys, count });
+  }
+  return entries;
+}
+/** Generation transport diagnostics: fixed counters, flags and bounded rejected-shape codes only, never request ids or text. */
 function sanitizeGeneration(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const count = (value) => telemetryCount(value) ?? 0;
@@ -494,6 +535,7 @@ function sanitizeGeneration(raw) {
     timedOut: count(raw.timedOut), budgetExceeded: count(raw.budgetExceeded), invalidResponses: count(raw.invalidResponses),
     ignoredResponses: count(raw.ignoredResponses), maxPending: count(raw.maxPending), maxRequestsPerGrant: count(raw.maxRequestsPerGrant),
     maxOutputChars: telemetryCount(raw.maxOutputChars), timeoutMs: telemetryCount(raw.timeoutMs), requestBudgetRemaining: count(raw.requestBudgetRemaining),
+    generateRawRejections: sanitizeGenerationRejections(raw.generateRawRejections),
   };
 }
 /** Frame diagnostics are untrusted input: whitelist names/types and enforce fixed cardinality caps. */

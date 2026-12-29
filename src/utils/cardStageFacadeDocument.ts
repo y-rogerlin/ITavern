@@ -47,6 +47,7 @@ export const CARD_STAGE_FACADE_GENERATION_LIMITS = {
   maxMessages: 64,
   maxStopSequences: 4,
 } as const;
+export const CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS = { records: 16, keys: 40, nameLength: 64, reasonLength: 96 } as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '#form_sheld', '#movingDivs', '#movingDivsInner', '#top-settings-holder', '#top-bar', '#extensionsMenu', '.mes', '.mes_block', '.mes_text'] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_LIMITS = { elements: 40, bodyChildren: 40, classes: 16, attributeKeys: 16, parentChain: 10, windowGlobals: 64, lastDelays: 8, tokenLength: 64 } as const;
@@ -198,7 +199,21 @@ export interface CardStageFacadeHostFrameState {
   toastr: { total: number; info: number; success: number; warning: number; error: number; show: number };
 }
 
-/** Fixed counters only: request ids, prompts, messages, replies and host error text are never retained. */
+export type CardStageFacadeGenerationValueKind = 'undefined' | 'string' | 'number' | 'boolean' | 'object' | 'array' | 'function' | 'other';
+
+export interface CardStageFacadeGenerationRejectionKey {
+  name: string;
+  kind: CardStageFacadeGenerationValueKind;
+}
+
+/** Rejected argument shape only: bounded safe key names and value kinds, never values or nested contents. */
+export interface CardStageFacadeGenerationRejection {
+  reason: string;
+  keys: CardStageFacadeGenerationRejectionKey[];
+  count: number;
+}
+
+/** Fixed counters and rejected-shape codes only: request ids, prompts, messages, replies and host error text are never retained. */
 export interface CardStageFacadeGenerationDiagnostics {
   granted: boolean;
   grantsReceived: number;
@@ -221,6 +236,7 @@ export interface CardStageFacadeGenerationDiagnostics {
   maxOutputChars: number | null;
   timeoutMs: number | null;
   requestBudgetRemaining: number;
+  generateRawRejections: CardStageFacadeGenerationRejection[];
 }
 
 export interface CardStageFacadeHostDiagnostics {
@@ -1692,10 +1708,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var GENERATION_GRANT_KEYS = ['type', 'nonce', 'enabled', 'maxOutputChars', 'timeoutMs'];
   var GENERATION_OK_KEYS = ['type', 'nonce', 'id', 'status', 'text'];
   var GENERATION_FAILURE_KEYS = ['type', 'nonce', 'id', 'status', 'message'];
+  var GENERATION_REJECTION_MAX_RECORDS = ${CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS.records};
+  var GENERATION_REJECTION_MAX_KEYS = ${CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS.keys};
+  var GENERATION_REJECTION_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+  var GENERATION_REJECTION_REASON_RE = /^(?:argumentCount|invalidArguments|notRecord|nonPlainRecord|unreadable|circular|tooManyKeys|symbolKey|forbiddenKey|unsupportedKeyName(?::[A-Za-z_$][A-Za-z0-9_$]{0,63})?|accessorProperty(?::[A-Za-z_$][A-Za-z0-9_$]{0,63})?|missingInput|conflictingInput|invalidValue:(?:prompt|messages|temperature|top_p|max_tokens|stop|content)|invalidMessageFields|invalidMessageRole|inputTooLarge)$/;
+  var GENERATION_REJECTION_EXCLUDED = ['token', 'secret', 'password', 'cookie', 'auth', 'header', 'key', 'url'];
   var generationGrant = null;
   var generationPending = new Map();
   var generationIssued = 0;
   var generationIdCounter = 0;
+  var generationRejections = [];
+  var generationReadReason = 'invalidArguments';
   var generationStats = {
     grantsReceived: 0, grantsRejected: 0, revocations: 0, requests: 0, succeeded: 0, rejected: 0,
     invalidArguments: 0, limitRejected: 0, hostErrors: 0, cancelled: 0, timedOut: 0, budgetExceeded: 0,
@@ -1720,6 +1743,118 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   }
   TavernHelperGenerationError.prototype = Object.create(Error.prototype);
   TavernHelperGenerationError.prototype.constructor = TavernHelperGenerationError;
+  function generationKeyNameIsSensitive(name) {
+    var lower = name.toLowerCase();
+    for (var i = 0; i < GENERATION_REJECTION_EXCLUDED.length; i += 1) {
+      if (lower.indexOf(GENERATION_REJECTION_EXCLUDED[i]) >= 0) return true;
+    }
+    return false;
+  }
+  function generationDiagnosticName(name) {
+    if (typeof name !== 'string' || !GENERATION_REJECTION_NAME_RE.test(name)) return null;
+    return generationKeyNameIsSensitive(name) ? null : name;
+  }
+  function generationDiagnosticKind(value) {
+    if (value === undefined) return 'undefined';
+    var kind = typeof value;
+    if (kind === 'string' || kind === 'number' || kind === 'boolean' || kind === 'function') return kind;
+    if (kind !== 'object') return 'other';
+    if (value === null) return 'object';
+    try { return Array.isArray(value) ? 'array' : 'object'; } catch (ignored) { return 'other'; }
+  }
+  // Only own enumerable names and descriptors are inspected; getters and value contents are never read.
+  function readGenerationRejectionShape(raw) {
+    var shape = { keys: [], count: 0 };
+    try {
+      if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) return shape;
+      var names = Object.keys(raw);
+      shape.count = Math.min(names.length, MAX_COUNTER);
+      var limit = Math.min(names.length, GENERATION_REJECTION_MAX_KEYS);
+      for (var i = 0; i < limit; i += 1) {
+        var name = generationDiagnosticName(names[i]);
+        if (name === null) continue;
+        var kind = 'other';
+        try {
+          var descriptor = Object.getOwnPropertyDescriptor(raw, name);
+          if (descriptor && descriptor.enumerable === true && 'value' in descriptor) kind = generationDiagnosticKind(descriptor.value);
+        } catch (ignored) {}
+        shape.keys.push({ name: name, kind: kind });
+      }
+    } catch (ignored) {}
+    return shape;
+  }
+  function recordGenerationRejection(reason, raw) {
+    try {
+      if (generationRejections.length >= GENERATION_REJECTION_MAX_RECORDS) return;
+      if (typeof reason !== 'string' || !GENERATION_REJECTION_REASON_RE.test(reason)) reason = 'invalidArguments';
+      var shape = readGenerationRejectionShape(raw);
+      generationRejections.push({ reason: reason, keys: shape.keys, count: shape.count });
+    } catch (ignored) {}
+  }
+  function generationHasCycle(raw) {
+    var budget = 128;
+    function visit(value, ancestors, depth) {
+      if (budget <= 0 || depth > 12 || value === null || typeof value !== 'object') return false;
+      for (var a = 0; a < ancestors.length; a += 1) { if (ancestors[a] === value) return true; }
+      ancestors.push(value);
+      try {
+        var names = Object.getOwnPropertyNames(value);
+        for (var i = 0; i < names.length && budget > 0; i += 1) {
+          var descriptor = null;
+          try { descriptor = Object.getOwnPropertyDescriptor(value, names[i]); } catch (ignored) { continue; }
+          if (!descriptor || !('value' in descriptor)) continue;
+          var child = descriptor.value;
+          if (child === null || typeof child !== 'object') continue;
+          budget -= 1;
+          if (visit(child, ancestors, depth + 1)) return true;
+        }
+      } catch (ignored) {}
+      ancestors.pop();
+      return false;
+    }
+    try { return visit(raw, [], 0); } catch (ignored) { return false; }
+  }
+  // Failure-only classifier; diagnostics never decide validation or access property values.
+  function generationRecordFailure(raw, allowed) {
+    if (raw === null || typeof raw !== 'object' || Array.isArray(raw)) return 'notRecord';
+    try {
+      var proto = Object.getPrototypeOf(raw);
+      if (proto !== Object.prototype && proto !== null) return 'nonPlainRecord';
+    } catch (ignored) { return 'unreadable'; }
+    var names;
+    var enumerable;
+    try {
+      if (Object.getOwnPropertySymbols(raw).length !== 0) return 'symbolKey';
+      names = Object.getOwnPropertyNames(raw);
+      enumerable = Object.keys(raw);
+    } catch (ignored) { return 'unreadable'; }
+    if (enumerable.length > GENERATION_REJECTION_MAX_KEYS) return 'tooManyKeys';
+    if (generationHasCycle(raw)) return 'circular';
+    var unknownSafe = null;
+    var unknownUnsafe = false;
+    var unknownSensitive = false;
+    var accessorName = null;
+    var accessorSafe = false;
+    for (var i = 0; i < names.length; i += 1) {
+      var descriptor;
+      try { descriptor = Object.getOwnPropertyDescriptor(raw, names[i]); } catch (ignored) { return 'unreadable'; }
+      if (!descriptor) return 'unreadable';
+      if (!('value' in descriptor)) {
+        if (accessorName === null) { accessorName = names[i]; accessorSafe = generationDiagnosticName(names[i]) !== null; }
+        continue;
+      }
+      if (allowed.indexOf(names[i]) >= 0) continue;
+      var safeName = generationDiagnosticName(names[i]);
+      if (safeName !== null) { if (unknownSafe === null) unknownSafe = safeName; }
+      else if (generationKeyNameIsSensitive(names[i])) unknownSensitive = true;
+      else unknownUnsafe = true;
+    }
+    if (accessorName !== null) return accessorSafe ? 'accessorProperty:' + accessorName : 'accessorProperty';
+    if (unknownSafe !== null) return 'unsupportedKeyName:' + unknownSafe;
+    if (unknownSensitive) return 'forbiddenKey';
+    if (unknownUnsafe) return 'unsupportedKeyName';
+    return null;
+  }
   function generationDiagnostics() {
     var grant = generationGrant;
     return {
@@ -1743,7 +1878,10 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       maxRequestsPerGrant: GENERATION_MAX_REQUESTS,
       maxOutputChars: grant === null ? null : grant.maxOutputChars,
       timeoutMs: grant === null ? null : grant.timeoutMs,
-      requestBudgetRemaining: grant === null ? 0 : Math.max(0, GENERATION_MAX_REQUESTS - generationIssued)
+      requestBudgetRemaining: grant === null ? 0 : Math.max(0, GENERATION_MAX_REQUESTS - generationIssued),
+      generateRawRejections: generationRejections.map(function (entry) {
+        return { reason: entry.reason, keys: entry.keys.map(function (key) { return { name: key.name, kind: key.kind }; }), count: entry.count };
+      })
     };
   }
   function isPlainGenerationRecord(value) {
@@ -1780,31 +1918,42 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     } catch (ignored) { return null; }
     return value;
   }
+  function generationReadFailure(reason) {
+    generationReadReason = typeof reason === 'string' && GENERATION_REJECTION_REASON_RE.test(reason) ? reason : 'invalidArguments';
+    return null;
+  }
   // Copies only primitive values into fresh plain objects. Unknown keys (including API keys or base URLs),
   // accessors, wrong prototypes, symbols, holes and cyclic structures are rejected before any postMessage.
   function readGenerationOptions(raw) {
-    if (!hasOnlyGenerationDataKeys(raw, GENERATION_OPTION_KEYS)) return null;
+    generationReadReason = 'invalidArguments';
+    if (!hasOnlyGenerationDataKeys(raw, GENERATION_OPTION_KEYS)) {
+      var topFailure = generationRecordFailure(raw, GENERATION_OPTION_KEYS);
+      return generationReadFailure(topFailure === null ? 'invalidArguments' : topFailure);
+    }
     var payload = {};
     var totalBytes = 0;
     var hasPrompt = Object.prototype.hasOwnProperty.call(raw, 'prompt');
     var hasMessages = Object.prototype.hasOwnProperty.call(raw, 'messages');
-    if (!hasPrompt && !hasMessages) return null;
-    if (hasPrompt && hasMessages) return null;
+    if (!hasPrompt && !hasMessages) return generationReadFailure('missingInput');
+    if (hasPrompt && hasMessages) return generationReadFailure('conflictingInput');
     if (hasPrompt) {
-      if (typeof raw.prompt !== 'string') return null;
+      if (typeof raw.prompt !== 'string') return generationReadFailure('invalidValue:prompt');
       totalBytes += utf8ByteLength(raw.prompt);
       payload.prompt = raw.prompt;
     }
     if (hasMessages) {
       var rawMessages = readGenerationArray(raw.messages, GENERATION_MAX_MESSAGES);
-      if (rawMessages === null || rawMessages.length === 0) return null;
+      if (rawMessages === null || rawMessages.length === 0) return generationReadFailure('invalidValue:messages');
       var messages = [];
       for (var m = 0; m < rawMessages.length; m += 1) {
         var item = rawMessages[m];
-        if (!hasOnlyGenerationDataKeys(item, GENERATION_MESSAGE_KEYS)) return null;
-        if (!Object.prototype.hasOwnProperty.call(item, 'role') || !Object.prototype.hasOwnProperty.call(item, 'content')) return null;
-        if (item.role !== 'user' && item.role !== 'assistant') return null;
-        if (typeof item.content !== 'string') return null;
+        if (!hasOnlyGenerationDataKeys(item, GENERATION_MESSAGE_KEYS)) {
+          var itemFailure = generationRecordFailure(item, GENERATION_MESSAGE_KEYS);
+          return generationReadFailure(itemFailure === null ? 'invalidMessageFields' : itemFailure);
+        }
+        if (!Object.prototype.hasOwnProperty.call(item, 'role') || !Object.prototype.hasOwnProperty.call(item, 'content')) return generationReadFailure('invalidMessageFields');
+        if (item.role !== 'user' && item.role !== 'assistant') return generationReadFailure('invalidMessageRole');
+        if (typeof item.content !== 'string') return generationReadFailure('invalidValue:content');
         totalBytes += utf8ByteLength(item.content);
         messages.push({ role: item.role, content: item.content });
       }
@@ -1812,17 +1961,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     }
     if (Object.prototype.hasOwnProperty.call(raw, 'temperature')) {
       var temperature = raw.temperature;
-      if (typeof temperature !== 'number' || !isFinite(temperature) || temperature < 0 || temperature > 2) return null;
+      if (typeof temperature !== 'number' || !isFinite(temperature) || temperature < 0 || temperature > 2) return generationReadFailure('invalidValue:temperature');
       payload.temperature = temperature;
     }
     if (Object.prototype.hasOwnProperty.call(raw, 'top_p')) {
       var topP = raw.top_p;
-      if (typeof topP !== 'number' || !isFinite(topP) || topP < 0 || topP > 1) return null;
+      if (typeof topP !== 'number' || !isFinite(topP) || topP < 0 || topP > 1) return generationReadFailure('invalidValue:top_p');
       payload.top_p = topP;
     }
     if (Object.prototype.hasOwnProperty.call(raw, 'max_tokens')) {
       var maxTokens = raw.max_tokens;
-      if (!isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 100000) return null;
+      if (!isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 100000) return generationReadFailure('invalidValue:max_tokens');
       payload.max_tokens = maxTokens;
     }
     if (Object.prototype.hasOwnProperty.call(raw, 'stop')) {
@@ -1832,17 +1981,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         payload.stop = stop;
       } else {
         var rawStop = readGenerationArray(stop, GENERATION_MAX_STOP);
-        if (rawStop === null) return null;
+        if (rawStop === null) return generationReadFailure('invalidValue:stop');
         var stops = [];
         for (var s = 0; s < rawStop.length; s += 1) {
-          if (typeof rawStop[s] !== 'string') return null;
+          if (typeof rawStop[s] !== 'string') return generationReadFailure('invalidValue:stop');
           totalBytes += utf8ByteLength(rawStop[s]);
           stops.push(rawStop[s]);
         }
         payload.stop = stops;
       }
     }
-    if (totalBytes > GENERATION_MAX_INPUT_BYTES) return null;
+    if (totalBytes > GENERATION_MAX_INPUT_BYTES) return generationReadFailure('inputTooLarge');
     return { payload: payload };
   }
   function nextGenerationId() {
@@ -1978,10 +2127,15 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         recordHostApiCall(apiName, 'rejected', args);
         return NativePromise.reject(TavernHelperGenerationError(code, status));
       }
+      function rejectInvalidArguments(reason, raw) {
+        recordGenerationRejection(reason, raw);
+        return rejectLocal('ITA_GENERATION_INVALID_ARGUMENTS', 'error', 'invalidArguments');
+      }
       if (generationGrant === null) return createUnavailableApi(apiName).apply(null, args);
-      if (args.length !== 1) return rejectLocal('ITA_GENERATION_INVALID_ARGUMENTS', 'error', 'invalidArguments');
-      var checked = readGenerationOptions(args[0]);
-      if (checked === null) return rejectLocal('ITA_GENERATION_INVALID_ARGUMENTS', 'error', 'invalidArguments');
+      if (args.length !== 1) return rejectInvalidArguments('argumentCount', args.length > 0 ? args[0] : undefined);
+      var rawArgument = args[0];
+      var checked = readGenerationOptions(rawArgument);
+      if (checked === null) return rejectInvalidArguments(generationReadReason, rawArgument);
       if (generationPending.size >= GENERATION_MAX_PENDING || generationIssued >= GENERATION_MAX_REQUESTS) {
         return rejectLocal('ITA_GENERATION_LIMIT_EXCEEDED', 'error', 'limitRejected');
       }
