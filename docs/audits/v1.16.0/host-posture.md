@@ -46,4 +46,3 @@ Applied with automatic systemd rollback guard:
 - Service restarted successfully, NRestarts=0, recent warning journal empty. `/`→302 login, `/login`→200, unauth `/api/plugins`→401, bad native token→401, health `1.16.0 / auth required`. Service uid cannot write backend/main.py or master.key but can read both and write data/plugins and auth.json. Thus DB/key decryption and password change remain functional; plugin install destination under data/plugins remains writable. A destructive plugin UI operation was not performed on production in this change.
 
 Not yet closed in P3-A: public transport is still HTTP :8000; host firewall/SSH/cloud security-group changes require an operator-safe access plan and were not modified. Backup retention/cleanup not performed. A deploy process must now use root/controlled user rather than writing as ubuntu; rollback to old deployment script requires coordinated ownership decision, do not chown production back to777.
-
