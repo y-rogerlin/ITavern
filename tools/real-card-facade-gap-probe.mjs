@@ -92,6 +92,7 @@ const POPUP_LEADING_CLASSES = new Set(['empty', 'html-doctype', 'html-comment', 
 const POPUP_SHAPES = new Set(['valid-json-object', 'valid-json-array', 'invalid-json-candidate', 'html-like', 'code-fenced', 'markdown-like', 'plain-text', 'other-text', 'empty']);
 const POPUP_START_KEYS = ['objectBrace', 'arrayBracket', 'angleBracket', 'htmlLike', 'codeFence', 'heading', 'tablePipe', 'blockquote', 'asciiLetter'];
 const POPUP_KEY_NAME_LIMIT = 64;
+const POPUP_RAW_STAT_KEYS = ['sourceChars', 'scriptTags', 'scriptsExternal', 'scriptsInline', 'scriptInlineChars', 'buttonTags', 'inputTags', 'selectTags', 'textareaTags', 'formTags', 'anchorTags', 'anchorsWithHref', 'anchorsExternal', 'anchorsFragment', 'anchorsOtherHref', 'svgTags', 'imgTags', 'imagesRemote', 'imagesData', 'imagesOtherSrc', 'eventHandlerAttrs', 'styleTags', 'inlineStyleAttrs', 'cssRules', 'cssRuleParseFailures'];
 // Synthetic, argument-free lifecycle notifications after synchronous execution has acknowledged.
 // These are diagnostics only: they carry no model output, chat data or message content.
 const HOST_LIFECYCLE_SCHEDULE = [
@@ -373,6 +374,16 @@ function sanitizePopupHtmlCounts(raw) {
   out.truncated = raw.truncated === true;
   return out;
 }
+function sanitizePopupHtmlRawStats(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const key of POPUP_RAW_STAT_KEYS) {
+    const value = telemetryCount(raw[key]);
+    if (value === null) return null;
+    out[key] = value;
+  }
+  return out;
+}
 function sanitizePopupHtmlDiagnostics(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
   const attempts = telemetryCount(raw.attempts); const htmlRendered = telemetryCount(raw.htmlRendered);
@@ -382,7 +393,9 @@ function sanitizePopupHtmlDiagnostics(raw) {
   if (raw.mode !== 'none' && raw.mode !== 'closed-shadow' && raw.mode !== 'text') return null;
   let last = null;
   if (raw.last !== null && raw.last !== undefined) { last = sanitizePopupHtmlCounts(raw.last); if (last === null) return null; }
-  return { attempts, htmlRendered, textFallbacks, renderErrors, mode: raw.mode, last };
+  let rawStats = null;
+  if (raw.rawStats !== null && raw.rawStats !== undefined) { rawStats = sanitizePopupHtmlRawStats(raw.rawStats); if (rawStats === null) return null; }
+  return { attempts, htmlRendered, textFallbacks, renderErrors, mode: raw.mode, last, rawStats };
 }
 /** Frame telemetry is untrusted input: keep only fixed-shape aggregates and redacted error identifiers. */
 function sanitizeTelemetry(raw, nonce) {
@@ -1194,31 +1207,212 @@ async function runPopupConfirmations(page, frame) {
   evidence.reason = 'max-actions-reached';
   return evidence;
 }
+function cdpAttribute(node, name) {
+  const attrs = Array.isArray(node?.attributes) ? node.attributes : [];
+  for (let i = 0; i + 1 < attrs.length; i += 2) if (attrs[i] === name) return attrs[i + 1];
+  return null;
+}
+function cdpTextLength(node) {
+  let length = 0;
+  for (const child of Array.isArray(node?.children) ? node.children : []) {
+    if (child.nodeType === 3) length += typeof child.nodeValue === 'string' ? child.nodeValue.length : 0;
+    else length += cdpTextLength(child);
+  }
+  return Math.max(0, Math.min(1000000000, length));
+}
+/**
+ * Frame-scoped Chromium DOM pierce only. The raw CDP node tree never leaves this function: only
+ * allowlisted tag tokens, safe id/class tokens, lengths, booleans and rounded dimensions survive.
+ */
+async function inspectPopupViaCdp(cdp) {
+  const { root } = await cdp.send('DOM.getDocument', { depth: -1, pierce: true });
+  const dialogs = [];
+  function collectDialogs(node) {
+    if (!node || typeof node !== 'object') return;
+    if (node.nodeType === 1 && String(node.localName || '').toLowerCase() === 'dialog') {
+      const classes = String(cdpAttribute(node, 'class') || '').split(/\s+/).filter(Boolean);
+      if (classes.includes('popup')) dialogs.push(node);
+    }
+    for (const child of Array.isArray(node.children) ? node.children : []) collectDialogs(child);
+    for (const shadow of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) collectDialogs(shadow);
+  }
+  collectDialogs(root);
+  const displayDialogs = dialogs.filter((dialog) => cdpAttribute(dialog, 'data-stage-facade-popup') === 'display');
+  const selected = displayDialogs.at(-1) || null;
+  const empty = { observed: false, popupDialogs: dialogs.length, displayDialogs: displayDialogs.length, buttons: { total: 0, visible: 0, inClosedShadow: 0, visibleNonCloseInClosedShadow: 0, items: [], omittedItems: 0 }, inputs: { total: 0, input: 0, select: 0, textarea: 0, inClosedShadow: 0 }, anchors: { total: 0, inClosedShadow: 0 } };
+  if (selected === null) return { summary: empty, targets: [] };
+  const limits = CARD_STAGE_FACADE_STRUCTURE_LIMITS;
+  const rawButtons = [];
+  const inputs = { total: 0, input: 0, select: 0, textarea: 0, inClosedShadow: 0 };
+  const anchors = { total: 0, inClosedShadow: 0 };
+  function visit(node, closed) {
+    if (!node || typeof node !== 'object') return;
+    if (node.nodeType === 1) {
+      const tag = String(node.localName || '').toLowerCase();
+      if (tag === 'button') rawButtons.push({ node, closed });
+      else if (tag === 'input' || tag === 'select' || tag === 'textarea') { inputs.total += 1; inputs[tag] += 1; if (closed) inputs.inClosedShadow += 1; }
+      else if (tag === 'a') { anchors.total += 1; if (closed) anchors.inClosedShadow += 1; }
+    }
+    for (const child of Array.isArray(node.children) ? node.children : []) visit(child, closed);
+    for (const shadow of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) visit(shadow, closed || shadow.shadowRootType === 'closed');
+  }
+  visit(selected, false);
+  const items = [];
+  const targets = [];
+  for (const entry of rawButtons) {
+    const node = entry.node;
+    const rawId = cdpAttribute(node, 'id');
+    const id = safeStructureToken(rawId) ? rawId : null;
+    const rawClasses = String(cdpAttribute(node, 'class') || '').split(/\s+/).filter(Boolean);
+    const classes = [];
+    let omittedClasses = 0;
+    for (const token of rawClasses) {
+      if (classes.length < limits.classes && safeStructureToken(token)) classes.push(token);
+      else omittedClasses += 1;
+    }
+    let rectWidth = 0; let rectHeight = 0; let localX = null; let localY = null; let visible = false;
+    try {
+      const result = await cdp.send('DOM.getContentQuads', { backendNodeId: node.backendNodeId });
+      const quads = Array.isArray(result.quads) ? result.quads : [];
+      let minX = Infinity; let minY = Infinity; let maxX = -Infinity; let maxY = -Infinity;
+      for (const quad of quads) {
+        if (!Array.isArray(quad) || quad.length < 8 || quad.some((value) => typeof value !== 'number' || !Number.isFinite(value))) continue;
+        for (let p = 0; p < 8; p += 2) { minX = Math.min(minX, quad[p]); maxX = Math.max(maxX, quad[p]); minY = Math.min(minY, quad[p + 1]); maxY = Math.max(maxY, quad[p + 1]); }
+      }
+      if (Number.isFinite(minX) && Number.isFinite(minY) && maxX > minX && maxY > minY) {
+        rectWidth = Math.min(1000000000, Math.max(0, Math.round(maxX - minX)));
+        rectHeight = Math.min(1000000000, Math.max(0, Math.round(maxY - minY)));
+        localX = (minX + maxX) / 2; localY = (minY + maxY) / 2;
+        visible = rectWidth > 0 && rectHeight > 0;
+      }
+    } catch { /* invisible, disconnected or unpainted */ }
+    const isFacadeClose = rawClasses.includes('popup-button-close');
+    const disabled = cdpAttribute(node, 'disabled') !== null || cdpAttribute(node, 'aria-disabled') === 'true';
+    const descriptor = { id, classes, omittedClasses: Math.min(1000000000, omittedClasses), textLength: cdpTextLength(node), inClosedShadow: entry.closed, visible, rectWidth, rectHeight, disabled, isFacadeClose };
+    targets.push({ backendNodeId: node.backendNodeId, descriptor, localX, localY });
+    if (items.length < 32) items.push(descriptor);
+  }
+  const buttonItems = items;
+  const summary = {
+    observed: true, popupDialogs: dialogs.length, displayDialogs: displayDialogs.length,
+    buttons: {
+      total: rawButtons.length, visible: targets.filter((entry) => entry.descriptor.visible).length,
+      inClosedShadow: targets.filter((entry) => entry.descriptor.inClosedShadow).length,
+      visibleNonCloseInClosedShadow: targets.filter((entry) => entry.descriptor.visible && entry.descriptor.inClosedShadow && !entry.descriptor.isFacadeClose).length,
+      items: buttonItems, omittedItems: Math.max(0, rawButtons.length - buttonItems.length),
+    },
+    inputs: { ...inputs, total: Math.min(1000000000, inputs.total), input: Math.min(1000000000, inputs.input), select: Math.min(1000000000, inputs.select), textarea: Math.min(1000000000, inputs.textarea), inClosedShadow: Math.min(1000000000, inputs.inClosedShadow) },
+    anchors: { total: Math.min(1000000000, anchors.total), inClosedShadow: Math.min(1000000000, anchors.inClosedShadow) },
+  };
+  return { summary, targets };
+}
+async function waitForPopupTelemetryBaseline(page, targetMessages, maxWaitMs) {
+  const started = Date.now();
+  let messages = null;
+  while (Date.now() - started <= maxWaitMs) {
+    try {
+      const value = await page.evaluate((key) => { const state = window[key]; return state && typeof state.telemetryCount === 'number' ? state.telemetryCount : null; }, HOST_STATE);
+      if (Number.isInteger(value) && value >= 0 && value <= 1000000) {
+        messages = value;
+        if (messages >= targetMessages) return { messages, waitedMs: Date.now() - started };
+      }
+    } catch { /* transient host state */ }
+    await sleep(10);
+  }
+  return { messages, waitedMs: Date.now() - started };
+}
+/**
+ * HTML DISPLAY only: inspect the closed shadow through a frame-scoped CDP session, then send one
+ * real pointer click at the center of the first visible non-close <button> inside it. Never clicks
+ * anchors, inputs, form controls, outer facade buttons or the close control. No popup text leaves.
+ */
+async function runDisplayPopupButtonAction(page, frame) {
+  const evidence = {
+    enabled: true, attempted: false, succeeded: false, trustedPointer: false, reason: null,
+    method: 'frame-scoped Chromium CDP DOM.getDocument(pierce:true) + Playwright page.mouse.click at pierced button quad center',
+    policy: 'visible HTML DISPLAY only: inspect closed shadow structure; click at most one visible non-close content <button>; never click links, inputs, forms, outer facade controls or close button; safe id/class tokens, character counts, booleans and dimensions only, never popup text',
+    locatorCounts: null, locatorCountErrors: 0, structureBefore: null, target: null, click: null,
+    telemetryBaseline: null, telemetryMessagesBeforeClick: null,
+    observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
+    postClickSamples: [], domDeltaSinceButtonClick: null, domTotalsAtEnd: null, dialogStillOpen: null,
+    structureAfter: null, structureChanged: null,
+  };
+  let cdp = null;
+  try {
+    const frameLocator = page.frameLocator(CLICK_FRAME_SELECTOR);
+    const locatorCounts = {};
+    for (const [name, selector] of [['dialogButtons', 'dialog button'], ['dialogInputs', 'dialog input'], ['dialogSelects', 'dialog select'], ['dialogTextareas', 'dialog textarea']]) {
+      try { locatorCounts[name] = telemetryCount(await frameLocator.locator(selector).count()); } catch { locatorCounts[name] = null; evidence.locatorCountErrors += 1; }
+    }
+    evidence.locatorCounts = locatorCounts;
+    cdp = await page.context().newCDPSession(frame);
+    const before = await inspectPopupViaCdp(cdp);
+    evidence.structureBefore = before.summary;
+    const candidateIndex = before.targets.findIndex((entry) => entry.descriptor.visible && entry.descriptor.inClosedShadow && !entry.descriptor.isFacadeClose);
+    if (candidateIndex < 0) { evidence.reason = 'no-visible-non-close-button-inside-rendered-popup'; return { evidence, cdp, clickedAtEpochMs: null }; }
+    evidence.target = before.targets[candidateIndex].descriptor;
+    const baseline = await waitForPopupTelemetryBaseline(page, 2, 1000);
+    evidence.telemetryBaseline = { targetMessages: 2, observedMessages: baseline.messages, waitedMs: baseline.waitedMs };
+    evidence.telemetryMessagesBeforeClick = baseline.messages;
+    const atClick = await inspectPopupViaCdp(cdp);
+    const candidate = atClick.targets[candidateIndex] || null;
+    if (candidate === null || !candidate.descriptor.visible || !candidate.descriptor.inClosedShadow || candidate.descriptor.isFacadeClose) { evidence.reason = 'target-not-visible-before-click'; return { evidence, cdp, clickedAtEpochMs: null }; }
+    evidence.target = candidate.descriptor;
+    const frameBox = await page.locator(CLICK_FRAME_SELECTOR).boundingBox();
+    if (!frameBox || !Number.isFinite(frameBox.x) || !Number.isFinite(frameBox.y) || candidate.localX === null || candidate.localY === null) { evidence.reason = 'click-geometry-unavailable'; return { evidence, cdp, clickedAtEpochMs: null }; }
+    const pageX = frameBox.x + candidate.localX; const pageY = frameBox.y + candidate.localY;
+    evidence.clickGeometry = { localX: Math.round(candidate.localX), localY: Math.round(candidate.localY), pageX: Math.round(pageX), pageY: Math.round(pageY) };
+    evidence.attempted = true; evidence.trustedPointer = true;
+    const started = Date.now();
+    try {
+      await page.mouse.click(pageX, pageY, { button: 'left' });
+      const clickedAtEpochMs = Date.now();
+      evidence.succeeded = true;
+      evidence.click = { dispatched: true, durationMs: clickedAtEpochMs - started, trustedPointer: true, method: 'Playwright page.mouse.click', button: 'left' };
+      return { evidence, cdp, clickedAtEpochMs };
+    } catch (error) {
+      evidence.reason = 'trusted-pointer-click-failed';
+      evidence.click = { dispatched: false, durationMs: Date.now() - started, trustedPointer: true, error: sanitizeClickError(error) };
+      return { evidence, cdp, clickedAtEpochMs: null };
+    }
+  } catch (error) {
+    evidence.reason = 'closed-shadow-inspection-failed';
+    evidence.error = sanitizeClickError(error);
+    if (cdp) { try { await cdp.detach(); } catch { /* ignore */ } }
+    return { evidence, cdp: null, clickedAtEpochMs: null };
+  }
+}
 /**
  * Visible facade DISPLAY popup trial. Plain-text DISPLAY gets aggregate classification and at most
- * one trusted Escape. A statically rendered HTML dialog is left open and only observed read-only
- * (no Escape, no pointer click): its closed shadow content is reported solely through aggregate
- * renderer telemetry and host-element dimensions. Never returns or logs any popup text.
+ * one trusted Escape. A statically rendered HTML dialog skips Escape, gets one trusted click on a
+ * visible non-close content button when present, and is observed for 2.5s. Closed-shadow details
+ * are returned only through safe aggregates; never returns or logs any popup text.
  */
-async function runDisplayPopupEscapeTrial(frame, preClick, clickedEpochMs) {
+async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs) {
   let before = null;
   try { before = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { before = null; }
   if (before === null || before.observed !== true || before.rendered !== true || before.facadeType !== 'display' || before.unmanagedVisible > 0) return null;
   const htmlMode = before.render.htmlRendered === true && before.render.mode === 'closed-shadow';
   const evidence = {
     enabled: true, attempted: false, maxPresses: htmlMode ? 0 : 1, key: 'Escape', trustedKeyboard: htmlMode ? false : true,
-    inputRoute: htmlMode ? 'none: HTML-rendered dialog is observed read-only and left open' : 'Playwright frame.locator("body").press("Escape")',
-    mode: htmlMode ? 'html-rendered-readonly' : 'text-escape-trial', htmlRendered: htmlMode, skipped: htmlMode, skipReason: htmlMode ? 'html-rendered-static-no-auto-escape' : null,
-    policy: htmlMode ? 'DISPLAY statically rendered as sanitized HTML in a closed shadow root: no Escape, no pointer click, no native dialog; aggregate counts and dimensions only.' : 'DISPLAY plain text only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
+    inputRoute: htmlMode ? 'none: HTML-rendered dialog skips Escape; separate content-button trial below' : 'Playwright frame.locator("body").press("Escape")',
+    mode: htmlMode ? 'html-rendered-button-trial' : 'text-escape-trial', htmlRendered: htmlMode, skipped: htmlMode, skipReason: htmlMode ? 'html-rendered-static-no-auto-escape' : null,
+    policy: htmlMode ? 'DISPLAY sanitized HTML in a closed shadow root: no Escape, no native dialog. One trusted pointer click is attempted only on a visible non-close content button pierced via CDP; no links, inputs, forms, outer controls or close button are clicked. Text is never returned or logged.' : 'DISPLAY plain text only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
     before, classification: null, classificationError: null, press: null, observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
-    samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null,
+    samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null, buttonTrial: null,
   };
   if (!htmlMode) {
     try { evidence.classification = sanitizePopupClassification(await frame.evaluate(classifyDisplayPopupInFrame)); } catch (error) { evidence.classificationError = sanitizeClickError(error); }
   }
   let preEscape = null;
   try { preEscape = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { preEscape = null; }
-  const pressStartedEpochMs = Date.now();
+  let buttonRuntime = null;
+  let pressStartedEpochMs = Date.now();
+  if (htmlMode) {
+    buttonRuntime = await runDisplayPopupButtonAction(page, frame);
+    evidence.buttonTrial = buttonRuntime.evidence;
+    if (buttonRuntime.clickedAtEpochMs !== null) pressStartedEpochMs = buttonRuntime.clickedAtEpochMs;
+  }
   evidence.pressRelativeToClickMs = pressStartedEpochMs - clickedEpochMs;
   if (!htmlMode) {
     evidence.attempted = true;
@@ -1251,6 +1445,30 @@ async function runDisplayPopupEscapeTrial(frame, preClick, clickedEpochMs) {
   evidence.observedAfterPressMs = Date.now() - pressStartedEpochMs;
   evidence.observedAfterTrialMs = evidence.observedAfterPressMs;
   if (htmlMode) evidence.htmlDialogStayedOpen = last !== null && last.popup !== null && last.popup.observed === true && last.popup.open === true && last.popup.rendered === true;
+  if (buttonRuntime !== null) {
+    if (buttonRuntime.clickedAtEpochMs !== null) evidence.popupButtonClickedAtEpochMs = buttonRuntime.clickedAtEpochMs;
+    const trial = evidence.buttonTrial;
+    trial.postClickSamples = evidence.samples.map((sample) => ({
+      requestedOffsetMs: sample.requestedOffsetMs, actualOffsetMs: sample.actualOffsetMs, observed: sample.observed, totals: sample.totals ?? null,
+      popupObserved: sample.popup?.observed ?? null, popupOpen: sample.popup?.observed === true ? sample.popup.open : null, popupRendered: sample.popup?.observed === true ? sample.popup.rendered : null,
+      popupRectWidth: sample.popup?.observed === true ? sample.popup.rectWidth : null, popupRectHeight: sample.popup?.observed === true ? sample.popup.rectHeight : null,
+      contentLength: sample.popup?.observed === true ? sample.popup.contentLength : null, contentChildElements: sample.popup?.observed === true ? sample.popup.contentChildElements : null,
+    }));
+    trial.domDeltaSinceButtonClick = preEscape === null || finalSnapshot === null ? null : summarizeStageDelta(preEscape, finalSnapshot);
+    trial.domTotalsAtEnd = last?.totals ?? null;
+    trial.dialogStillOpen = evidence.htmlDialogStayedOpen;
+    trial.observedForMs = evidence.observedAfterPressMs;
+    if (buttonRuntime.cdp) {
+      try {
+        const after = await inspectPopupViaCdp(buttonRuntime.cdp);
+        trial.structureAfter = after.summary;
+        trial.structureChanged = JSON.stringify(after.summary) !== JSON.stringify(trial.structureBefore);
+      } catch (error) {
+        trial.structureAfter = null; trial.structureChanged = null; trial.structureInspectionError = sanitizeClickError(error);
+      }
+      try { await buttonRuntime.cdp.detach(); } catch { /* already detached */ }
+    }
+  }
   return evidence;
 }
 async function runStageClick(page, stateKey) {
@@ -1321,7 +1539,7 @@ async function runStageClick(page, stateKey) {
     } else {
       out.popupConfirmations = { enabled: false, observed: false, reason: 'disabled-by-env', actions: [], actionCount: 0, confirmClicks: 0, cancelClicks: 0 };
     }
-    if (out.click.attempted && out.click.succeeded) out.displayPopupEscape = await runDisplayPopupEscapeTrial(frame, preClick, clickedEpochMs);
+    if (out.click.attempted && out.click.succeeded) out.displayPopupEscape = await runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs);
     let lastSnapshot = null;
     for (const offset of CLICK_SAMPLE_OFFSETS_MS) {
       const remaining = clickedEpochMs + offset - Date.now();
@@ -1544,7 +1762,7 @@ const report = {
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
   config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)', 'frame-local SillyTavern popup modal with frozen POPUP_TYPE/POPUP_RESULT, callGenericPopup and string this_chid (no native alert/confirm, no host writes)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
-  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, displayPopupEscapeTrial: { enabled: true, key: 'Escape', input: 'plain-text DISPLAY only: single trusted Playwright keyboard press on the frame body; HTML-rendered DISPLAY: none (observed read-only, left open)', observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS, policy: 'visible facade DISPLAY only; static HTML dialogs get renderer aggregate counts, host dimensions and a closed-shadow mode flag, never text; plain-text dialogs get aggregate counts, booleans and allowlisted JSON key names only; no pointer clicks or retry; final facade telemetry straddles the trial and is not causally attributed' }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
+  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, displayPopupEscapeTrial: { enabled: true, key: 'Escape', input: 'plain-text DISPLAY only: single trusted Playwright keyboard press on the frame body; HTML-rendered DISPLAY: no Escape', observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS, policy: 'visible facade DISPLAY only; static HTML dialogs get renderer rawStats/kept counts, host dimensions and a closed-shadow mode flag, never text; plain-text dialogs get aggregate counts, booleans and allowlisted JSON key names only; no Escape retry; facade telemetry is emitted on a fixed schedule and only approximate relative to interactions' }, popupContentButtonTrial: { enabled: true, target: 'visible facade HTML DISPLAY only: first visible non-close content <button> pierced inside the closed shadow', input: 'one trusted Playwright page.mouse.click at the CDP-pierced button quad center', policy: 'never click links, inputs, forms, outer facade controls or close button; inspect safe id/class tokens, character counts, booleans and dimensions only; never popup text, attributes values, scripts or headers; no retry; observe 2.5s' }, telemetrySource: 'existing final facade sample at ~3000ms after execution, with the button trial waiting for a pre-click telemetry baseline message, plus independent read-only DOM snapshots after click' },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   snapshotLorebook: null,
@@ -1683,6 +1901,12 @@ async function main() {
     try { await route.abort('blockedbyclient'); } catch { /* page closed */ }
   });
   const page = await context.newPage();
+  const browserRequests = [];
+  page.on('request', (request) => {
+    let originClass = 'unparsed';
+    try { originClass = new URL(request.url()).origin === hostOrigin ? 'local-diagnostic-host' : 'external'; } catch { /* keep unparsed */ }
+    browserRequests.push({ epochMs: Date.now(), originClass });
+  });
   page.setDefaultTimeout(15000);
   const dialogs = [];
   page.on('dialog', (dialog) => { dialogs.push(dialog.type()); dialog.dismiss().catch(() => {}); });
@@ -1763,6 +1987,9 @@ async function main() {
   let clickEvidence = null;
   if (clickResult && typeof clickResult === 'object') {
     const clickOffsetMs = typeof clickResult.clickedAtEpochMs === 'number' && typeof clickResult.ackObservedAtEpochMs === 'number' ? clickResult.clickedAtEpochMs - clickResult.ackObservedAtEpochMs : null;
+    const buttonTrial = clickResult.displayPopupEscape?.buttonTrial || null;
+    const popupButtonAtEpochMs = typeof clickResult.displayPopupEscape?.popupButtonClickedAtEpochMs === 'number' ? clickResult.displayPopupEscape.popupButtonClickedAtEpochMs : null;
+    const buttonAfterMenuClickMs = popupButtonAtEpochMs !== null && typeof clickResult.clickedAtEpochMs === 'number' ? popupButtonAtEpochMs - clickResult.clickedAtEpochMs : null;
     const telemetryTimeline = telemetrySnapshots.map((sample) => {
       const approx = clickOffsetMs === null ? null : sample.elapsedMs - clickOffsetMs;
       return {
@@ -1795,7 +2022,7 @@ async function main() {
     if (clickResult.displayPopupEscape) {
       const after = clickResult.telemetryAfterClick;
       clickResult.displayPopupEscape.telemetryAfterClick = {
-        source: 'existing facade telemetry only; its final sample is emitted ~3000ms after execution and may straddle Escape; deltas are approximate and not causally attributed to the key press',
+        source: buttonTrial ? 'existing facade telemetry only; fixed samples at nominal 100/500/1500/3000ms after script finish straddle the popup-button click. The button trial waited until the host had observed >=2 telemetry messages before clicking, so its baseline sequence is pre-click; later sequences are post-click. Times are approximate.' : 'existing facade telemetry only; its final sample is emitted ~3000ms after execution and may straddle Escape; deltas are approximate and not causally attributed to the key press',
         finalSample: after.finalSample === null ? null : { elapsedMs: after.finalSample.elapsedMs, final: after.finalSample.final, approxMsRelativeToClickDispatch: telemetryTimeline.at(-1)?.approxMsRelativeToClickDispatch ?? null, windowErrors: after.finalSample.windowErrors, unhandledRejections: after.finalSample.unhandledRejections, errorEntries: after.finalSample.errorEntries },
         missingReadsFinal: after.missingReadsFinal,
         missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample: after.missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample,
@@ -1804,6 +2031,58 @@ async function main() {
         popupHtml: latestTelemetry?.popupHtml ?? null,
       };
     }
+    if (buttonTrial) {
+      const baselineMessages = Number.isInteger(buttonTrial.telemetryMessagesBeforeClick) ? buttonTrial.telemetryMessagesBeforeClick : null;
+      const baselineTelemetry = baselineMessages === null ? null : telemetrySnapshots.find((sample) => sample.sequence === baselineMessages) || null;
+      const postButtonTelemetry = baselineTelemetry === null ? [] : telemetrySnapshots.filter((sample) => sample.sequence > baselineTelemetry.sequence);
+      const postClickObserved = baselineTelemetry !== null && postButtonTelemetry.length > 0 && latestTelemetry !== undefined && latestTelemetry.sequence > baselineTelemetry.sequence;
+      const approxFromButton = (sample) => {
+        if (clickOffsetMs === null || buttonAfterMenuClickMs === null) return null;
+        return sample.elapsedMs - clickOffsetMs - buttonAfterMenuClickMs;
+      };
+      const buttonHelperDelta = postClickObserved ? summarizeHelperCallsSinceAck(baselineTelemetry.hostFacade, latestTelemetry.hostFacade, latestTelemetry.hostFacade !== undefined && latestTelemetry.hostFacade !== null) : null;
+      const errorDelta = postClickObserved ? {
+        windowErrors: latestTelemetry.errors.windowErrors - baselineTelemetry.errors.windowErrors,
+        unhandledRejections: latestTelemetry.errors.unhandledRejections - baselineTelemetry.errors.unhandledRejections,
+        unrecorded: latestTelemetry.errors.unrecorded - baselineTelemetry.errors.unrecorded,
+      } : null;
+      const eventDelta = postClickObserved && baselineTelemetry.hostFacade && latestTelemetry.hostFacade ? {
+        registrations: latestTelemetry.hostFacade.events.registrations - baselineTelemetry.hostFacade.events.registrations,
+        emits: latestTelemetry.hostFacade.events.emits - baselineTelemetry.hostFacade.events.emits,
+        removals: latestTelemetry.hostFacade.events.removals - baselineTelemetry.hostFacade.events.removals,
+        activeListenersDelta: latestTelemetry.hostFacade.events.activeListeners - baselineTelemetry.hostFacade.events.activeListeners,
+      } : null;
+      buttonTrial.telemetryAfterClick = {
+        source: 'existing facade telemetry only: fixed samples at nominal 100/500/1500/3000ms after script finish. Button trial read telemetryCount immediately before click and waited for >=2 messages when needed; counters at last pre-click sequence are subtracted from the final sample.',
+        buttonClickAfterMenuClickMs: buttonAfterMenuClickMs,
+        baselineMessageCountObservedBeforeClick: baselineMessages,
+        baselineSequence: baselineTelemetry === null ? null : baselineTelemetry.sequence,
+        postButtonSequences: postButtonTelemetry.map((sample) => sample.sequence),
+        postClickObserved,
+        timeline: telemetrySnapshots.map((sample) => ({
+          sequence: sample.sequence, final: sample.final, elapsedMs: sample.elapsedMs,
+          approxMsRelativeToButtonClick: approxFromButton(sample),
+          windowErrors: sample.errors.windowErrors, unhandledRejections: sample.errors.unhandledRejections,
+          apiCalls: sample.hostFacade?.apiCalls.total ?? null, apiSucceeded: sample.hostFacade?.apiCalls.succeeded ?? null, apiRejected: sample.hostFacade?.apiCalls.rejected ?? null, apiThrew: sample.hostFacade?.apiCalls.threw ?? null,
+          eventEmits: sample.hostFacade?.events.emits ?? null, domElements: sample.dom.elementCount, domMutations: sample.dom.mutations,
+        })),
+        helperCallsSinceButtonClick: buttonHelperDelta,
+        errorsSinceButtonClick: errorDelta,
+        finalWindowErrors: latestTelemetry?.errors.windowErrors ?? null,
+        finalUnhandledRejections: latestTelemetry?.errors.unhandledRejections ?? null,
+        finalErrorEntries: latestTelemetry?.errors.entries ?? [],
+        facadeEventsSinceButtonClick: eventDelta,
+        popupHtmlFinal: latestTelemetry?.popupHtml ?? null,
+      };
+      buttonTrial.browserRequests = {
+        totalObserved: browserRequests.length,
+        afterButtonClick: popupButtonAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupButtonAtEpochMs).length,
+        localDiagnosticHostAfterButtonClick: popupButtonAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupButtonAtEpochMs && entry.originClass === 'local-diagnostic-host').length,
+        externalAfterButtonClick: popupButtonAtEpochMs === null ? null : browserRequests.filter((entry) => entry.epochMs >= popupButtonAtEpochMs && entry.originClass === 'external').length,
+        policy: 'browser page request events only, timestamp + local/external class; no URLs, headers or bodies; probe Node backend calls excluded',
+      };
+    }
+    if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupButtonClickedAtEpochMs;
     delete clickResult.ackObservedAtEpochMs;
     delete clickResult.clickedAtEpochMs;
     clickResult.dialogs = { dismissed: dialogs.length, types: dialogs.filter((type) => ['alert', 'confirm', 'prompt', 'beforeunload'].includes(type)).slice(0, 16), policy: 'all dismissed; none approved' };
@@ -1836,6 +2115,9 @@ async function main() {
   report.gates.displayPopupHtmlRendered = clickEvidence?.displayPopupEscape?.htmlRendered === true;
   report.gates.displayPopupHtmlStayedOpen = clickEvidence?.displayPopupEscape?.htmlDialogStayedOpen === true;
   report.gates.displayPopupEscapeSkippedForHtml = clickEvidence?.displayPopupEscape?.skipped === true;
+  report.gates.popupContentButtonAttempted = clickEvidence?.displayPopupEscape?.buttonTrial?.attempted === true;
+  report.gates.popupContentButtonSucceeded = clickEvidence?.displayPopupEscape?.buttonTrial?.succeeded === true;
+  report.gates.popupContentButtonStayedOpen = clickEvidence?.displayPopupEscape?.buttonTrial?.dialogStillOpen === true;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
@@ -1946,6 +2228,26 @@ async function main() {
           console.log('          helperCallsSinceAck: totalDelta=' + escDelta.total + ' succeededDelta=' + escDelta.succeeded + ' rejectedDelta=' + escDelta.rejected + ' threwDelta=' + escDelta.threw + ' calls=' + JSON.stringify(escDelta.calls));
         } else console.log('          helperCallsSinceAck unavailable');
         console.log('          facade popupHtml aggregate (final sample): ' + JSON.stringify(escTelemetry.popupHtml));
+        if (escTelemetry.popupHtml?.rawStats && escTelemetry.popupHtml?.last) {
+          console.log('        popup rawStats (before sanitizer): ' + JSON.stringify(escTelemetry.popupHtml.rawStats));
+          console.log('        popup kept counts (after sanitizer): ' + JSON.stringify(escTelemetry.popupHtml.last));
+        }
+      }
+      const bt = esc.buttonTrial;
+      if (bt) {
+        console.log('        popup content-button trial: attempted=' + bt.attempted + ' succeeded=' + bt.succeeded + ' trustedPointer=' + bt.trustedPointer + ' reason=' + (bt.reason || 'none') + ' method=' + bt.method);
+        console.log('          locatorCounts=' + JSON.stringify(bt.locatorCounts) + ' errors=' + bt.locatorCountErrors + ' (Playwright CSS does not enter closed shadow)');
+        console.log('          structureBefore=' + JSON.stringify(bt.structureBefore));
+        console.log('          target=' + JSON.stringify(bt.target) + ' clickGeometry=' + JSON.stringify(bt.clickGeometry || null) + ' click=' + JSON.stringify(bt.click));
+        console.log('          structureAfter=' + JSON.stringify(bt.structureAfter) + ' structureChanged=' + bt.structureChanged + ' dialogStillOpen=' + bt.dialogStillOpen + ' observedForMs=' + bt.observedForMs);
+        console.log('          domDeltaSinceButtonClick=' + (bt.domDeltaSinceButtonClick ? JSON.stringify({ counts: bt.domDeltaSinceButtonClick.counts, addedRendered: bt.domDeltaSinceButtonClick.addedRenderedTotal, newlyRendered: bt.domDeltaSinceButtonClick.newlyRenderedTotal, removedRendered: bt.domDeltaSinceButtonClick.removedRenderedBeforeTotal }) : 'null'));
+        console.log('          telemetryBaseline=' + JSON.stringify(bt.telemetryBaseline) + ' browserRequests=' + JSON.stringify(bt.browserRequests));
+        const btm = bt.telemetryAfterClick;
+        if (btm) {
+          console.log('          popup-button telemetry: baselineSequence=' + btm.baselineSequence + ' postButtonSequences=' + JSON.stringify(btm.postButtonSequences) + ' postClickObserved=' + btm.postClickObserved + ' approxMs=' + JSON.stringify(btm.timeline.map((sample) => sample.approxMsRelativeToButtonClick)));
+          console.log('            helperCallsSinceButtonClick=' + JSON.stringify(btm.helperCallsSinceButtonClick));
+          console.log('            errorsSinceButtonClick=' + JSON.stringify(btm.errorsSinceButtonClick) + ' finalWindowErrors=' + btm.finalWindowErrors + ' finalUnhandledRejections=' + btm.finalUnhandledRejections + ' eventDelta=' + JSON.stringify(btm.facadeEventsSinceButtonClick));
+        }
       }
     }
     const delta = clickEvidence.telemetryAfterClick?.helperCallsSinceAck;

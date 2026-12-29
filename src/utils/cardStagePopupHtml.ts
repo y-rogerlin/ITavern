@@ -23,6 +23,34 @@ export interface CardStagePopupHtmlCounts {
   truncated: boolean;
 }
 
+export interface CardStagePopupHtmlRawStats {
+  sourceChars: number;
+  scriptTags: number;
+  scriptsExternal: number;
+  scriptsInline: number;
+  scriptInlineChars: number;
+  buttonTags: number;
+  inputTags: number;
+  selectTags: number;
+  textareaTags: number;
+  formTags: number;
+  anchorTags: number;
+  anchorsWithHref: number;
+  anchorsExternal: number;
+  anchorsFragment: number;
+  anchorsOtherHref: number;
+  svgTags: number;
+  imgTags: number;
+  imagesRemote: number;
+  imagesData: number;
+  imagesOtherSrc: number;
+  eventHandlerAttrs: number;
+  styleTags: number;
+  inlineStyleAttrs: number;
+  cssRules: number;
+  cssRuleParseFailures: number;
+}
+
 export interface CardStagePopupHtmlDiagnostics {
   attempts: number;
   htmlRendered: number;
@@ -30,12 +58,14 @@ export interface CardStagePopupHtmlDiagnostics {
   renderErrors: number;
   mode: 'none' | 'closed-shadow' | 'text';
   last: CardStagePopupHtmlCounts | null;
+  rawStats: CardStagePopupHtmlRawStats | null;
 }
 
 export interface CardStagePopupHtmlRenderResult {
   rendered: boolean;
   mode: 'closed-shadow' | 'text';
   counts?: CardStagePopupHtmlCounts;
+  rawStats?: CardStagePopupHtmlRawStats;
 }
 
 export interface CardStagePopupHtmlRuntimeApi {
@@ -49,7 +79,7 @@ export const CARD_STAGE_POPUP_HTML_MODE = 'closed-shadow';
 
 export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
   type A = any;
-  var html = { attempts: 0, htmlRendered: 0, textFallbacks: 0, renderErrors: 0, mode: 'none' as 'none' | 'closed-shadow' | 'text', last: null as CardStagePopupHtmlCounts | null };
+  var html = { attempts: 0, htmlRendered: 0, textFallbacks: 0, renderErrors: 0, mode: 'none' as 'none' | 'closed-shadow' | 'text', last: null as CardStagePopupHtmlCounts | null, rawStats: null as CardStagePopupHtmlRawStats | null };
 
   function count(value: A): number {
     var number = Number(value);
@@ -564,6 +594,86 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
   function newStats(): A {
     return { elements: 0, textChars: 0, styleTags: 0, styles: 0, cssRules: 0, cssRulesDropped: 0, declarationsDropped: 0, inlineStyles: 0, removedElements: 0, removedAttributes: 0, truncated: false, eventAttrs: 0 };
   }
+  /** Pre-sanitize source aggregates only: lengths and counts, never markup, CSS, URLs, script text or attribute values. */
+  function rawSourceStats(raw: string, doc: Document): CardStagePopupHtmlRawStats {
+    var out: CardStagePopupHtmlRawStats = {
+      sourceChars: count(raw.length), scriptTags: 0, scriptsExternal: 0, scriptsInline: 0, scriptInlineChars: 0,
+      buttonTags: 0, inputTags: 0, selectTags: 0, textareaTags: 0, formTags: 0,
+      anchorTags: 0, anchorsWithHref: 0, anchorsExternal: 0, anchorsFragment: 0, anchorsOtherHref: 0,
+      svgTags: 0, imgTags: 0, imagesRemote: 0, imagesData: 0, imagesOtherSrc: 0,
+      eventHandlerAttrs: 0, styleTags: 0, inlineStyleAttrs: 0, cssRules: 0, cssRuleParseFailures: 0
+    };
+    function countStyleRules(cssText: string): A {
+      var rules = 0; var failures = 0;
+      try {
+        var sheet = new CSSStyleSheet();
+        sheet.replaceSync(cssText);
+        function walk(list: A, depth: number): void {
+          if (!list || depth > 32) return;
+          for (var r = 0; r < list.length; r += 1) {
+            var rule = list[r];
+            if (rule.type === 1) rules += 1;
+            var nested = rule.cssRules;
+            if (nested && nested.length) walk(nested, depth + 1);
+          }
+        }
+        walk(sheet.cssRules, 0);
+      } catch (ignored) { failures += 1; }
+      return { rules: count(rules), failures: count(failures) };
+    }
+    var elements = doc.querySelectorAll('*');
+    for (var i = 0; i < elements.length; i += 1) {
+      var element: A = elements[i];
+      var tag = String(element.localName || '').toLowerCase();
+      if (tag === 'script') {
+        out.scriptTags += 1;
+        var scriptSrc = element.getAttribute('src');
+        if (typeof scriptSrc === 'string' && scriptSrc.replace(/^\s+|\s+$/g, '').length > 0) out.scriptsExternal += 1;
+        else { out.scriptsInline += 1; var scriptText = element.textContent; out.scriptInlineChars += typeof scriptText === 'string' ? scriptText.length : 0; }
+      } else if (tag === 'button') out.buttonTags += 1;
+      else if (tag === 'input') out.inputTags += 1;
+      else if (tag === 'select') out.selectTags += 1;
+      else if (tag === 'textarea') out.textareaTags += 1;
+      else if (tag === 'form') out.formTags += 1;
+      else if (tag === 'svg') out.svgTags += 1;
+      else if (tag === 'a') {
+        out.anchorTags += 1;
+        if (element.hasAttribute('href')) {
+          out.anchorsWithHref += 1;
+          var href = String(element.getAttribute('href') || '').replace(/^\s+|\s+$/g, '');
+          if (/^(?:https?:)?\/\//i.test(href)) out.anchorsExternal += 1;
+          else if (href.indexOf('#') === 0) out.anchorsFragment += 1;
+          else out.anchorsOtherHref += 1;
+        }
+      } else if (tag === 'img') {
+        out.imgTags += 1;
+        var src = element.getAttribute('src');
+        src = typeof src === 'string' ? src.replace(/^\s+|\s+$/g, '') : '';
+        if (/^data:/i.test(src)) out.imagesData += 1;
+        else if (/^(?:https?:)?\/\//i.test(src)) out.imagesRemote += 1;
+        else out.imagesOtherSrc += 1;
+      }
+      if (tag === 'style') {
+        out.styleTags += 1;
+        var styleText = element.textContent;
+        var parsedStyle = countStyleRules(typeof styleText === 'string' ? styleText : '');
+        out.cssRules += parsedStyle.rules;
+        out.cssRuleParseFailures += parsedStyle.failures;
+      }
+      var attrs = element.attributes;
+      for (var a = 0; a < attrs.length; a += 1) {
+        var attrName = String(attrs[a].name || '').toLowerCase();
+        if (attrName.indexOf('on') === 0) out.eventHandlerAttrs += 1;
+        if (attrName === 'style') out.inlineStyleAttrs += 1;
+      }
+    }
+    out.sourceChars = count(out.sourceChars); out.scriptTags = count(out.scriptTags); out.scriptsExternal = count(out.scriptsExternal); out.scriptsInline = count(out.scriptsInline); out.scriptInlineChars = count(out.scriptInlineChars);
+    out.buttonTags = count(out.buttonTags); out.inputTags = count(out.inputTags); out.selectTags = count(out.selectTags); out.textareaTags = count(out.textareaTags); out.formTags = count(out.formTags);
+    out.anchorTags = count(out.anchorTags); out.anchorsWithHref = count(out.anchorsWithHref); out.anchorsExternal = count(out.anchorsExternal); out.anchorsFragment = count(out.anchorsFragment); out.anchorsOtherHref = count(out.anchorsOtherHref);
+    out.svgTags = count(out.svgTags); out.imgTags = count(out.imgTags); out.imagesRemote = count(out.imagesRemote); out.imagesData = count(out.imagesData); out.imagesOtherSrc = count(out.imagesOtherSrc);
+    out.eventHandlerAttrs = count(out.eventHandlerAttrs); out.styleTags = count(out.styleTags); out.inlineStyleAttrs = count(out.inlineStyleAttrs); out.cssRules = count(out.cssRules); out.cssRuleParseFailures = count(out.cssRuleParseFailures);
+    return out;
+  }
   function stripControls(value: string): string { return value.replace(/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]/g, ''); }
   function clampText(raw: string, max: number): string { return stripControls(raw).replace(/\r\n?/g, '\n').replace(/^\s+|\s+$/g, '').slice(0, max); }
   function cleanClasses(raw: string, stats: A): string {
@@ -754,6 +864,7 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
     if (raw.length > HTML_LIMITS.htmlChars) return { ok: false, reason: 'too-large' };
     var parser = new DOMParser();
     var doc = parser.parseFromString(raw, 'text/html');
+    var rawStats = rawSourceStats(raw, doc);
     var stats = newStats();
     var styleNodes = doc.querySelectorAll('style');
     var cssParts: string[] = [];
@@ -778,7 +889,7 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
       stats.declarationsDropped += part.declarationsDropped;
       if (part.css) { acceptedCss.push(part.css); stats.styles += 1; }
     }
-    return { ok: true, html: secondPass.html, css: acceptedCss.join('\n'), stats: stats };
+    return { ok: true, html: secondPass.html, css: acceptedCss.join('\n'), stats: stats, rawStats: rawStats };
   }
 
   // ---------------------------------------------------------------------------------------------
@@ -801,6 +912,12 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
       cssRules: count(stats.cssRules), cssRulesDropped: count(stats.cssRulesDropped), declarationsDropped: count(stats.declarationsDropped),
       inlineStyles: count(stats.inlineStyles), removedElements: count(stats.removedElements), removedAttributes: count(stats.removedAttributes), truncated: stats.truncated === true
     };
+  }
+  function copyRawStats(stats: A): CardStagePopupHtmlRawStats {
+    var copy: A = {};
+    var keys = ['sourceChars', 'scriptTags', 'scriptsExternal', 'scriptsInline', 'scriptInlineChars', 'buttonTags', 'inputTags', 'selectTags', 'textareaTags', 'formTags', 'anchorTags', 'anchorsWithHref', 'anchorsExternal', 'anchorsFragment', 'anchorsOtherHref', 'svgTags', 'imgTags', 'imagesRemote', 'imagesData', 'imagesOtherSrc', 'eventHandlerAttrs', 'styleTags', 'inlineStyleAttrs', 'cssRules', 'cssRuleParseFailures'];
+    for (var k = 0; k < keys.length; k += 1) copy[keys[k]] = count(stats ? stats[keys[k]] : 0);
+    return copy as CardStagePopupHtmlRawStats;
   }
   function buildShadow(contentHost: HTMLElement, sanitized: A, template: HTMLTemplateElement): void {
     var doc: A = contentHost.ownerDocument;
@@ -837,10 +954,12 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
       template.innerHTML = sanitized.html;
       buildShadow(contentHost, sanitized, template);
       var counts = copyCounts(sanitized.stats);
+      var rawStats = copyRawStats(sanitized.rawStats);
       html.htmlRendered += 1;
       html.mode = 'closed-shadow';
       html.last = counts;
-      return { rendered: true, mode: 'closed-shadow', counts: counts };
+      html.rawStats = rawStats;
+      return { rendered: true, mode: 'closed-shadow', counts: counts, rawStats: copyRawStats(rawStats) };
     } catch (ignored) {
       html.renderErrors += 1;
       html.textFallbacks += 1;
@@ -857,7 +976,7 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
         inlineStyles: count(html.last.inlineStyles), removedElements: count(html.last.removedElements), removedAttributes: count(html.last.removedAttributes), truncated: html.last.truncated === true
       };
     }
-    return { attempts: count(html.attempts), htmlRendered: count(html.htmlRendered), textFallbacks: count(html.textFallbacks), renderErrors: count(html.renderErrors), mode: html.mode, last: last };
+    return { attempts: count(html.attempts), htmlRendered: count(html.htmlRendered), textFallbacks: count(html.textFallbacks), renderErrors: count(html.renderErrors), mode: html.mode, last: last, rawStats: html.rawStats === null ? null : copyRawStats(html.rawStats) };
   }
 
   return { renderDisplay: renderDisplay, diagnostics: diagnostics };
