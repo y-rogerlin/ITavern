@@ -84,4 +84,3 @@ flowchart LR
 ## 1.0 架构收敛方向（阶段二 RFC）
 
 服务器版下一阶段以 [RFC-001：统一角色卡引擎](<docs/rfc/RFC-001-unified-card-engine.md>) 为设计基线：Card Document/Renderer/Macro/World Info/State 形成纯领域核心，应用层拥有事务、Generation Gateway 与信任策略；任意第三方脚本运行时冻结，不作为服务器版默认交付。该 RFC 为 Proposed，阶段三按安全、数据一致性优先小步实施；现有运行架构仍以本文及阶段一审计为准。
-
