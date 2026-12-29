@@ -84,6 +84,14 @@ const POPUP_CONFIRM_WAIT_MS = Number.isFinite(Number(process.env.FACADE_CONFIRM_
 const POPUP_CONFIRM_DELAY_MS = Number.isFinite(Number(process.env.FACADE_CONFIRM_DELAY_MS)) ? Math.max(0, Math.min(1000, Math.floor(Number(process.env.FACADE_CONFIRM_DELAY_MS)))) : 150;
 const POPUP_FACADE_TYPES = new Set(['text', 'confirm', 'input', 'display', 'unknown']);
 const POPUP_BLOCKED_CATEGORIES = ['credentials', 'permission', 'destructive', 'external', 'model-cost'];
+// A visible facade DISPLAY popup gets one native Escape and a read-only post-key observation.
+const ESCAPE_OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_ESCAPE_OBSERVE_MS)) ? Math.max(0, Math.min(15000, Math.floor(Number(process.env.FACADE_ESCAPE_OBSERVE_MS)))) : 2500;
+const ESCAPE_SAMPLE_OFFSETS_MS = [0, 250, 750, ESCAPE_OBSERVE_MS].filter((value, index, list) => list.indexOf(value) === index).sort((a, b) => a - b);
+const POPUP_CLASSIFIER_KEYWORDS = ['error', 'exception', 'traceback', 'TypeError', 'ReferenceError', 'undefined', 'TavernHelper', 'Mvu', 'AutoCardUpdater', 'ACU', '失败', '错误', '未找到', '初始化', '更新', '帮助', '确认', '设置', '数据库', '脚本'];
+const POPUP_LEADING_CLASSES = new Set(['empty', 'html-doctype', 'html-comment', 'html-tag', 'backtick-fence', 'tilde-fence', 'object-brace', 'array-bracket', 'angle-bracket-other', 'markdown-heading', 'table-pipe', 'blockquote', 'ascii-letter', 'digit', 'sign-or-dot', 'non-ascii-or-other']);
+const POPUP_SHAPES = new Set(['valid-json-object', 'valid-json-array', 'invalid-json-candidate', 'html-like', 'code-fenced', 'markdown-like', 'plain-text', 'other-text', 'empty']);
+const POPUP_START_KEYS = ['objectBrace', 'arrayBracket', 'angleBracket', 'htmlLike', 'codeFence', 'heading', 'tablePipe', 'blockquote', 'asciiLetter'];
+const POPUP_KEY_NAME_LIMIT = 64;
 // Synthetic, argument-free lifecycle notifications after synchronous execution has acknowledged.
 // These are diagnostics only: they carry no model output, chat data or message content.
 const HOST_LIFECYCLE_SCHEDULE = [
@@ -813,6 +821,235 @@ function inspectPopupConfirmInFrame() {
     blockedCategories: blockedCategories
   };
 }
+/**
+ * Runs in the Playwright frame: returns only numeric/boolean aggregates about DISPLAY text.
+ * The text, words, hashes, error messages and non-identifier JSON keys never leave this function.
+ */
+function classifyDisplayPopupInFrame() {
+  function rendered(element) {
+    try {
+      if (!element || element.isConnected !== true) return false;
+      var style = window.getComputedStyle(element);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+      var rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    } catch (ignored) { return false; }
+  }
+  function rawText(element) {
+    try { var value = element && element.textContent; return typeof value === 'string' ? value : ''; } catch (ignored) { return ''; }
+  }
+  var allPopups = Array.prototype.slice.call(document.querySelectorAll('.popup'));
+  var visiblePopups = allPopups.filter(rendered);
+  var dialog = null;
+  for (var i = visiblePopups.length - 1; i >= 0; i -= 1) {
+    if (visiblePopups[i].getAttribute('data-stage-facade-popup') === 'display') { dialog = visiblePopups[i]; break; }
+  }
+  if (!dialog) return { observed: false, popupCount: allPopups.length, visiblePopups: visiblePopups.length };
+  var content = dialog.querySelector('.popup-content');
+  var text = rawText(content !== null ? content : dialog);
+  var trimmed = text.replace(/^\s+|\s+$/g, '');
+  var lines = text.length === 0 ? [] : text.split(/\r\n|\n|\r/);
+  var maxLineLength = 0; var firstNonEmptyIndex = -1;
+  for (var l = 0; l < lines.length; l += 1) {
+    if (lines[l].length > maxLineLength) maxLineLength = lines[l].length;
+    if (firstNonEmptyIndex < 0 && lines[l].replace(/^\s+|\s+$/g, '').length > 0) firstNonEmptyIndex = l;
+  }
+  function leadingClass(value) {
+    var source = String(value || '').replace(/^\s+/, '');
+    if (!source) return 'empty';
+    if (/^<!doctype\b/i.test(source)) return 'html-doctype';
+    if (source.indexOf('<!--') === 0) return 'html-comment';
+    if (/^<\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/>]|$)/.test(source)) return 'html-tag';
+    if (source.indexOf('```') === 0) return 'backtick-fence';
+    if (source.indexOf('~~~') === 0) return 'tilde-fence';
+    if (source.charAt(0) === '{') return 'object-brace';
+    if (source.charAt(0) === '[') return 'array-bracket';
+    if (source.charAt(0) === '<') return 'angle-bracket-other';
+    if (/^#{1,6}(?:[ \t]|$)/.test(source)) return 'markdown-heading';
+    if (source.charAt(0) === '|') return 'table-pipe';
+    if (source.charAt(0) === '>') return 'blockquote';
+    if (/^[A-Za-z]/.test(source)) return 'ascii-letter';
+    if (/^[0-9]/.test(source)) return 'digit';
+    if (/^[+\-.]/.test(source)) return 'sign-or-dot';
+    return 'non-ascii-or-other';
+  }
+  var starts = {
+    objectBrace: trimmed.charAt(0) === '{',
+    arrayBracket: trimmed.charAt(0) === '[',
+    angleBracket: trimmed.charAt(0) === '<',
+    htmlLike: /^(?:<!doctype\b|<!--|<\/?[A-Za-z][A-Za-z0-9:-]*(?:[\s\/>]|$)|<[^<>]{1,200}>)/i.test(trimmed),
+    codeFence: /^(?:`{3,}|~{3,})/.test(trimmed),
+    heading: /^#{1,6}(?:[ \t]|$)/.test(trimmed),
+    tablePipe: trimmed.charAt(0) === '|',
+    blockquote: trimmed.charAt(0) === '>',
+    asciiLetter: /^[A-Za-z]/.test(trimmed),
+  };
+  var json = { attempted: false, valid: false, topLevelType: null, topLevelKeyCount: null, topLevelArrayLength: null, identifierKeyNames: [], identifierKeysOmitted: null, nonIdentifierKeyCount: null };
+  if (starts.objectBrace || starts.arrayBracket) {
+    json.attempted = true;
+    try {
+      var parsed = JSON.parse(trimmed);
+      json.valid = true;
+      if (Array.isArray(parsed)) {
+        json.topLevelType = 'array';
+        json.topLevelArrayLength = Math.min(parsed.length, 1000000000);
+      } else if (parsed !== null && typeof parsed === 'object') {
+        json.topLevelType = 'object';
+        var keys = Object.keys(parsed);
+        var names = []; var allowedTotal = 0; var rejectedTotal = 0;
+        for (var k = 0; k < keys.length; k += 1) {
+          if (/^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(keys[k])) {
+            allowedTotal += 1;
+            if (names.length < 64) names.push(keys[k]);
+          } else rejectedTotal += 1;
+        }
+        json.topLevelKeyCount = Math.min(keys.length, 1000000000);
+        json.identifierKeyNames = names;
+        json.identifierKeysOmitted = Math.min(allowedTotal - names.length, 1000000000);
+        json.nonIdentifierKeyCount = Math.min(rejectedTotal, 1000000000);
+      } else { json.topLevelType = 'other'; }
+    } catch (ignored) { json.valid = false; }
+  }
+  var KEYWORDS = ['error', 'exception', 'traceback', 'TypeError', 'ReferenceError', 'undefined', 'TavernHelper', 'Mvu', 'AutoCardUpdater', 'ACU', '失败', '错误', '未找到', '初始化', '更新', '帮助', '确认', '设置', '数据库', '脚本'];
+  var keywordCounts = {};
+  for (var w = 0; w < KEYWORDS.length; w += 1) {
+    var term = KEYWORDS[w]; var count = 0;
+    if (/^[\x20-\x7e]+$/.test(term)) {
+      var escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      var matches = text.match(new RegExp('\\b' + escaped + '\\b', 'gi'));
+      count = matches ? matches.length : 0;
+    } else {
+      var position = 0;
+      while (true) {
+        var foundAt = text.indexOf(term, position);
+        if (foundAt < 0) break;
+        count += 1; position = foundAt + term.length;
+      }
+    }
+    keywordCounts[term] = Math.min(count, 1000000000);
+  }
+  var headingLines = 0; var fenceMarkerLines = 0; var fencedContentLines = 0; var tableRows = 0; var tableDividerLines = 0;
+  var openCodeBlocks = 0; var closedCodeBlocks = 0; var inFence = false; var fenceChar = ''; var fenceLength = 0;
+  for (var n = 0; n < lines.length; n += 1) {
+    var line = lines[n];
+    var fence = /^\s{0,3}(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      var marker = fence[1]; var char = marker.charAt(0);
+      if (!inFence) {
+        inFence = true; fenceChar = char; fenceLength = marker.length;
+        openCodeBlocks += 1; fenceMarkerLines += 1; continue;
+      }
+      if (char === fenceChar && marker.length >= fenceLength && fence[2].replace(/^\s+|\s+$/g, '').length === 0) {
+        inFence = false; closedCodeBlocks += 1; fenceMarkerLines += 1; continue;
+      }
+    }
+    if (inFence) { fencedContentLines += 1; continue; }
+    if (/^\s{0,3}#{1,6}(?:[ \t]+|$)/.test(line)) headingLines += 1;
+    var short = line.replace(/^\s+|\s+$/g, '');
+    var divider = /^\|?\s*:?-{3,}:?\s*(?:\|\s*:?-{3,}:?\s*)+\|?$/.test(short) || /^\|\s*:?-{3,}:?\s*\|$/.test(short);
+    if (divider) { tableDividerLines += 1; continue; }
+    var pipes = short.split('|').length - 1;
+    if (pipes > 0 && (/^\|.*\|$/.test(short) || (pipes >= 1 && /\s\|\s/.test(line)) || pipes >= 2)) tableRows += 1;
+  }
+  var markdown = {
+    headingLines: Math.min(headingLines, 1000000000), fenceMarkerLines: Math.min(fenceMarkerLines, 1000000000),
+    openCodeBlocks: Math.min(openCodeBlocks, 1000000000), closedCodeBlocks: Math.min(closedCodeBlocks, 1000000000),
+    fencedContentLines: Math.min(fencedContentLines, 1000000000), unclosedCodeBlock: openCodeBlocks > closedCodeBlocks,
+    tableRows: Math.min(tableRows, 1000000000), tableDividerLines: Math.min(tableDividerLines, 1000000000),
+    tableLines: Math.min(tableRows + tableDividerLines, 1000000000),
+  };
+  var leading = leadingClass(trimmed);
+  var shape = 'other-text';
+  if (trimmed.length === 0) shape = 'empty';
+  else if (json.valid) shape = json.topLevelType === 'array' ? 'valid-json-array' : json.topLevelType === 'object' ? 'valid-json-object' : 'other-text';
+  else if (json.attempted) shape = 'invalid-json-candidate';
+  else if (starts.htmlLike) shape = 'html-like';
+  else if (starts.codeFence) shape = 'code-fenced';
+  else if (openCodeBlocks > 0 || headingLines > 0 || tableDividerLines > 0) shape = 'markdown-like';
+  else if (leading === 'ascii-letter' || leading === 'digit' || leading === 'sign-or-dot' || leading === 'table-pipe' || leading === 'blockquote') shape = 'plain-text';
+  var firstNonEmptyLine = null;
+  if (firstNonEmptyIndex >= 0) {
+    var firstText = lines[firstNonEmptyIndex].replace(/^\s+|\s+$/g, '');
+    firstNonEmptyLine = { length: Math.min(lines[firstNonEmptyIndex].length, 1000000000), wordCount: Math.min(firstText.split(/\s+/).length, 1000000000), leadingClass: leadingClass(firstText) };
+  }
+  return {
+    observed: true, textSource: content !== null ? 'popup-content' : 'dialog', textLength: Math.min(text.length, 1000000000),
+    trimmedLength: Math.min(trimmed.length, 1000000000), lineCount: Math.min(lines.length, 1000000000), maxLineLength: Math.min(maxLineLength, 1000000000),
+    shape: shape, leadingClass: leading, starts: starts,
+    firstLine: { length: Math.min(lines.length > 0 ? lines[0].length : 0, 1000000000), nonEmpty: lines.length > 0 && lines[0].replace(/^\s+|\s+$/g, '').length > 0, leadingClass: lines.length > 0 ? leadingClass(lines[0]) : 'empty' },
+    firstNonEmptyLine: firstNonEmptyLine, json: json, markdown: markdown, keywordCounts: keywordCounts,
+  };
+}
+/** Frame classification is untrusted: validate every field and whitelist enum/count/identifier shapes. */
+function sanitizePopupClassification(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.observed !== true) return null;
+  const textLength = telemetryCount(raw.textLength); const trimmedLength = telemetryCount(raw.trimmedLength);
+  const lineCount = telemetryCount(raw.lineCount); const maxLineLength = telemetryCount(raw.maxLineLength);
+  if ([textLength, trimmedLength, lineCount, maxLineLength].includes(null)) return null;
+  if (trimmedLength > textLength || lineCount > textLength + 1 || maxLineLength > textLength) return null;
+  if (typeof raw.shape !== 'string' || !POPUP_SHAPES.has(raw.shape) || typeof raw.leadingClass !== 'string' || !POPUP_LEADING_CLASSES.has(raw.leadingClass)) return null;
+  if (raw.textSource !== 'popup-content' && raw.textSource !== 'dialog') return null;
+  const s = raw.starts && typeof raw.starts === 'object' && !Array.isArray(raw.starts) ? raw.starts : null;
+  const firstLine = raw.firstLine && typeof raw.firstLine === 'object' && !Array.isArray(raw.firstLine) ? raw.firstLine : null;
+  const markdown = raw.markdown && typeof raw.markdown === 'object' && !Array.isArray(raw.markdown) ? raw.markdown : null;
+  const json = raw.json && typeof raw.json === 'object' && !Array.isArray(raw.json) ? raw.json : null;
+  const keywords = raw.keywordCounts && typeof raw.keywordCounts === 'object' && !Array.isArray(raw.keywordCounts) ? raw.keywordCounts : null;
+  if (!s || !firstLine || !markdown || !json || !keywords) return null;
+  const starts = {};
+  for (const key of POPUP_START_KEYS) starts[key] = s[key] === true;
+  if (typeof firstLine.leadingClass !== 'string' || !POPUP_LEADING_CLASSES.has(firstLine.leadingClass) || typeof firstLine.nonEmpty !== 'boolean') return null;
+  const firstLineLength = telemetryCount(firstLine.length);
+  if (firstLineLength === null) return null;
+  let firstNonEmptyLine = null;
+  if (raw.firstNonEmptyLine !== null) {
+    const item = raw.firstNonEmptyLine;
+    if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.leadingClass !== 'string' || !POPUP_LEADING_CLASSES.has(item.leadingClass)) return null;
+    const wordCount = telemetryCount(item.wordCount); const length = telemetryCount(item.length);
+    if (wordCount === null || length === null) return null;
+    firstNonEmptyLine = { wordCount, length, leadingClass: item.leadingClass };
+  }
+  const markdownSafe = { unclosedCodeBlock: markdown.unclosedCodeBlock === true };
+  for (const key of ['headingLines', 'fenceMarkerLines', 'openCodeBlocks', 'closedCodeBlocks', 'fencedContentLines', 'tableRows', 'tableDividerLines', 'tableLines']) {
+    const value = telemetryCount(markdown[key]);
+    if (value === null) return null;
+    markdownSafe[key] = value;
+  }
+  const keywordCounts = {}; let keywordTotal = 0;
+  for (const keyword of POPUP_CLASSIFIER_KEYWORDS) {
+    const value = telemetryCount(keywords[keyword]);
+    if (value === null) return null;
+    keywordCounts[keyword] = value; keywordTotal += value;
+  }
+  if (typeof json.valid !== 'boolean' || typeof json.attempted !== 'boolean' || !Array.isArray(json.identifierKeyNames)) return null;
+  let jsonSafe;
+  if (json.valid === true) {
+    const keys = []; const seen = new Set();
+    const scan = Math.min(json.identifierKeyNames.length, POPUP_KEY_NAME_LIMIT + 16);
+    let rejected = 0;
+    for (let i = 0; i < scan; i += 1) {
+      const name = json.identifierKeyNames[i];
+      if (typeof name === 'string' && IDENT_RE.test(name) && !seen.has(name) && keys.length < POPUP_KEY_NAME_LIMIT) { seen.add(name); keys.push(name); } else rejected += 1;
+    }
+    rejected += Math.max(0, json.identifierKeyNames.length - scan);
+    if (json.topLevelType === 'object') {
+      const keyCount = telemetryCount(json.topLevelKeyCount); const omitted = telemetryCount(json.identifierKeysOmitted); const nonIdentifier = telemetryCount(json.nonIdentifierKeyCount);
+      if (keyCount === null || omitted === null || nonIdentifier === null || keys.length + omitted + nonIdentifier !== keyCount) return null;
+      jsonSafe = { attempted: json.attempted, valid: true, topLevelType: 'object', topLevelKeyCount: keyCount, topLevelArrayLength: null, identifierKeyNames: keys, identifierKeysOmitted: Math.min(1000000000, omitted + rejected), nonIdentifierKeyCount: nonIdentifier };
+    } else if (json.topLevelType === 'array') {
+      const arrayLength = telemetryCount(json.topLevelArrayLength);
+      if (arrayLength === null || json.topLevelKeyCount !== null || json.identifierKeysOmitted !== null || json.nonIdentifierKeyCount !== null) return null;
+      jsonSafe = { attempted: json.attempted, valid: true, topLevelType: 'array', topLevelKeyCount: null, topLevelArrayLength: arrayLength, identifierKeyNames: [], identifierKeysOmitted: 0, nonIdentifierKeyCount: 0 };
+    } else return null;
+  } else {
+    if (json.topLevelType !== null || json.topLevelKeyCount !== null || json.topLevelArrayLength !== null || json.identifierKeyNames.length !== 0 || json.identifierKeysOmitted !== null || json.nonIdentifierKeyCount !== null) return null;
+    jsonSafe = { attempted: json.attempted, valid: false, topLevelType: null, topLevelKeyCount: null, topLevelArrayLength: null, identifierKeyNames: [], identifierKeysOmitted: 0, nonIdentifierKeyCount: 0 };
+  }
+  return {
+    observed: true, textSource: raw.textSource, textLength, trimmedLength, lineCount, maxLineLength, shape: raw.shape, leadingClass: raw.leadingClass, starts,
+    firstLine: { length: firstLineLength, nonEmpty: firstLine.nonEmpty, leadingClass: firstLine.leadingClass }, firstNonEmptyLine,
+    json: jsonSafe, markdown: markdownSafe, keywordCounts, keywordTotal: Math.min(1000000000, keywordTotal),
+  };
+}
 function sanitizePopupInspection(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.observed !== 'boolean') return null;
   const count = (value) => telemetryCount(value) ?? 0;
@@ -898,11 +1135,59 @@ async function runPopupConfirmations(page, frame) {
   evidence.reason = 'max-actions-reached';
   return evidence;
 }
+/**
+ * Classifies a visible facade DISPLAY popup and sends at most one trusted Escape to the frame body.
+ * No pointer clicks, code execution, confirmation, or retry follows; later DOM reads are read-only.
+ */
+async function runDisplayPopupEscapeTrial(frame, preClick, clickedEpochMs) {
+  let before = null;
+  try { before = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { before = null; }
+  if (before === null || before.observed !== true || before.rendered !== true || before.facadeType !== 'display' || before.unmanagedVisible > 0) return null;
+  const evidence = {
+    enabled: true, attempted: false, maxPresses: 1, key: 'Escape', trustedKeyboard: true, inputRoute: 'Playwright frame.locator("body").press("Escape")',
+    policy: 'DISPLAY only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
+    before, classification: null, classificationError: null, press: null, observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
+    samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null,
+  };
+  try { evidence.classification = sanitizePopupClassification(await frame.evaluate(classifyDisplayPopupInFrame)); } catch (error) { evidence.classificationError = sanitizeClickError(error); }
+  let preEscape = null;
+  try { preEscape = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { preEscape = null; }
+  const pressStartedEpochMs = Date.now();
+  evidence.pressRelativeToClickMs = pressStartedEpochMs - clickedEpochMs;
+  evidence.attempted = true;
+  try {
+    await frame.locator('body').press('Escape');
+    evidence.press = { attempted: true, dispatched: true, durationMs: Date.now() - pressStartedEpochMs, error: null };
+  } catch (error) {
+    evidence.press = { attempted: true, dispatched: false, durationMs: Date.now() - pressStartedEpochMs, error: sanitizeClickError(error) };
+  }
+  let finalSnapshot = null;
+  for (const offset of ESCAPE_SAMPLE_OFFSETS_MS) {
+    const remaining = pressStartedEpochMs + offset - Date.now();
+    if (remaining > 0) await sleep(remaining);
+    let popup = null;
+    try { popup = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { popup = null; }
+    let post = null;
+    try { post = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { post = null; }
+    const sample = { requestedOffsetMs: offset, actualOffsetMs: Date.now() - pressStartedEpochMs, popup, observed: post !== null };
+    if (post !== null) { sample.totals = post.totals; finalSnapshot = post; }
+    evidence.samples.push(sample);
+  }
+  const last = evidence.samples.at(-1);
+  if (last && last.popup !== null) evidence.dialogGone = last.popup.observed !== true && last.popup.unmanagedVisible === 0;
+  if (finalSnapshot !== null) {
+    evidence.finalDeltaSincePopupOpen = preEscape === null ? null : summarizeStageDelta(preEscape, finalSnapshot);
+    evidence.finalDeltaSincePreClick = preClick === null ? null : summarizeStageDelta(preClick, finalSnapshot);
+    evidence.finalView = buildStageView(finalSnapshot);
+  }
+  evidence.observedAfterPressMs = Date.now() - pressStartedEpochMs;
+  return evidence;
+}
 async function runStageClick(page, stateKey) {
   const out = {
     enabled: true, mechanism: 'Playwright frame locator locator.click (trusted browser pointer input, not script evaluation)', ackObserved: false,
     config: { primarySelector: CLICK_PRIMARY_SELECTOR, fallbackSelector: CLICK_FALLBACK_SELECTOR, waitForEntryAfterAckMs: CLICK_WAIT_MS, sampleOffsetsAfterClickMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS },
-    click: { attempted: false, succeeded: false }, popupConfirmations: null, samples: [], dialogs: null, loadedTextReturned: false,
+    click: { attempted: false, succeeded: false }, popupConfirmations: null, displayPopupEscape: null, samples: [], dialogs: null, loadedTextReturned: false,
   };
   try {
     const ackDeadline = Date.now() + TIMEOUT_MS + 1500;
@@ -966,6 +1251,7 @@ async function runStageClick(page, stateKey) {
     } else {
       out.popupConfirmations = { enabled: false, observed: false, reason: 'disabled-by-env', actions: [], actionCount: 0, confirmClicks: 0, cancelClicks: 0 };
     }
+    if (out.click.attempted && out.click.succeeded) out.displayPopupEscape = await runDisplayPopupEscapeTrial(frame, preClick, clickedEpochMs);
     let lastSnapshot = null;
     for (const offset of CLICK_SAMPLE_OFFSETS_MS) {
       const remaining = clickedEpochMs + offset - Date.now();
@@ -1188,7 +1474,7 @@ const report = {
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
   config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)', 'frame-local SillyTavern popup modal with frozen POPUP_TYPE/POPUP_RESULT, callGenericPopup and string this_chid (no native alert/confirm, no host writes)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
-  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
+  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, displayPopupEscapeTrial: { enabled: true, key: 'Escape', input: 'single trusted Playwright keyboard press on the frame body', observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS, policy: 'visible facade DISPLAY only; aggregate counts, booleans and allowlisted JSON key names only; never text or hashes; no pointer clicks or retry; final facade telemetry straddles the trial and is not causally attributed' }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   snapshotLorebook: null,
@@ -1343,7 +1629,7 @@ async function main() {
   const clickRun = CLICK_ENABLED ? runStageClick(page, HOST_STATE) : Promise.resolve(null);
   const rawResult = await withTimeout(
     Promise.all([hostRun, clickRun]).then(([hostValue, clickValue]) => { clickResult = clickValue; return hostValue; }),
-    TIMEOUT_MS + OBSERVE_MS + (CLICK_ENABLED ? CLICK_WAIT_MS + CLICK_OBSERVE_MS + 8000 : 0) + 2500,
+    TIMEOUT_MS + OBSERVE_MS + (CLICK_ENABLED ? CLICK_WAIT_MS + CLICK_OBSERVE_MS + ESCAPE_OBSERVE_MS + 8000 : 0) + 2500,
     () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], hostEventsPosted: 0, hostEventsSent: [], hostChatUpdatesPosted: 0, elapsedMs: Date.now() - started }; },
   );
   const wallMs = Date.now() - started;
@@ -1433,6 +1719,17 @@ async function main() {
       missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample: missingReadsFinal.filter((entry) => { const prior = firstReadIndex.get(entry.label + '.' + entry.name); return prior !== undefined && entry.undefinedCount > prior.kinds.undefined; }),
       helperCallsSinceAck: summarizeHelperCallsSinceAck(ackHostFacade, latestTelemetry?.hostFacade || null, latestTelemetry?.hostFacade !== undefined && latestTelemetry?.hostFacade !== null),
     };
+    if (clickResult.displayPopupEscape) {
+      const after = clickResult.telemetryAfterClick;
+      clickResult.displayPopupEscape.telemetryAfterClick = {
+        source: 'existing facade telemetry only; its final sample is emitted ~3000ms after execution and may straddle Escape; deltas are approximate and not causally attributed to the key press',
+        finalSample: after.finalSample === null ? null : { elapsedMs: after.finalSample.elapsedMs, final: after.finalSample.final, approxMsRelativeToClickDispatch: telemetryTimeline.at(-1)?.approxMsRelativeToClickDispatch ?? null, windowErrors: after.finalSample.windowErrors, unhandledRejections: after.finalSample.unhandledRejections, errorEntries: after.finalSample.errorEntries },
+        missingReadsFinal: after.missingReadsFinal,
+        missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample: after.missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample,
+        newReadNamesComparedWithFirstTelemetrySample: after.newReadNamesComparedWithFirstTelemetrySample,
+        helperCallsSinceAck: after.helperCallsSinceAck,
+      };
+    }
     delete clickResult.ackObservedAtEpochMs;
     delete clickResult.clickedAtEpochMs;
     clickResult.dialogs = { dismissed: dialogs.length, types: dialogs.filter((type) => ['alert', 'confirm', 'prompt', 'beforeunload'].includes(type)).slice(0, 16), policy: 'all dismissed; none approved' };
@@ -1528,6 +1825,47 @@ async function main() {
         console.log('        popup#' + action.index + ' decision=' + action.decision + ' reason=' + action.reason + ' executed=' + action.executed + ' | observed=' + inspected.observed + ' type=' + inspected.facadeType + ' tag=' + inspected.tag + ' role=' + (inspected.role ?? 'none') + ' ariaModal=' + inspected.ariaModal + ' open=' + inspected.open + ' rendered=' + inspected.rendered + ' rect=' + inspected.rectWidth + 'x' + inspected.rectHeight + ' contentLength=' + inspected.contentLength + ' contentChildren=' + inspected.contentChildElements + ' inputs=' + inspected.inputs.visible + '/' + inspected.inputs.total + ' blocked=' + JSON.stringify(inspected.blockedCategories));
         if (ok) console.log('          ok present=' + ok.present + ' visible=' + ok.visible + ' result=' + (ok.result ?? 'none') + ' labelLength=' + ok.labelLength + ' labelAllowlisted=' + ok.labelAllowed + ' | cancel present=' + (cancelInfo ? cancelInfo.present : false) + ' visible=' + (cancelInfo ? cancelInfo.visible : false) + ' result=' + (cancelInfo ? (cancelInfo.result ?? 'none') : 'none') + ' labelLength=' + (cancelInfo ? cancelInfo.labelLength : 0));
         if (action.click) console.log('          click: succeeded=' + action.click.succeeded + ' trustedPointer=' + action.click.trustedPointer + ' durationMs=' + action.click.durationMs + (action.click.error ? ' error=' + action.click.error.name + '/' + action.click.error.category : '') + ' | after=' + JSON.stringify(action.after || null));
+      }
+    }
+    const esc = clickEvidence.displayPopupEscape;
+    if (esc) {
+      console.log('      display popup escape trial: attempted=' + esc.attempted + ' dispatched=' + (esc.press?.dispatched === true) + ' trustedKeyboard=' + esc.trustedKeyboard + ' key=' + esc.key + ' maxPresses=' + esc.maxPresses + ' pressRelativeToClickMs=' + esc.pressRelativeToClickMs + ' pressDurationMs=' + (esc.press?.durationMs ?? null) + ' observedAfterPressMs=' + (esc.observedAfterPressMs ?? null) + ' observeMs=' + esc.observeMs + ' dialogGone=' + esc.dialogGone + (esc.press?.error ? ' error=' + esc.press.error.name + '/' + esc.press.error.category : ''));
+      console.log('        popup before Escape: ' + JSON.stringify(esc.before));
+      const cls = esc.classification;
+      if (cls) {
+        console.log('        classification: shape=' + cls.shape + ' textSource=' + cls.textSource + ' chars=' + cls.textLength + ' trimmedChars=' + cls.trimmedLength + ' lines=' + cls.lineCount + ' maxLineChars=' + cls.maxLineLength + ' leading=' + cls.leadingClass);
+        console.log('        firstLine: length=' + cls.firstLine.length + ' leading=' + cls.firstLine.leadingClass + ' nonEmpty=' + cls.firstLine.nonEmpty + ' | firstNonEmptyLine=' + JSON.stringify(cls.firstNonEmptyLine));
+        console.log('        starts: ' + JSON.stringify(cls.starts));
+        console.log('        markdown: ' + JSON.stringify(cls.markdown));
+        console.log('        json: ' + JSON.stringify({ attempted: cls.json.attempted, valid: cls.json.valid, topLevelType: cls.json.topLevelType, topLevelKeyCount: cls.json.topLevelKeyCount, topLevelArrayLength: cls.json.topLevelArrayLength, identifierKeyNames: cls.json.identifierKeyNames, identifierKeysOmitted: cls.json.identifierKeysOmitted, nonIdentifierKeyCount: cls.json.nonIdentifierKeyCount }));
+        console.log('        keyword counts (whole text, boundaries for ASCII, case-insensitive): ' + JSON.stringify(cls.keywordCounts) + ' total=' + cls.keywordTotal);
+      } else console.log('        classification unavailable' + (esc.classificationError ? ': ' + esc.classificationError.name + '/' + esc.classificationError.category : ''));
+      for (const sample of esc.samples) {
+        const popup = sample.popup;
+        console.log('        post-Escape sample requested=' + sample.requestedOffsetMs + 'ms actual=' + sample.actualOffsetMs + 'ms DOM=' + sample.observed + ' totals=' + (sample.totals ? JSON.stringify(sample.totals) : 'none') + ' popup=' + (popup ? ('observed=' + popup.observed + (popup.observed ? ' type=' + popup.facadeType + ' open=' + popup.open + ' rendered=' + popup.rendered + ' rect=' + popup.rectWidth + 'x' + popup.rectHeight + ' contentLength=' + popup.contentLength + ' closePresent=' + popup.close.present + ' closeVisible=' + popup.close.visible + ' unmanagedVisible=' + popup.unmanagedVisible + ' popupCount=' + popup.popupCount : ' unmanagedVisible=' + popup.unmanagedVisible + ' popupCount=' + popup.popupCount)) : 'unavailable'));
+      }
+      const sincePopup = esc.finalDeltaSincePopupOpen;
+      if (sincePopup) {
+        console.log('        DOM vs popup-open baseline at final sample: ' + JSON.stringify(sincePopup.counts) + ' addedRendered=' + sincePopup.addedRenderedTotal + ' addedHidden=' + sincePopup.addedHiddenTotal + ' newlyRendered=' + sincePopup.newlyRenderedTotal + ' newlyHidden=' + sincePopup.newlyHiddenTotal + ' removedRendered=' + sincePopup.removedRenderedBeforeTotal + ' removedTotal=' + sincePopup.counts.removedTotal);
+        for (const entry of sincePopup.newlyRendered) console.log('          newly-rendered-after-Escape: ' + formatClickDescriptor(entry));
+        for (const entry of sincePopup.addedRendered) console.log('          added-rendered-after-Escape: ' + formatClickDescriptor(entry));
+      }
+      const sinceClick = esc.finalDeltaSincePreClick;
+      if (sinceClick) console.log('        DOM net change vs pre-click: ' + JSON.stringify(sinceClick.counts) + ' addedRendered=' + sinceClick.addedRenderedTotal + ' newlyRendered=' + sinceClick.newlyRenderedTotal + ' removedRendered=' + sinceClick.removedRenderedBeforeTotal);
+      const escView = esc.finalView;
+      if (escView) {
+        console.log('        after-Escape known selectors: ' + Object.entries(escView.knownSelectors).map(([label, value]) => label + ' matched=' + value.matched + ' rendered=' + value.rendered).join(' | '));
+        console.log('        after-Escape visible ids (tag/id/classes only): ' + escView.visibleBodyIds.map(formatClickDescriptor).join(' ; '));
+      }
+      const escTelemetry = esc.telemetryAfterClick;
+      if (escTelemetry) {
+        const finalSample = escTelemetry.finalSample;
+        console.log('        existing facade telemetry straddling trial (not causally attributed): finalSample=' + (finalSample ? ('@' + finalSample.elapsedMs + 'ms approxClickOffset=' + finalSample.approxMsRelativeToClickDispatch + 'ms final=' + finalSample.final + ' windowErrors=' + finalSample.windowErrors + ' unhandledRejections=' + finalSample.unhandledRejections + ' errorEntries=' + JSON.stringify(finalSample.errorEntries)) : 'none'));
+        console.log('          missingReadsFinal=' + JSON.stringify(escTelemetry.missingReadsFinal) + ' | newlyMissingVsFirst=' + JSON.stringify(escTelemetry.missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample) + ' | newReadNames=' + JSON.stringify(escTelemetry.newReadNamesComparedWithFirstTelemetrySample));
+        const escDelta = escTelemetry.helperCallsSinceAck;
+        if (escDelta) {
+          console.log('          helperCallsSinceAck: totalDelta=' + escDelta.total + ' succeededDelta=' + escDelta.succeeded + ' rejectedDelta=' + escDelta.rejected + ' threwDelta=' + escDelta.threw + ' calls=' + JSON.stringify(escDelta.calls));
+        } else console.log('          helperCallsSinceAck unavailable');
       }
     }
     const delta = clickEvidence.telemetryAfterClick?.helperCallsSinceAck;
