@@ -1,0 +1,37 @@
+# Card compatibility status (v1.8.2)
+
+This matrix records what is wired into the running product. A passing pure module is not counted as a user-facing feature until its runtime path is tested.
+
+| Area | Runtime status | Evidence / remaining gap |
+|---|---|---|
+| Per-card regex trust | **Implemented** | Settings → 功能开关 → 角色卡兼容; default off; explicit confirmation; SHA-256 rule fingerprint; changes/re-import revoke; raw/derived versions separate. |
+| Display regex (AI output) | **Implemented** | Trusted rules only, Worker per-rule timeout, zero-based depth, bounds inclusive; timeout/error falls back to raw with warning. Real card static panel smoke passed. |
+| Prompt regex | **Implemented with limits** | Prompt-only and ordinary rules on outgoing copy; placement 1/2; zero-based depth; display-only skipped. `substituteRegex` and secondary macro expansion in pattern/replacement/trim are NOT implemented. Test-only unsupported flags are skipped and reported. |
+| Regex plain replacement semantics | **Implemented** | Literal replacement strings only; `{{match}}`/$0, captures, named groups, capture trim; JS functions never executed. Bounded replacement cap raised to 262,144 for real full-page templates. |
+| Scoped rich HTML/CSS | **Implemented** | Closed inert Shadow DOM; allowlisted sanitizer; scripts/handlers/SVG/MathML/frames/remote images/fonts/CSS URLs blocked; native controls inert. Not arbitrary CSS/HTML fidelity. |
+| Streaming | **Partial** | Partial stream is never regex-transformed; after completion Worker runs. Real long streaming under trusted rules not fully exercised. |
+| Macro engine | **Implemented with limits** | Bounded eval-free parser; identity fields, persona, conditionals, random/pick/roll, time/date, text controls and chat/global variables. Prompt fields, worldbook and depth prompts use engine. Stored history is not macro-expanded on sends. `pick` hash is stable but not byte-identical to upstream seedrandom. |
+| Macro persistence | **Implemented** | Additive `session_variables`/`global_variables`; ordered set/delete operations persisted atomically after context build; next turn reads; session isolation and raw non-mutation tested. Not an arbitrary scripting VM. |
+| Worldbook persistence + runtime | **Implemented with limits** | Raw entry JSON additive/backfill; advanced engine wired to structured, plain and fallback prompt builds. Unsupported: generation triggers, char/persona/tag filters, `@@activate`, worldbook regex pipeline. |
+| Timed worldbook effects | **Partial** | Per-session sticky/cooldown/delay with reset guards; branches do not inherit timed effects. Not fully upstream-equivalent across every swipe/edit/branch. |
+| `depth_prompt` | **Implemented** | V3 extension prompt/depth/role injected on history copy after macro render; empty prompt injects nothing. |
+| V3 metadata | **Read-only exposed** | `nickname`, bounded `talkativeness`, `groupOnlyGreetings` exposed; group greetings excluded from solo swipes. Group-reply probability behaviour not implemented in classic solo chat. |
+| Embedded scripts / TavernHelper | **Not executed** | Import warns with count/bytes. Arbitrary JS needs a separately consented privileged runtime; deterministic regex does not execute it. Native declarative-action runtime is designed, not implemented. |
+| Real V3 card | **Partial compatibility** | Local validation-only `蛊真人 v3.0` (SHA-256 a2eeefb7…61d2): 11/11 isolated smoke checks. Static welcome page renders ~949×2680 in closed Shadow DOM; prompt-only rules apply at depth; revoke restores raw. ~795KB TavernHelper bundle, inline interaction scripts, remote fonts/icons, clipped layout and inert controls mean it is NOT fully playable. Card content is not redistributed. |
+| Native Android / Windows clients | **Scaffold only** | Debug Compose APK and desktop app image were built in a separate exploratory track; Chaquopy offline backend, Python sidecar packaging, EXE installer and full native UI remain unfinished and are not part of this release. |
+
+## Canonical references
+
+- [Upstream semantics snapshot](SILLYTAVERN-SEMANTICS.md) — pinned to SillyTavern `ee4bd4fd7bca…`.
+- [Native interaction runtime boundary](NATIVE-CARD-RUNTIME.md) — three tiers and security gates.
+- [v1.7.0](../../docs/releases/v1.7.0.md) — trusted regex and rich renderer.
+- [v1.8.0](../../docs/releases/v1.8.0.md) — worldbook runtime, depth prompt, variables.
+- [v1.8.1](../../docs/releases/v1.8.1.md) — honest import review.
+- [v1.8.2](../../docs/releases/v1.8.2.md) — V3 metadata and runtime boundary.
+
+## Compatibility stop conditions
+
+1. No raw third-party JavaScript runs in the host page, app cookie origin, Python process with secrets, or native clients.
+2. Prompt-affecting regex requires explicit per-card trust and fingerprint match.
+3. Script-driven interactions are not called compatible until a real pinned bundle completes documented actions through a separately approved capability layer.
+4. Native clients must pass the same rule/state contract tests before claiming parity.
