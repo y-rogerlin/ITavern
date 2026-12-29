@@ -13,6 +13,32 @@ from backend import card_stage_generation as gen
 _UNSET = object()
 
 
+class _DurableStub:
+    """In-memory stand-in for a durable quota store; records every reserve and settlement attempt."""
+
+    def __init__(self, *, deny_code=None, settle_error=None):
+        self.lock = threading.Lock()
+        self.reserves = []
+        self.settles = []
+        self.settle_attempts = []
+        self.deny_code = deny_code
+        self.settle_error = settle_error
+
+    def reserve(self, context, *, input_chars, max_output_tokens):
+        with self.lock:
+            self.reserves.append((context.character_id, input_chars, max_output_tokens))
+            if self.deny_code is not None:
+                raise gen.GenerationRejected(self.deny_code, "generation quota denied", status=429)
+            return f"durable-{len(self.reserves)}"
+
+    def settle(self, reservation, *, actual_output_tokens):
+        with self.lock:
+            self.settle_attempts.append((reservation, actual_output_tokens))
+            if self.settle_error is not None:
+                raise self.settle_error
+            self.settles.append((reservation, actual_output_tokens))
+
+
 class GenerationGatewayTests(unittest.TestCase):
     def setUp(self):
         self.ledger: list[dict] = []
@@ -408,6 +434,198 @@ class GenerationGatewayTests(unittest.TestCase):
         gateway = gen.GenerationGateway(self._invoke, clock=time.monotonic)
         self.addCleanup(gateway.close)
         self.assertTrue(gateway.generate(gateway.open_lease(self._context()), {"prompt": "ok"}).ok)
+        for durable_budget in ("bad", 42, object(), {"reserve": lambda *a, **k: None}):
+            with self.subTest(durable_budget=type(durable_budget).__name__):
+                with self.assertRaises(TypeError):
+                    gen.GenerationGateway(self._invoke, durable_budget=durable_budget)
+
+    # ---------------- durable quota hook ----------------
+
+    def test_durable_hook_validates_first_then_is_authoritative_beyond_local_limits(self):
+        completions = {"longer": 4, "again!": 6, "z": 3}
+
+        def handler(request, binding, cancel_event):
+            return gen.GenerationResult(
+                text=f"reply-{request.prompt}", finish_reason="stop",
+                usage=gen.GenerationUsage(prompt_tokens=1, completion_tokens=completions[request.prompt], total_tokens=1 + completions[request.prompt]),
+            )
+
+        self.handler = handler
+        durable = _DurableStub()
+        transport = gen.GenerationBudget(
+            max_concurrent=2, max_calls=1, max_input_chars=3, max_output_tokens=5,
+            lease_seconds=5, call_timeout_seconds=2,
+        )
+        gateway = gen.GenerationGateway(
+            self._invoke, on_ledger=self._capture_ledger, default_budget=transport, durable_budget=durable,
+        )
+        self.addCleanup(gateway.close)
+        lease = gateway.open_lease(self._context())
+        self._assert_rejected(lease, {"prompt": "   "}, "empty_prompt", gateway)
+        self.assertEqual((durable.reserves, durable.settles, len(self.requests)), ([], [], 0))
+
+        first = gateway.generate(lease, {"prompt": "longer", "max_tokens": 10})
+        second = gateway.generate(lease, {"prompt": "again!", "max_tokens": 8})
+        third = gateway.generate(lease, {"prompt": "z"})
+        for result in (first, second, third):
+            self.assertTrue(result.ok)
+            self.assertTrue(result.text.startswith("reply-"))
+        # Each call exceeded the in-memory lease allowance (calls/input/output), yet the hook admitted all three.
+        self.assertEqual(durable.reserves, [("character-1", 6, 10), ("character-1", 6, 8), ("character-1", 1, 5)])
+        self.assertEqual(durable.settles, [("durable-1", 4), ("durable-2", 6), ("durable-3", 3)])
+        self.assertEqual([(request.prompt, request.max_tokens) for request in self.requests],
+                         [("longer", 10), ("again!", 8), ("z", 5)])
+        status = gateway.lease_status(lease)
+        self.assertEqual((status.active_calls, status.calls_started), (0, 3))
+        self.assertEqual([(event["event"], event["status"]) for event in self.ledger],
+                         [("rejected", "rejected")] + [("start", "running"), ("success", "ok")] * 3)
+
+    def test_durable_quota_denial_is_sanitized_and_never_invokes_or_settles(self):
+        durable = _DurableStub(deny_code="call_budget_exhausted")
+        gateway = gen.GenerationGateway(self._invoke, on_ledger=self._capture_ledger, durable_budget=durable)
+        self.addCleanup(gateway.close)
+        lease = gateway.open_lease(self._context())
+        with self.assertRaises(gen.GenerationRejected) as caught:
+            gateway.generate(lease, {"prompt": "DENIAL_PROMPT_CANARY_3a1", "max_tokens": 9})
+        self.assertEqual((caught.exception.code, caught.exception.status), ("call_budget_exhausted", 429))
+        self.assertEqual(durable.reserves, [("character-1", len("DENIAL_PROMPT_CANARY_3a1"), 9)])
+        self.assertEqual((durable.settles, self.requests), ([], []))
+        self.assertEqual([(event["event"], event["error"]) for event in self.ledger], [("rejected", "call_budget_exhausted")])
+        self.assertEqual(gateway.lease_status(lease).calls_started, 0)
+        serialized = json.dumps(self.ledger)
+        for forbidden in (lease, "DENIAL_PROMPT_CANARY_3a1", "generation quota denied"):
+            self.assertNotIn(forbidden, serialized)
+
+    def test_durable_hook_retains_full_reservation_for_errors_invalid_replies_and_zero_usage(self):
+        def handler(request, binding, cancel_event):
+            prompt = request.prompt
+            if prompt == "returned-error":
+                return gen.GenerationResult(
+                    status="error", text="SHOULD_NOT_LEAK", finish_reason="stop",
+                    error="RAW_CANARY", usage=gen.GenerationUsage(prompt_tokens=9, completion_tokens=9, total_tokens=18),
+                )
+            if prompt == "raise":
+                raise RuntimeError("RAW_UPSTREAM_EXCEPTION_CANARY")
+            if prompt == "invalid-shape":
+                return {"text": "INVALID_REPLY_CANARY", "usage": gen.GenerationUsage(1, 1, 2)}
+            if prompt == "negative":
+                return gen.GenerationResult(text="NEGATIVE_REPLY_CANARY", usage=gen.GenerationUsage(prompt_tokens=-1, completion_tokens=1))
+            return gen.GenerationResult(
+                text="explicit zero reply", finish_reason="stop",
+                usage=gen.GenerationUsage(prompt_tokens=2, completion_tokens=0, total_tokens=2),
+            )
+
+        self.handler = handler
+        durable = _DurableStub()
+        gateway = gen.GenerationGateway(self._invoke, on_ledger=self._capture_ledger, durable_budget=durable)
+        self.addCleanup(gateway.close)
+        lease = gateway.open_lease(self._context())
+        outputs = [
+            gateway.generate(lease, {"prompt": "returned-error", "max_tokens": 12}),
+            gateway.generate(lease, {"prompt": "raise", "max_tokens": 8}),
+            gateway.generate(lease, {"prompt": "invalid-shape", "max_tokens": 7}),
+            gateway.generate(lease, {"prompt": "negative", "max_tokens": 6}),
+            gateway.generate(lease, {"prompt": "zero", "max_tokens": 5}),
+        ]
+        for index, result in enumerate(outputs[:4]):
+            self.assertFalse(result.ok)
+            self.assertEqual(result.status, "error")
+            self.assertEqual(result.text, "")
+            self.assertEqual(result.usage, gen.GenerationUsage())
+            self.assertEqual(result.error, ["invoker_error", "invoker_error", "invalid_result", "invalid_result"][index])
+        zero = outputs[4]
+        self.assertTrue(zero.ok)
+        self.assertEqual(zero.usage, gen.GenerationUsage(prompt_tokens=2, completion_tokens=0, total_tokens=2))
+        self.assertEqual([reserve[2] for reserve in durable.reserves], [12, 8, 7, 6, 5])
+        # Failures and a success with no positive completion evidence never refund the reservation.
+        self.assertEqual(durable.settles, [("durable-1", 12), ("durable-2", 8), ("durable-3", 7), ("durable-4", 6), ("durable-5", 5)])
+        serialized = json.dumps(self.ledger) + json.dumps([result.as_dict() for result in outputs])
+        for forbidden in ("SHOULD_NOT_LEAK", "RAW_CANARY", "RAW_UPSTREAM_EXCEPTION_CANARY", "INVALID_REPLY_CANARY", "NEGATIVE_REPLY_CANARY"):
+            self.assertNotIn(forbidden, serialized)
+        self.assertEqual([event["event"] for event in self.ledger if event["event"] == "success"], ["success"])
+        self.assertEqual([event["event"] for event in self.ledger if event["event"] == "error"], ["error"] * 4)
+
+    def test_durable_hook_retains_full_reservation_for_timeout_cancellation_and_local_refusal(self):
+        release = threading.Event()
+        started = threading.Event()
+        self.addCleanup(release.set)
+
+        def handler(request, binding, cancel_event):
+            if request.prompt == "timeout":
+                cancel_event.wait(2)
+                return gen.GenerationResult(text="LATE_TIMEOUT_SECRET", usage=gen.GenerationUsage(1, 8, 9))
+            if request.prompt == "cancel":
+                started.set()
+                cancel_event.wait(2)
+                return gen.GenerationResult(text="LATE_CANCEL_SECRET", usage=gen.GenerationUsage(1, 9, 10))
+            if request.prompt == "hold":
+                started.set()
+                if not release.wait(2):
+                    raise RuntimeError("test did not release")
+                return gen.GenerationResult(text="held", finish_reason="stop", usage=gen.GenerationUsage(1, 1, 2))
+            return gen.GenerationResult(text="fast", finish_reason="stop", usage=gen.GenerationUsage(1, 1, 2))
+
+        self.handler = handler
+        durable = _DurableStub()
+        budget = gen.GenerationBudget(max_concurrent=1, max_output_tokens=100, lease_seconds=5, call_timeout_seconds=0.08)
+        gateway = gen.GenerationGateway(self._invoke, on_ledger=self._capture_ledger, default_budget=budget, durable_budget=durable)
+        self.addCleanup(gateway.close)
+        lease = gateway.open_lease(self._context())
+        timed_out = gateway.generate(lease, {"prompt": "timeout", "max_tokens": 11})
+        self.assertEqual((timed_out.status, timed_out.error, timed_out.text), ("timeout", "timeout", ""))
+        self.assertTrue(self._wait_until(lambda: gateway.lease_status(lease).active_calls == 0))
+
+        thread, box = self._start(lease, {"prompt": "cancel", "max_tokens": 13}, gateway)
+        self.assertTrue(started.wait(2))
+        self.assertTrue(gateway.revoke(lease))
+        cancelled = self._join(self, thread, box, "cancelled hook call")
+        self.assertEqual((cancelled.status, cancelled.error, cancelled.text), ("cancelled", "lease_revoked", ""))
+        self.assertTrue(self._wait_until(lambda: gateway.lease_status(lease).active_calls == 0))
+
+        # A local concurrency refusal happens after reservation, so it is settled at the full reserved amount.
+        fresh_lease = gateway.open_lease(self._context())
+        started.clear()
+        holder, holder_box = self._start(fresh_lease, {"prompt": "hold", "max_tokens": 7}, gateway)
+        self.assertTrue(started.wait(2))
+        self._assert_rejected(fresh_lease, {"prompt": "overlap", "max_tokens": 6}, "concurrency_limit", gateway)
+        release.set()
+        held = self._join(self, holder, holder_box, "held hook call")
+        self.assertTrue(held.ok)
+        self.assertEqual(durable.reserves, [
+            ("character-1", 7, 11), ("character-1", 6, 13), ("character-1", 4, 7), ("character-1", 7, 6),
+        ])
+        self.assertEqual(durable.settles, [
+            ("durable-1", 11), ("durable-2", 13), ("durable-4", 6), ("durable-3", 1),
+        ])
+        serialized = json.dumps(self.ledger) + json.dumps([timed_out.as_dict(), cancelled.as_dict(), held.as_dict()])
+        for forbidden in ("LATE_TIMEOUT_SECRET", "LATE_CANCEL_SECRET"):
+            self.assertNotIn(forbidden, serialized)
+
+    def test_durable_settlement_failure_fails_closed_and_logs_no_exception_text(self):
+        self.handler = lambda request, binding, cancel_event: gen.GenerationResult(
+            text="MODEL_TEXT_MUST_NOT_ESCAPE", finish_reason="stop", usage=gen.GenerationUsage(1, 1, 2),
+        )
+        canary = "DURABLE_SETTLE_SECRET_CANARY_44b2"
+        durable = _DurableStub(settle_error=RuntimeError(canary))
+        gateway = gen.GenerationGateway(self._invoke, on_ledger=self._capture_ledger, durable_budget=durable)
+        self.addCleanup(gateway.close)
+        lease = gateway.open_lease(self._context())
+        with self.assertLogs("backend.card_stage_generation", level="WARNING") as captured:
+            result = gateway.generate(lease, {"prompt": "SETTLE_PROMPT_CANARY", "max_tokens": 8})
+        self.assertFalse(result.ok)
+        self.assertEqual((result.status, result.error, result.text, result.finish_reason, result.usage),
+                         ("error", "accounting_error", "", None, gen.GenerationUsage()))
+        self.assertEqual(len(self.requests), 1)
+        self.assertEqual(durable.settle_attempts, [("durable-1", 1)])
+        self.assertEqual(durable.settles, [])
+        self.assertEqual([(event["event"], event["status"], event["error"]) for event in self.ledger],
+                         [("start", "running", ""), ("error", "error", "accounting_error")])
+        self.assertEqual(self.ledger[-1]["outputChars"], 0)
+        logs = "\n".join(captured.output)
+        self.assertIn("RuntimeError", logs)
+        serialized = logs + json.dumps(self.ledger) + json.dumps(result.as_dict())
+        for forbidden in (canary, "MODEL_TEXT_MUST_NOT_ESCAPE", "SETTLE_PROMPT_CANARY"):
+            self.assertNotIn(forbidden, serialized)
 
     def test_successive_calls_succeed_until_the_call_budget_is_exhausted(self):
         self.handler = lambda request, binding, cancel_event: gen.GenerationResult(

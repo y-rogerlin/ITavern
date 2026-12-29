@@ -522,3 +522,111 @@ export async function fetchCardStageSnapshot(leaseToken: string): Promise<CardSt
   if (raw.kind !== 'card-stage.snapshot' || raw.readOnly !== true) throw new ApiError('只读舞台快照响应无效', 0, null, 'invalid_snapshot_response');
   return raw as unknown as CardStageSnapshot;
 }
+
+// ---------- Card Stage generation: explicit saved-chat binding + per-character daily usage ----------
+/** Display-only projection of a saved chat configuration. Never carries credentials, headers, endpoints or params. */
+export interface CardGenerationModelOption {
+  id: string;
+  name: string;
+  model: string;
+  provider: string;
+}
+export interface CardGenerationBinding {
+  configured: boolean;
+  configId: string | null;
+  available: boolean;
+  reason: string | null;
+}
+export interface CardGenerationBindingResult {
+  ok: boolean;
+  changed: boolean;
+  binding: CardGenerationBinding;
+}
+export interface CardGenerationLimits {
+  calls: number;
+  inputChars: number;
+  outputTokens: number;
+}
+export interface CardGenerationUsage {
+  day: string;
+  calls: number;
+  inputChars: number;
+  outputTokens: number;
+  limits: CardGenerationLimits;
+}
+
+function cardGenerationLabel(raw: unknown, limit = 256): string {
+  if (typeof raw !== 'string') return '';
+  const cleaned = raw.replace(/[\u0000-\u001f\u007f]/g, ' ').replace(/\s+/g, ' ').trim();
+  return cleaned.length > limit ? `${cleaned.slice(0, limit - 1)}…` : cleaned;
+}
+function asCardGenerationBinding(raw: unknown): CardGenerationBinding {
+  const data = asRecord(raw);
+  if (typeof data.configured !== 'boolean' || typeof data.available !== 'boolean') {
+    throw new ApiError('生成模型绑定接口返回了无法识别的数据', 0, raw);
+  }
+  const configId = typeof data.configId === 'string' && data.configId ? data.configId : null;
+  const reason = typeof data.reason === 'string' && data.reason ? data.reason : null;
+  return { configured: data.configured, configId, available: data.available, reason };
+}
+function cardGenerationCount(raw: unknown): number | null {
+  return typeof raw === 'number' && Number.isSafeInteger(raw) && raw >= 0 ? raw : null;
+}
+
+/**
+ * Lists only saved, valid chat configurations as a minimal DTO. The default/active config is never consulted here;
+ * the caller must obtain an explicit selection, and the backend validates the id again when binding.
+ */
+export async function fetchCardGenerationModels(): Promise<CardGenerationModelOption[]> {
+  const raw = asRecord(await get<unknown>('/api/configs'));
+  if (!Array.isArray(raw.items)) throw new ApiError('模型配置接口返回了无法识别的数据', 0, raw);
+  const options: CardGenerationModelOption[] = [];
+  const seen = new Set<string>();
+  for (const entry of raw.items) {
+    const item = asRecord(entry);
+    if (item.kind !== 'chat' || item.valid !== true) continue;
+    const id = item.id;
+    if (typeof id !== 'string' || !id.trim() || id.length > 256 || /[\u0000-\u001f\u007f]/.test(id) || seen.has(id)) continue;
+    const resolved = asRecord(item.resolved);
+    const model = cardGenerationLabel(resolved.model) || cardGenerationLabel(item.modelModel);
+    if (!model) continue;
+    const provider = cardGenerationLabel(resolved.providerName) || cardGenerationLabel(item.modelName);
+    options.push({ id, name: cardGenerationLabel(item.name) || model, model, provider });
+    seen.add(id);
+  }
+  return options;
+}
+/** Reads the host's single global binding; the backend remains authoritative for availability. */
+export async function fetchCardGenerationBinding(): Promise<CardGenerationBinding> {
+  const raw = asRecord(await get<unknown>('/api/card-stage/generation-binding'));
+  return asCardGenerationBinding(raw.binding);
+}
+/** Explicitly binds one saved chat config, or clears with null. Sending null never touches script trust. */
+export async function saveCardGenerationBinding(configId: string | null): Promise<CardGenerationBindingResult> {
+  if (configId !== null && (typeof configId !== 'string' || !configId.trim())) throw new ApiError('缺少要绑定的模型配置', 400);
+  const raw = asRecord(await post<unknown>('/api/card-stage/generation-binding', { configId }));
+  if (raw.ok !== true) throw new ApiError('生成模型绑定接口未确认保存', 0, raw);
+  return { ok: true, changed: raw.changed === true, binding: asCardGenerationBinding(raw.binding) };
+}
+/** Today's durable per-character quota and usage in UTC, projected to numeric counters only. */
+export async function fetchCardGenerationUsage(characterId: string): Promise<CardGenerationUsage> {
+  const id = typeof characterId === 'string' ? characterId : '';
+  if (!id.trim()) throw new ApiError('缺少角色 ID', 400);
+  const raw = asRecord(await get<unknown>(`/api/card-stage/generation-usage?characterId=${encodeURIComponent(id)}`));
+  const limits = asRecord(raw.limits);
+  const day = typeof raw.day === 'string' ? raw.day : '';
+  const calls = cardGenerationCount(raw.calls);
+  const inputChars = cardGenerationCount(raw.inputChars);
+  const outputTokens = cardGenerationCount(raw.outputTokens);
+  const limitCalls = cardGenerationCount(limits.calls);
+  const limitInputChars = cardGenerationCount(limits.inputChars);
+  const limitOutputTokens = cardGenerationCount(limits.outputTokens);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day) || calls === null || inputChars === null || outputTokens === null
+    || limitCalls === null || limitInputChars === null || limitOutputTokens === null) {
+    throw new ApiError('生成额度接口返回了无法识别的数据', 0, raw);
+  }
+  return {
+    day, calls, inputChars, outputTokens,
+    limits: { calls: limitCalls, inputChars: limitInputChars, outputTokens: limitOutputTokens },
+  };
+}
