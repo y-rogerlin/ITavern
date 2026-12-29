@@ -68,3 +68,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - Facade prototype wraps only transported code in opaque iframe with shadow `window/parent/top/self/globalThis`, bounded per-frame memory Storage, blocked IndexedDB, local frame document. Synthetic Edge proof 7/7: native parent/storage/cookie remain blocked, host DOM unchanged, eval blocked, wrong nonce ignored.
 - Real local V3 diagnostic advanced from native cross-origin SecurityError to `ReferenceError: $ is not defined` at 7764:3. No jQuery/TavernHelper API/stub or production execution. Facade is compatibility shadowing, not a new security boundary; document.body.ownerDocument.defaultView remains native frame window.
+
+### v1.16.0 follow-up: real jQuery 3.7.1 in facade prototype (not shipped UI)
+
+- Pinned MIT jquery@3.7.1 raw vendor loaded once frame-locally before wrapped scripts; `$`/`jQuery` selectors, events and ready callback work inside opaque stage. Synthetic Edge proof 7/7; production bundle contains no facade bootstrap or vendor markers.
+- One local real-card run: top-level synchronous script completed (`1/1 executed, 0 failed, 93ms`), original hash unchanged. This does NOT prove async timer/event behavior, TavernHelper APIs, UI updates or playability; no runtime execution is mounted.

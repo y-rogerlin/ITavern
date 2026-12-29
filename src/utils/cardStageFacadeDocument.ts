@@ -10,6 +10,10 @@ import {
   type CardStageRuntimeScript,
 } from './cardStageExecutionDocument';
 import type { CardStageSnapshot } from './cardStageDocument';
+import {
+  CARD_STAGE_VENDOR_JQUERY_VERSION,
+  getVendorJquerySource,
+} from './vendorJquery';
 
 export const CARD_STAGE_FACADE_PROTOCOL_VERSION = '1';
 export const CARD_STAGE_FACADE_MARKER = 'facade-experiment';
@@ -40,6 +44,14 @@ export interface CardStageFacadeMemoryStats {
   blockedIndexedDB: true;
 }
 
+export interface CardStageFacadeVendorStats {
+  jquery: {
+    requestedVersion: string;
+    loadedVersion: string | null;
+    loaded: boolean;
+  };
+}
+
 export interface CardStageFacadeResultAck {
   type: typeof CARD_STAGE_FACADE_ACK_TYPE;
   protocolVersion: typeof CARD_STAGE_FACADE_PROTOCOL_VERSION;
@@ -50,6 +62,7 @@ export interface CardStageFacadeResultAck {
   elapsedMs: number;
   probes: CardStageExecutionFrameProbes;
   facade: CardStageFacadeMemoryStats;
+  vendor: CardStageFacadeVendorStats;
 }
 
 function assertNonce(nonce: string): void {
@@ -119,6 +132,9 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var MAX_ERROR_TEXT = 2000;
   var STORAGE_QUOTA_BYTES = 1024 * 1024;
   var STORAGE_KEY_MAX_BYTES = 512;
+  // Pinned vendor text is fixed at build time, never accepted from a packet or card.
+  var JQUERY_VERSION = '${CARD_STAGE_VENDOR_JQUERY_VERSION}';
+  var JQUERY_SOURCE = ${JSON.stringify(getVendorJquerySource())};
 
   function post(message) { if (nativePost) nativePost(message, '*'); }
   function isRecord(value) { return value !== null && typeof value === 'object' && !Array.isArray(value); }
@@ -258,6 +274,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
           if (property === 'indexedDB') return idb;
         }
         var value = Reflect.get(realWindow, property, realWindow);
+        // jQuery is a function object with static APIs; binding it would hide fn/ajax/etc.
+        if (typeof property === 'string' && (property === '$' || property === 'jQuery')) return value;
         if (typeof value === 'function') {
           if (bound.has(property)) return bound.get(property);
           var wrapped = value.bind(realWindow);
@@ -289,18 +307,57 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var facadeWindow = null;
   var facadeDocument = createFacadeDocument(document, function () { return facadeWindow; });
   facadeWindow = createFacadeWindow(nativeWindow, facadeDocument, memoryStorage, memorySessionStorage, blockedIDB);
+  var jqueryRuntime = null;
+  var jqueryLoadedVersion = null;
   // Dynamic classic scripts cannot close over this bootstrap scope, so the wrapper suffix reaches
   // the frame-local facade through one non-enumerable slot on its own native window.
   var FACADE_SLOT = '__itavernCardStageFacadeRuntime';
   Object.defineProperty(nativeWindow, FACADE_SLOT, {
-    value: Object.freeze({ window: facadeWindow, document: facadeDocument, localStorage: memoryStorage, sessionStorage: memorySessionStorage, indexedDB: blockedIDB }),
+    value: Object.freeze({
+      window: facadeWindow, document: facadeDocument, localStorage: memoryStorage, sessionStorage: memorySessionStorage, indexedDB: blockedIDB,
+      get jquery() { return jqueryRuntime; }
+    }),
     enumerable: false,
     configurable: false,
     writable: false
   });
   var r = "globalThis['" + FACADE_SLOT + "']";
-  var FACADE_PREFIX = "(function(window, parent, top, self, globalThis, document, localStorage, sessionStorage, indexedDB){";
-  var FACADE_SUFFIX = "\\n}).call(" + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".document, " + r + ".localStorage, " + r + ".sessionStorage, " + r + ".indexedDB);";
+  var FACADE_PREFIX = "(function(window, parent, top, self, globalThis, document, localStorage, sessionStorage, indexedDB, $, jQuery){";
+  var FACADE_SUFFIX = "\\n}).call(" + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".document, " + r + ".localStorage, " + r + ".sessionStorage, " + r + ".indexedDB, " + r + ".jquery, " + r + ".jquery);";
+
+  // Runs the pinned bundle once on the frame's native window before any wrapped card script.
+  // jQuery only sees frame-local globals; card scripts receive the same real function as $/jQuery.
+  function loadVendorJquery() {
+    jqueryRuntime = null;
+    jqueryLoadedVersion = null;
+    var failure = null;
+    var active = true;
+    function onVendorError(event) {
+      if (active && failure === null) failure = errorDetails(event);
+      if (event && typeof event.preventDefault === 'function') event.preventDefault();
+    }
+    nativeWindow.addEventListener('error', onVendorError, true);
+    var node = null;
+    try {
+      node = nativeWindow.document.createElement('script');
+      node.setAttribute('data-stage-vendor', 'jquery');
+      node.textContent = JQUERY_SOURCE;
+      (nativeWindow.document.head || nativeWindow.document.documentElement || nativeWindow.document.body).appendChild(node);
+    } catch (error) {
+      if (failure === null) failure = errorDetails({ error: error });
+    } finally {
+      active = false;
+      nativeWindow.removeEventListener('error', onVendorError, true);
+      if (node && node.parentNode) node.parentNode.removeChild(node);
+    }
+    var candidate = nativeWindow.jQuery;
+    if (failure === null && typeof candidate === 'function' && candidate.fn && candidate.fn.jquery === JQUERY_VERSION) {
+      jqueryRuntime = candidate;
+      jqueryLoadedVersion = candidate.fn.jquery;
+      return true;
+    }
+    return false;
+  }
 
   function phaseRendered() {
     var stage = nativeWindow.document.getElementById('stage');
@@ -359,6 +416,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var index = 0;
     var startedAt = nativeNow ? nativeNow() : Date.now();
     try { nativeWindow.document.documentElement.setAttribute('data-stage-facade-phase', 'running'); } catch (ignored) {}
+    loadVendorJquery();
     function next() {
       if (index >= received) { finish(); return; }
       var item = scripts[index];
@@ -406,6 +464,13 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
           sessionStorageEntries: sessionBacking.entries(),
           sessionStorageBytes: sessionBacking.bytes(),
           blockedIndexedDB: true
+        },
+        vendor: {
+          jquery: {
+            requestedVersion: JQUERY_VERSION,
+            loadedVersion: jqueryLoadedVersion,
+            loaded: jqueryRuntime !== null && jqueryLoadedVersion === JQUERY_VERSION
+          }
         }
       });
     }

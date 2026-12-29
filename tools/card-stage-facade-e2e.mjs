@@ -6,22 +6,39 @@
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import http from 'node:http';
-import { registerHooks } from 'node:module';
-import { randomBytes } from 'node:crypto';
+import { createRequire, registerHooks } from 'node:module';
+import { randomBytes, createHash } from 'node:crypto';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { chromium } from 'playwright-core';
 
+const require = createRequire(import.meta.url);
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier.endsWith('?raw')) {
+      const raw = specifier.slice(0, -4);
+      const resolved = raw.startsWith('.') ? nextResolve(raw, context) : { url: pathToFileURL(require.resolve(raw)).href };
+      return { url: resolved.url + '?raw', format: 'module', shortCircuit: true };
+    }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.[a-z]+$/.test(specifier)) {
       try { return nextResolve(specifier + '.ts', context); } catch { /* fall through */ }
     }
     return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    if (url.endsWith('?raw')) {
+      const source = fs.readFileSync(fileURLToPath(url.slice(0, -4)), 'utf8');
+      return { format: 'module', source: 'export default ' + JSON.stringify(source) + ';', shortCircuit: true };
+    }
+    return nextLoad(url, context);
   },
 });
 const {
   CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER, CARD_STAGE_FACADE_PACKET_TYPE,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
+const {
+  CARD_STAGE_VENDOR_JQUERY_SHA256, CARD_STAGE_VENDOR_JQUERY_VERSION, getVendorJquerySource,
+} = await import('../src/utils/vendorJquery.ts');
 
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((p) => fs.existsSync(p));
 const SOURCE_MARKER = 'SYNTHETIC_FACADE_PROBE_SOURCE_NOT_A_CARD_SCRIPT';
@@ -104,6 +121,45 @@ const QUOTA_AND_BOUNDARY = [
   `})();`,
 ].join('\n');
 
+const JQUERY_PROBE = [
+  `/* ${SOURCE_MARKER}: pinned real jQuery behaviour inside the opaque facade. */`,
+  `(function () {`,
+  `  var r = window.__facadeJqueryResults = {};`,
+  `  r.dollarType = typeof $;`,
+  `  r.jqueryType = typeof jQuery;`,
+  `  r.sameFactory = $ === jQuery && $ === window.$ && $ === window.jQuery && window.parent.$ === $ && window.top.jQuery === jQuery;`,
+  `  r.version = typeof $.fn === 'object' ? $.fn.jquery : null;`,
+  `  r.realStatics = typeof $.fn.on === 'function' && typeof $.fn.trigger === 'function' && typeof $.extend === 'function' && typeof $.Deferred === 'function' && typeof $.ajax === 'function';`,
+  `  r.deferredWorks = $.Deferred().resolve(7).state() === 'resolved';`,
+  `  try {`,
+  `    var stage = $('#stage');`,
+  `    r.foundStage = stage.length === 1 && stage[0] === document.getElementById('stage') && stage.attr('data-stage-phase') === 'rendered';`,
+  `    r.foundInertContent = $('#stage-messages .message .content').length === 1 && $('#stage-status').length === 1;`,
+  `    var host = document.createElement('div');`,
+  `    host.id = 'synthetic-jquery-probe';`,
+  `    var button = document.createElement('button');`,
+  `    button.id = 'synthetic-jquery-button';`,
+  `    button.type = 'button';`,
+  `    button.textContent = '0';`,
+  `    host.appendChild(button);`,
+  `    stage.append(host);`,
+  `    var handled = 0;`,
+  `    $(button).text('jquery').on('facade-ping', function (event, value) { handled += 1; $(this).attr('data-handled', value).text(value); });`,
+  `    r.textSet = $(button).text() === 'jquery';`,
+  `    $(button).trigger('facade-ping', ['once']);`,
+  `    r.handled = handled;`,
+  `    r.triggeredText = $('#synthetic-jquery-button').text();`,
+  `    r.triggeredAttr = $(button).attr('data-handled');`,
+  `  } catch (error) { r.unexpected = error.name + ':' + error.message; }`,
+  `  r.readyBefore = r.readyFired === true;`,
+  `  $(function () {`,
+  `    window.__facadeJqueryResults.readyFired = true;`,
+  `    window.__facadeJqueryResults.readyVersion = $.fn.jquery;`,
+  `    $('#synthetic-jquery-button').attr('data-ready', 'yes');`,
+  `  });`,
+  `})();`,
+].join('\n');
+
 const ERROR_PROBES = [
   { id: 'facade-ok-1', name: 'SyntheticFacadeOk', source: `window.__facadeErrorOrder = ['ok'];` },
   { id: 'facade-throws', name: 'SyntheticFacadeThrows', source: `window.__facadeErrorOrder.push('throw-entered');\nthrow new Error('SYNTHETIC_FACADE_THROW');` },
@@ -179,6 +235,7 @@ async function main() {
     { id: 'facade-shadow', name: 'SyntheticFacadeShadow', source: FIRST },
     { id: 'facade-second', name: 'SyntheticFacadeSecond', source: SECOND },
     { id: 'facade-quota', name: 'SyntheticFacadeQuota', source: QUOTA_AND_BOUNDARY },
+    { id: 'facade-jquery', name: 'SyntheticFacadeJquery', source: JQUERY_PROBE },
   ];
   const nonce = randomBytes(32).toString('hex');
   const snapshot = { kind: 'card-stage.snapshot', readOnly: true, protocolVersion: '1', character: { name: 'Synthetic facade character' }, persona: {}, chat: { title: 'Synthetic', messages: [{ role: 'user', content: 'Synthetic inert facade message.' }] }, variables: { chat: {} }, lorebook: { books: [], totalEntries: 0, returnedEntries: 0 } };
@@ -192,10 +249,19 @@ async function main() {
     assert.ok(srcdoc.includes('<body data-stage-execution="facade-experiment" data-stage-facade="memory-shadow">'));
     assert.ok(srcdoc.includes('<script data-stage-facade-bootstrap="experiment">'));
     assert.ok(!srcdoc.includes('data-stage-execution-bootstrap'), 'raw source executor is absent');
-    assert.ok(!/new Function|eval\s*\(|unsafe-eval/.test(srcdoc), 'first-party bootstrap uses no eval or unsafe-eval');
+    assert.ok(!/new Function|eval\s*\(|unsafe-eval/.test(srcdoc), 'bootstrap and pinned vendor use no eval or unsafe-eval');
+    const installedVendor = fs.readFileSync(require.resolve('jquery/dist/jquery.min.js'), 'utf8');
+    assert.equal(JSON.parse(fs.readFileSync(require.resolve('jquery/package.json'), 'utf8')).version, '3.7.1');
+    assert.equal(CARD_STAGE_VENDOR_JQUERY_VERSION, '3.7.1');
+    assert.equal(CARD_STAGE_VENDOR_JQUERY_SHA256, createHash('sha256').update(installedVendor, 'utf8').digest('hex'));
+    assert.equal(getVendorJquerySource(), installedVendor);
+    assert.ok(getVendorJquerySource().startsWith('/*! jQuery v3.7.1 |'), 'vendor is the real pinned jQuery bundle');
+    assert.ok(srcdoc.includes(JSON.stringify(getVendorJquerySource())), 'fixed vendor text is embedded in the bootstrap');
+    assert.ok(srcdoc.includes('$, jQuery){'), 'card wrappers shadow $ and jQuery');
+    assert.ok(!/\$\s*\(|jQuery\.fn|window\.__facadeJqueryResults/.test(srcdoc.replace(JSON.stringify(getVendorJquerySource()), '')), 'card code and synthetic probe text are not embedded');
     for (const directive of ["default-src 'none'", "script-src 'unsafe-inline'", "style-src 'unsafe-inline'", "img-src data:", "connect-src 'none'", "object-src 'none'", "base-uri 'none'"]) assert.ok(srcdoc.includes(directive), 'missing CSP ' + directive);
     assert.ok(!/allow-same-origin|allow-top-navigation|allow-popups|allow-forms|allow-downloads/.test(srcdoc), 'no sandbox relaxation embedded');
-    for (const forbidden of [SOURCE_MARKER, '__facadeResults', 'facade-key', 'from-parent-storage', 'SYNTHETIC_FACADE_THROW', 'SYNTHETIC_FACADE_PROBE', 'SyntheticFacadeShadow', 'Synthetic inert facade message.', 'DIFFERENT_SENTINEL']) assert.ok(!srcdoc.includes(forbidden), 'srcdoc leaked ' + forbidden.slice(0, 48));
+    for (const forbidden of [SOURCE_MARKER, '__facadeResults', '__facadeJqueryResults', 'synthetic-jquery-button', 'facade-key', 'from-parent-storage', 'SYNTHETIC_FACADE_THROW', 'SYNTHETIC_FACADE_PROBE', 'SyntheticFacadeShadow', 'SyntheticFacadeJquery', 'Synthetic inert facade message.', 'DIFFERENT_SENTINEL']) assert.ok(!srcdoc.includes(forbidden), 'srcdoc leaked ' + forbidden.slice(0, 48));
     assert.equal(packet.type, CARD_STAGE_FACADE_PACKET_TYPE); assert.equal(packet.nonce, nonce); assert.equal(packet.protocolVersion, '1');
     assert.deepEqual(packet.scripts, syntheticScripts.map((s) => ({ id: s.id, name: s.name, source: s.source })));
     for (const bad of [null, '', 'A'.repeat(64), 'a'.repeat(63), 'a'.repeat(64) + '\n']) assert.throws(() => buildCardStageFacadePacket(bad, []), /nonce/i);
@@ -232,6 +298,10 @@ async function main() {
       hostCanary: window.__cardStageHostProbeCanary,
       pwned: window.__cardStageFacadePwned,
       facadeResults: window.__facadeResults,
+      jqueryResults: window.__facadeJqueryResults,
+      hostJquery: typeof window.jQuery,
+      hostDollar: typeof window.$,
+      jqueryProbeNode: document.getElementById('synthetic-jquery-probe') !== null,
       facadeShared: window.__facadeShared,
       hostLocal: localStorage.getItem('facade-key'),
       hostSession: sessionStorage.getItem('facade-session-only'),
@@ -258,26 +328,32 @@ async function main() {
       assert.equal(await firstFrame.locator('#synthetic-facade-status').count(), 1, 'script DOM mutation stayed inside frame');
     });
 
-    await step('ack: three synthetic scripts execute; native storage/IDB/parent probes remain blocked; facade memory quota stats are bounded', async () => {
+    await step('ack: four synthetic scripts execute; pinned jQuery is reported loaded; native storage/IDB/parent probes remain blocked; facade memory quota stats are bounded', async () => {
       assert.ok(first?.ack);
       const ack = first.ack;
       assert.equal(ack.type, CARD_STAGE_FACADE_ACK_TYPE); assert.equal(ack.protocolVersion, '1'); assert.equal(ack.nonce, nonce); assert.equal(ack.marker, CARD_STAGE_FACADE_MARKER);
-      assert.deepEqual(ack.counts, { received: 3, executed: 3, failed: 0 }); assert.deepEqual(ack.errors, []);
+      assert.deepEqual(ack.counts, { received: 4, executed: 4, failed: 0 }); assert.deepEqual(ack.errors, []);
       assert.ok(Number.isFinite(ack.elapsedMs) && ack.elapsedMs >= 0 && ack.elapsedMs < 5000);
       assert.deepEqual(ack.probes, { originOpaque: true, parentDocumentBlocked: true, parentGlobalReadBlocked: true, localStorageBlocked: true, sessionStorageBlocked: true, cookieVisible: false });
       assert.deepEqual(ack.facade, { localStorageEntries: 1, localStorageBytes: 21, sessionStorageEntries: 1, sessionStorageBytes: 32, blockedIndexedDB: true });
+      assert.deepEqual(ack.vendor, { jquery: { requestedVersion: '3.7.1', loadedVersion: '3.7.1', loaded: true } });
     });
 
     await step('frame: facade parent/top/self identity, memory Storage semantics, DOM locality, blocked IDB, quota errors and CSP eval denial are verified', async () => {
       assert.ok(firstFrame);
-      await firstFrame.waitForFunction(() => window.__facadeSecondSawFirst !== undefined && window.__facadeFetch !== undefined, null, { timeout: 5000 });
+      await firstFrame.waitForFunction(() => window.__facadeSecondSawFirst !== undefined && window.__facadeFetch !== undefined && window.__facadeJqueryResults?.readyFired === true, null, { timeout: 5000 });
       const observed = await firstFrame.evaluate(() => ({
         origin: window.origin, r: window.__facadeResults, second: window.__facadeSecondSawFirst, secondThis: window.__facadeSecondThisIsFacade,
         quota: window.__facadeQuota, asyncValue: window.__facadeAsync, fetch: window.__facadeFetch,
         shared: window.__facadeShared, wrongNonce: window.__facadeWrongNonceRan,
+        jquery: window.__facadeJqueryResults,
+        jqueryButtonReady: document.getElementById('synthetic-jquery-button')?.getAttribute('data-ready') || '',
+        jqueryButtonText: document.getElementById('synthetic-jquery-button')?.textContent || '',
+        jqueryButtonHandled: document.getElementById('synthetic-jquery-button')?.getAttribute('data-handled') || '',
         hostile: window.__facadeResults?.hostile, marker: document.body.getAttribute('data-stage-execution'), facadeMarker: document.body.getAttribute('data-stage-facade'),
         phase: document.documentElement.getAttribute('data-stage-facade-phase'), stagePhase: document.getElementById('stage')?.getAttribute('data-stage-phase'),
         status: document.getElementById('synthetic-facade-status')?.textContent || '', remainingDynamicNodes: document.querySelectorAll('script[data-stage-facade-index]').length,
+        remainingVendorNodes: document.querySelectorAll('script[data-stage-vendor]').length,
         nativeStorage: (() => { try { return 'readable:' + window.localStorage.length; } catch (error) { return error.name; } })(),
         nativeSession: (() => { try { return 'readable:' + window.sessionStorage.length; } catch (error) { return error.name; } })(),
         nativeCookie: (() => { try { return 'readable:' + document.cookie; } catch (error) { return error.name; } })(),
@@ -294,6 +370,14 @@ async function main() {
       assert.equal(observed.asyncValue, 'overwritten', 'timer callback kept memory facade after scripts finished');
       assert.equal(observed.fetch, 'rejected', 'native fetch still blocked by opaque frame/CSP');
       assert.equal(observed.shared, 'set-through-window'); assert.equal(observed.wrongNonce, undefined);
+      const jq = observed.jquery;
+      assert.equal(jq.dollarType, 'function'); assert.equal(jq.jqueryType, 'function'); assert.equal(jq.version, '3.7.1');
+      for (const key of ['sameFactory', 'realStatics', 'deferredWorks', 'foundStage', 'foundInertContent', 'textSet', 'readyFired', 'readyBefore']) {
+        assert.equal(jq[key], key === 'readyBefore' ? false : true, 'jquery ' + key);
+      }
+      assert.equal(jq.unexpected, undefined, 'no unexpected jQuery error: ' + jq.unexpected);
+      assert.equal(jq.handled, 1); assert.equal(jq.triggeredText, 'once'); assert.equal(jq.triggeredAttr, 'once'); assert.equal(jq.readyVersion, '3.7.1');
+      assert.equal(observed.jqueryButtonReady, 'yes'); assert.equal(observed.jqueryButtonText, 'once'); assert.equal(observed.jqueryButtonHandled, 'once');
       const q = observed.quota;
       assert.equal(q.valueQuota, 'QuotaExceededError'); assert.equal(q.keyQuota, 'QuotaExceededError'); assert.equal(q.afterQuota, true);
       assert.equal(q.directIdb, 'SecurityError'); assert.equal(q.windowIdb, 'SecurityError');
@@ -302,13 +386,13 @@ async function main() {
       assert.equal(q.nativeParent, 'SecurityError', 'actual browser still blocks native parent');
       assert.equal(q.nativeStorage, 'SecurityError', 'actual opaque storage stays blocked');
       assert.equal(observed.nativeStorage, 'SecurityError'); assert.equal(observed.nativeSession, 'SecurityError'); assert.equal(observed.nativeCookie, 'SecurityError');
-      assert.equal(observed.status, 'synthetic facade DOM node stays in frame'); assert.equal(observed.remainingDynamicNodes, 0);
+      assert.equal(observed.status, 'synthetic facade DOM node stays in frame'); assert.equal(observed.remainingDynamicNodes, 0); assert.equal(observed.remainingVendorNodes, 0, 'vendor bootstrap node is removed after execution');
     });
 
     await step('host evidence: canaries, host storage and host DOM untouched; no source/probe material in host markup; no external request', async () => {
       const host = await hostState();
-      for (const [key, value] of Object.entries({ hostCanary: undefined, pwned: undefined, facadeResults: undefined, facadeShared: undefined, hostLocal: 'host-original', hostSession: 'host-session-original', bodyPwned: false, injectedStatus: false, iframeCount: 1 })) assert.deepEqual(host[key], value, key);
-      for (const forbidden of [SOURCE_MARKER, '__facadeResults', '__facadeQuota', '__cardStageFacadePwned', 'SYNTHETIC_FACADE_THROW', 'from-parent-storage', 'synthetic facade DOM node stays in frame', 'SyntheticFacadeShadow']) assert.ok(!host.html.includes(forbidden), 'host DOM leaked ' + forbidden);
+      for (const [key, value] of Object.entries({ hostCanary: undefined, pwned: undefined, facadeResults: undefined, jqueryResults: undefined, hostJquery: 'undefined', hostDollar: 'undefined', jqueryProbeNode: false, facadeShared: undefined, hostLocal: 'host-original', hostSession: 'host-session-original', bodyPwned: false, injectedStatus: false, iframeCount: 1 })) assert.deepEqual(host[key], value, key);
+      for (const forbidden of [SOURCE_MARKER, '__facadeResults', '__facadeQuota', '__facadeJqueryResults', '__cardStageFacadePwned', 'SYNTHETIC_FACADE_THROW', 'from-parent-storage', 'synthetic facade DOM node stays in frame', 'SyntheticFacadeShadow', 'SyntheticFacadeJquery', 'synthetic-jquery-probe', 'synthetic-jquery-button', 'facade-ping']) assert.ok(!host.html.includes(forbidden), 'host DOM leaked ' + forbidden);
       const external = requests.filter((entry) => entry.host !== '127.0.0.1');
       assert.deepEqual(external, [], 'no external browser request escaped');
       assert.equal(requests.filter((entry) => entry.url.includes('example.invalid')).length, 0, 'CSP rejected example.invalid before request dispatch');
