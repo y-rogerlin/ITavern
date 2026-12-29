@@ -66,7 +66,7 @@ function lifecycleMessages(nonce) {
   const invalid = [
     ['wrong-nonce', { ...base, nonce: '0'.repeat(64), args: ['SYNTHETIC_WRONG_NONCE'] }],
     ['missing-nonce', { type: base.type, event: base.event, args: ['SYNTHETIC_MISSING_NONCE'] }],
-    ['unallowed-event', { ...base, event: 'generation_ended', args: ['SYNTHETIC_UNAPPROVED_EVENT'] }],
+    ['unallowed-event', { ...base, event: 'generation_started', args: ['SYNTHETIC_UNAPPROVED_EVENT'] }],
     ['api-shaped-event', { ...base, event: 'TavernHelper.generate', args: ['SYNTHETIC_API_EVENT'] }],
     ['object-arg', { ...base, args: [{ secret: 'SYNTHETIC_OBJECT_ARG' }] }],
     ['nested-array-arg', { ...base, args: [['SYNTHETIC_NESTED_ARG']] }],
@@ -151,8 +151,8 @@ async function main() {
   const nonce = randomBytes(32).toString('hex');
   const scripts = [{ id: 'lifecycle-probe', name: 'SyntheticLifecycleProbe', source: PROBE }];
   let srcdoc; let packet;
-  await step('static: existing builders stay compatible; only chat_id_changed is lifecycle-allowlisted', async () => {
-    assert.deepEqual(CARD_STAGE_FACADE_LIFECYCLE_EVENTS, ['chat_id_changed']);
+  await step('static: existing builders stay compatible; the lifecycle allowlist admits only the three named events', async () => {
+    assert.deepEqual(CARD_STAGE_FACADE_LIFECYCLE_EVENTS, ['chat_id_changed', 'generation_ended', 'generation_after_commands']);
     assert.equal(CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, 'itavern-stage-lifecycle-event');
     srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, scripts);
     packet = buildCardStageFacadePacket(nonce, scripts, { snapshot });

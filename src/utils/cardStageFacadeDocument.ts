@@ -22,7 +22,7 @@ export const CARD_STAGE_FACADE_ACK_TYPE = 'itavern-stage-facade-result';
 export const CARD_STAGE_FACADE_TELEMETRY_TYPE = 'itavern-stage-telemetry';
 export const CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE = 'itavern-stage-lifecycle-event';
 /** Host-to-frame lifecycle delivery is deliberately narrower than the in-frame event bus. */
-export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed'] as const;
+export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed', 'generation_ended', 'generation_after_commands'] as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 
 export interface CardStageFacadeChatReadMessage {

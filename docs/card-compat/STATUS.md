@@ -93,3 +93,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - Nonce-authenticated host lifecycle messages restricted to chat_id_changed + bounded primitive args emit into frame-local bus. Synthetic proof 6/6; invalid deliveries ignored, callback errors captured, host untouched.
 - Real local card after one chat_id_changed: event accepted/emitted once, five active listeners retained, read API calls 6→10 all succeeded (getLastMessageId/getChatMessages), zero errors/rejections/network/dialogs. DOM stayed 43 elements/+984 text; timers 50 scheduled/49 fired/1 pending. Script entered polling/waiting; no new rendered panel and no generate APIs yet. Prototype only, prod unchanged.
+
+### v1.16.0 follow-up: generation lifecycle notifications diagnostic only
+
+- Host event allowlist expands to chat_id_changed, generation_ended, generation_after_commands with nonce + bounded primitives. New gen-ended synthetic proof 6/6, lifecycle6/6.
+- Real local runs delivering generation_ended and optionally generation_after_commands (empty args, no model output): 2/3 events accepted, all gates pass, reads still exactly10 succeeded; zero errors/network/dialogs, no generate calls, DOM unchanged at43 elements. Synthetic lifecycle alone does not advance card logic; needs genuine host flags/message state and more missing APIs. Prototype only, prod unchanged.
