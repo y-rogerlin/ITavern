@@ -49,11 +49,12 @@ const {
   CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER, CARD_STAGE_FACADE_TELEMETRY_TYPE,
   CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, CARD_STAGE_FACADE_LIFECYCLE_EVENTS,
   CARD_STAGE_FACADE_CHAT_UPDATE_TYPE,
+  CARD_STAGE_FACADE_STRUCTURE_SELECTORS, CARD_STAGE_FACADE_STRUCTURE_LIMITS,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-const CARD = process.env.REAL_CARD_PATH || ''; if (!CARD) throw new Error('Set REAL_CARD_PATH to an unmodified local validation card');
+const CARD = process.env.REAL_CARD_PATH || '';
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
 const TIMEOUT_MS = Math.max(1000, Number(process.env.FACADE_PROBE_TIMEOUT_MS) || 8000);
 const OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_OBSERVE_MS)) ? Math.max(0, Math.min(15000, Math.floor(Number(process.env.FACADE_OBSERVE_MS)))) : 3500;
@@ -126,6 +127,13 @@ const HOST_ARG_TYPES = new Set(['undefined', 'null', 'boolean', 'number', 'strin
 const HOST_API_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}$/;
 const HOST_EVENT_NAME_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
 const TELEMETRY_GLOBALS = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getLorebookEntries', 'toastr', 'Mvu'];
+const TIMER_BUCKET_KEYS = ['zero', 'le16', 'le100', 'le500', 'le2000', 'gt2000'];
+const STRUCTURE_TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const STRUCTURE_TAG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+const STRUCTURE_DATA_ATTRIBUTE_RE = /^data-[a-z0-9][a-z0-9_-]{0,63}$/;
+const STRUCTURE_ATTRIBUTE_KEYS = new Set(['role', 'aria-hidden', 'hidden', 'inert']);
+const STRUCTURE_DISPLAY_RE = /^[a-z][a-z -]{0,47}$/;
+const STRUCTURE_VISIBILITY_VALUES = new Set(['visible', 'hidden', 'collapse', 'unknown']);
 const integerInRange = (value, minimum, maximum) => typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum ? value : null;
 const telemetryCount = (value) => integerInRange(value, 0, 1000000000);
 const telemetryDelta = (value) => integerInRange(value, -1000000000, 1000000000);
@@ -142,6 +150,131 @@ function sanitizeChatUpdates(raw) {
   const revision = telemetryCount(raw.revision);
   if (updatesReceived === null || rejected === null || revision === null || rejected > updatesReceived) return null;
   return { updatesReceived, rejected, revision };
+}
+function sanitizeDelayBuckets(raw) {
+  const source = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  const buckets = {};
+  for (const key of TIMER_BUCKET_KEYS) buckets[key] = telemetryCount(source[key]) ?? 0;
+  return buckets;
+}
+function sanitizeScheduledDelays(raw) {
+  const delays = [];
+  for (const value of (Array.isArray(raw) ? raw : []).slice(0, CARD_STAGE_FACADE_STRUCTURE_LIMITS.lastDelays)) {
+    const delay = integerInRange(value, 0, 2147483647);
+    if (delay !== null) delays.push(delay);
+  }
+  return delays;
+}
+function safeStructureToken(value) {
+  return typeof value === 'string' && value.length <= CARD_STAGE_FACADE_STRUCTURE_LIMITS.tokenLength && STRUCTURE_TOKEN_RE.test(value);
+}
+/** Only allowlisted tag/id/class tokens and attribute key names survive; values and text are never read here. */
+function sanitizeStructureNodeRef(raw, withAttributes) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (typeof raw.tag !== 'string' || !STRUCTURE_TAG_RE.test(raw.tag)) return null;
+  const limits = CARD_STAGE_FACADE_STRUCTURE_LIMITS;
+  const id = safeStructureToken(raw.id) ? raw.id : null;
+  const classes = [];
+  const rawClasses = Array.isArray(raw.classes) ? raw.classes : [];
+  const classScan = Math.min(rawClasses.length, limits.classes + 32);
+  let rejectedClasses = 0;
+  for (let i = 0; i < classScan; i += 1) {
+    const token = rawClasses[i];
+    if (classes.length < limits.classes && safeStructureToken(token)) classes.push(token);
+    else rejectedClasses += 1;
+  }
+  const declaredClasses = telemetryCount(raw.omittedClasses) ?? 0;
+  const omittedClasses = Math.min(1000000000, declaredClasses + rejectedClasses + Math.max(0, rawClasses.length - classScan));
+  const ref = { tag: raw.tag, id, classes, omittedClasses };
+  if (!withAttributes) return ref;
+  const attributeKeys = [];
+  const rawKeys = Array.isArray(raw.attributeKeys) ? raw.attributeKeys : [];
+  const keyScan = Math.min(rawKeys.length, limits.attributeKeys + 16);
+  let rejectedKeys = 0;
+  for (let i = 0; i < keyScan; i += 1) {
+    const key = rawKeys[i];
+    if (attributeKeys.length < limits.attributeKeys && typeof key === 'string' && (STRUCTURE_ATTRIBUTE_KEYS.has(key) || STRUCTURE_DATA_ATTRIBUTE_RE.test(key))) attributeKeys.push(key);
+    else rejectedKeys += 1;
+  }
+  const declaredKeys = telemetryCount(raw.omittedAttributeKeys) ?? 0;
+  ref.attributeKeys = attributeKeys;
+  ref.omittedAttributeKeys = Math.min(1000000000, declaredKeys + rejectedKeys + Math.max(0, rawKeys.length - keyScan));
+  return ref;
+}
+function sanitizeStructureElement(raw) {
+  const ref = sanitizeStructureNodeRef(raw, true);
+  if (ref === null) return null;
+  const limits = CARD_STAGE_FACADE_STRUCTURE_LIMITS;
+  const textLength = telemetryCount(raw.textLength);
+  const childElementCount = telemetryCount(raw.childElementCount);
+  if (textLength === null || childElementCount === null) return null;
+  const rawParents = Array.isArray(raw.parents) ? raw.parents : [];
+  const parents = [];
+  for (const parent of rawParents.slice(0, limits.parentChain)) {
+    const parentRef = sanitizeStructureNodeRef(parent, false);
+    if (parentRef !== null) parents.push(parentRef);
+  }
+  return {
+    ...ref,
+    display: typeof raw.display === 'string' && STRUCTURE_DISPLAY_RE.test(raw.display) ? raw.display : 'unknown',
+    visibility: typeof raw.visibility === 'string' && STRUCTURE_VISIBILITY_VALUES.has(raw.visibility) ? raw.visibility : 'unknown',
+    inert: telemetryFlag(raw.inert),
+    openShadowRoot: telemetryFlag(raw.openShadowRoot),
+    textLength,
+    childElementCount,
+    parents,
+    parentChainTruncated: telemetryFlag(raw.parentChainTruncated) || rawParents.length > limits.parentChain,
+  };
+}
+function sanitizeStructureElements(raw, limit) {
+  const rawList = Array.isArray(raw) ? raw : [];
+  const elements = [];
+  const scan = Math.min(rawList.length, limit + 16);
+  let rejected = 0;
+  for (let i = 0; i < scan; i += 1) {
+    if (elements.length >= limit) { rejected += 1; continue; }
+    const entry = sanitizeStructureElement(rawList[i]);
+    if (entry === null) rejected += 1;
+    else elements.push(entry);
+  }
+  return { elements, rejected: rejected + Math.max(0, rawList.length - scan) };
+}
+function sanitizeDomStructure(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const limits = CARD_STAGE_FACADE_STRUCTURE_LIMITS;
+  const added = sanitizeStructureElements(raw.added, limits.elements);
+  const addedOmitted = Math.min(1000000000, (telemetryCount(raw.addedOmitted) ?? 0) + added.rejected);
+  const body = sanitizeStructureElements(raw.bodyChildren, limits.bodyChildren);
+  const bodyChildrenOmitted = Math.min(1000000000, (telemetryCount(raw.bodyChildrenOmitted) ?? 0) + body.rejected);
+  const rawSelectors = raw.selectors && typeof raw.selectors === 'object' && !Array.isArray(raw.selectors) ? raw.selectors : {};
+  const selectors = {};
+  for (const selector of CARD_STAGE_FACADE_STRUCTURE_SELECTORS) selectors[selector] = rawSelectors[selector] === true;
+  return {
+    addedTotal: telemetryCount(raw.addedTotal) ?? Math.min(1000000000, added.elements.length + addedOmitted),
+    addedOmitted,
+    added: added.elements,
+    bodyChildrenTotal: telemetryCount(raw.bodyChildrenTotal) ?? Math.min(1000000000, body.elements.length + bodyChildrenOmitted),
+    bodyChildrenOmitted,
+    bodyChildren: body.elements,
+    openShadowRoots: telemetryCount(raw.openShadowRoots) ?? 0,
+    customElementCount: telemetryCount(raw.customElementCount) ?? 0,
+    selectors,
+  };
+}
+function sanitizeWindowGlobals(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const limit = CARD_STAGE_FACADE_STRUCTURE_LIMITS.windowGlobals;
+  const rawAdded = Array.isArray(raw.added) ? raw.added : [];
+  const scan = Math.min(rawAdded.length, limit + 32);
+  const added = [];
+  let rejected = 0;
+  for (let i = 0; i < scan; i += 1) {
+    const name = rawAdded[i];
+    if (added.length < limit && typeof name === 'string' && name.length <= 64 && IDENT_RE.test(name)) added.push(name);
+    else rejected += 1;
+  }
+  const omitted = Math.min(1000000000, (telemetryCount(raw.omitted) ?? 0) + rejected + Math.max(0, rawAdded.length - scan));
+  return { observed: telemetryFlag(raw.observed), baselineCount: telemetryCount(raw.baselineCount) ?? 0, added, omitted };
 }
 /** Frame telemetry is untrusted input: keep only fixed-shape aggregates and redacted error identifiers. */
 function sanitizeTelemetry(raw, nonce) {
@@ -183,9 +316,12 @@ function sanitizeTelemetry(raw, nonce) {
     errors: { windowErrors: telemetryCount(e.windowErrors), unhandledRejections: telemetryCount(e.unhandledRejections), unrecorded: telemetryCount(e.unrecorded), entries },
     timers: {
       scheduled: telemetryCount(t.scheduled), fired: telemetryCount(t.fired), cleared: telemetryCount(t.cleared), pending: telemetryCount(t.pending),
+      pendingTimeouts: telemetryCount(t.pendingTimeouts), pendingIntervals: telemetryCount(t.pendingIntervals),
       intervalsScheduled: telemetryCount(t.intervalsScheduled), intervalTicks: telemetryCount(t.intervalTicks),
       maxDelayMs: integerInRange(t.maxDelayMs, 0, 2147483647), delaysAtLeast1s: telemetryCount(t.delaysAtLeast1s), delaysAtLeast5s: telemetryCount(t.delaysAtLeast5s),
       trackingCapped: telemetryFlag(t.trackingCapped),
+      delayBuckets: sanitizeDelayBuckets(t.delayBuckets), pendingDelayBuckets: sanitizeDelayBuckets(t.pendingDelayBuckets),
+      lastScheduledDelaysMs: sanitizeScheduledDelays(t.lastScheduledDelaysMs),
     },
     dom: {
       observed: telemetryFlag(d.observed), elementCount: telemetryCount(d.elementCount), baselineElementCount: telemetryCount(d.baselineElementCount), elementDelta: telemetryDelta(d.elementDelta),
@@ -193,8 +329,10 @@ function sanitizeTelemetry(raw, nonce) {
       sinceCompleteElementDelta: telemetryDelta(d.sinceCompleteElementDelta), sinceCompleteTextDelta: telemetryDelta(d.sinceCompleteTextDelta),
       mutations: telemetryCount(d.mutations), addedElements: telemetryCount(d.addedElements), removedElements: telemetryCount(d.removedElements),
       addedTextNodes: telemetryCount(d.addedTextNodes), removedTextNodes: telemetryCount(d.removedTextNodes), attributeChanges: telemetryCount(d.attributeChanges), characterDataChanges: telemetryCount(d.characterDataChanges),
+      structure: sanitizeDomStructure(d.structure),
     },
     globals,
+    windowGlobals: sanitizeWindowGlobals(raw.windowGlobals),
     jquery: { active: telemetryFlag(j.active), version: typeof j.version === 'string' && /^\d+\.\d+\.\d+$/.test(j.version) ? j.version : null, ready: telemetryFlag(j.ready) },
     hostFacade: sanitizeHostFacade(raw.hostFacade),
     hostEdits: sanitizeHostEdits(raw.hostEdits),
@@ -260,6 +398,18 @@ function sanitizeHostFacade(raw) {
   };
 }
 
+function formatStructureRef(ref) {
+  const id = ref.id === null ? '' : '#' + ref.id;
+  const classes = ref.classes.length ? '.' + ref.classes.join('.') : '';
+  const omitted = ref.omittedClasses ? '(+' + ref.omittedClasses + ' class tokens omitted)' : '';
+  return ref.tag + id + classes + omitted;
+}
+function formatStructureElement(element) {
+  const keys = element.attributeKeys.length ? '[' + element.attributeKeys.join(',') + ']' : '[]';
+  const omittedAttrs = element.omittedAttributeKeys ? '(+' + element.omittedAttributeKeys + ' keys omitted)' : '';
+  const parents = element.parents.map(formatStructureRef).join(' <- ') + (element.parentChainTruncated ? ' <- …' : '');
+  return formatStructureRef(element) + ' attrs=' + keys + omittedAttrs + ' display=' + element.display + ' visibility=' + element.visibility + ' inert=' + element.inert + ' openShadowRoot=' + element.openShadowRoot + ' textLength=' + element.textLength + ' children=' + element.childElementCount + ' parents=[' + parents + ']';
+}
 function installHost({ fnKey, stateKey }) {
   window[fnKey] = function mountFacade(config) {
     try { if (window[stateKey] && typeof window[stateKey].destroy === 'function') window[stateKey].destroy(); } catch (ignored) {}
@@ -430,6 +580,7 @@ const report = {
 
 async function main() {
   if (!EDGE) throw new Error('No Edge executable found; set BROWSER_PATH');
+  if (!CARD) throw new Error('Set REAL_CARD_PATH to an unmodified local validation card');
   if (!fs.existsSync(CARD)) throw new Error('validation card not found at REAL_CARD_PATH');
   originalBytes = fs.readFileSync(CARD);
   const beforeHash = sha256(originalBytes);
@@ -644,6 +795,15 @@ async function main() {
   console.log('  telemetry: messages=' + telemetryReport.messagesReceived + ' valid=' + telemetrySnapshots.length + ' observeMs=' + OBSERVE_MS + ' ackLatencyMs=' + report.scenario.ackLatencyMs);
   for (const sample of telemetrySnapshots) {
     console.log('    sample#' + sample.sequence + (sample.final ? ' final' : '') + ' @' + sample.elapsedMs + 'ms (sinceFinish=' + sample.sinceFinishMs + 'ms): windowErrors=' + sample.errors.windowErrors + ' rejections=' + sample.errors.unhandledRejections + ' errorEntries=' + sample.errors.entries.length + ' | timers scheduled=' + sample.timers.scheduled + ' fired=' + sample.timers.fired + ' cleared=' + sample.timers.cleared + ' pending=' + sample.timers.pending + ' intervals=' + sample.timers.intervalsScheduled + '/' + sample.timers.intervalTicks + ' maxDelay=' + sample.timers.maxDelayMs + ' delays>=1s=' + sample.timers.delaysAtLeast1s + ' >=5s=' + sample.timers.delaysAtLeast5s + ' capped=' + sample.timers.trackingCapped + ' | dom elements=' + sample.dom.elementCount + ' delta=' + sample.dom.elementDelta + ' text=' + sample.dom.textLength + ' delta=' + sample.dom.textDelta + ' sinceComplete=' + sample.dom.sinceCompleteElementDelta + '/' + sample.dom.sinceCompleteTextDelta + ' mutations=' + sample.dom.mutations + ' added=' + sample.dom.addedElements + ' removed=' + sample.dom.removedElements + ' | jquery=' + sample.jquery.active + ' ready=' + sample.jquery.ready);
+    console.log('      timers detail: pendingTimeouts=' + sample.timers.pendingTimeouts + ' pendingIntervals=' + sample.timers.pendingIntervals + ' scheduledDelayBuckets=' + JSON.stringify(sample.timers.delayBuckets) + ' pendingDelayBuckets=' + JSON.stringify(sample.timers.pendingDelayBuckets) + ' lastScheduledDelaysMs=' + JSON.stringify(sample.timers.lastScheduledDelaysMs));
+    if (sample.windowGlobals) console.log('      windowGlobals: observed=' + sample.windowGlobals.observed + ' baselineOwnNames=' + sample.windowGlobals.baselineCount + ' added=' + JSON.stringify(sample.windowGlobals.added) + ' omitted=' + sample.windowGlobals.omitted);
+  }
+  for (const sample of telemetrySnapshots.filter((entry) => entry.dom.structure !== null)) {
+    const structure = sample.dom.structure;
+    console.log('    DOM structure @sample#' + sample.sequence + ': addedSinceBaseline=' + structure.addedTotal + ' omitted=' + structure.addedOmitted + ' bodyChildren=' + structure.bodyChildrenTotal + ' omitted=' + structure.bodyChildrenOmitted + ' openShadowRoots=' + structure.openShadowRoots + ' hyphenatedTagElements=' + structure.customElementCount);
+    for (const element of structure.added) console.log('      added-since-baseline: ' + formatStructureElement(element));
+    for (const element of structure.bodyChildren) console.log('      body> ' + formatStructureElement(element));
+    console.log('      selectors present: ' + Object.entries(structure.selectors).filter(([, value]) => value).map(([selector]) => selector).join(', ') + ' | absent: ' + Object.entries(structure.selectors).filter(([, value]) => !value).map(([selector]) => selector).join(', '));
   }
   if (latestTelemetry) {
     for (const entry of latestTelemetry.errors.entries) console.log('    async[' + entry.kind + '] ' + entry.code + ' ' + entry.name + (entry.symbol ? ' ' + entry.symbol : '') + (entry.api ? ' api=' + entry.api : '') + (entry.value ? ' (' + entry.value + ')' : '') + (entry.line !== null ? ' @' + entry.line + ':' + entry.column : '') + ' x' + entry.count);
@@ -661,28 +821,34 @@ async function main() {
   console.log('    chatUpdates: atAck=' + JSON.stringify(ackChatUpdates) + ' latest=' + JSON.stringify(hostChatUpdates) + ' | synthetic revision ' + HOST_CHAT_UPDATE.revision + '@' + HOST_CHAT_UPDATE.delayMs + 'ms posted=' + hostChatUpdatesPosted + ' applied=' + report.gates.chatUpdateApplied);
 }
 
-const startedAt = Date.now();
-try { await main(); }
-catch (error) {
-  report.gates.fatal = String(error?.message || error).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 240);
-  console.error('FATAL ' + report.gates.fatal);
-} finally {
-  if (browser) {
-    try { await Promise.race([browser.close(), sleep(3500)]); } catch { /* ignore */ }
-    try { browser.process?.()?.kill(); } catch { /* already closed */ }
+export { sanitizeDelayBuckets, sanitizeDomStructure, sanitizeTelemetry, sanitizeWindowGlobals, formatStructureElement };
+
+async function runCli() {
+  const startedAt = Date.now();
+  try { await main(); }
+  catch (error) {
+    report.gates.fatal = String(error?.message || error).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 240);
+    console.error('FATAL ' + report.gates.fatal);
+  } finally {
+    if (browser) {
+      try { await Promise.race([browser.close(), sleep(3500)]); } catch { /* ignore */ }
+      try { browser.process?.()?.kill(); } catch { /* already closed */ }
+    }
+    if (backend) { try { backend.kill(); } catch { /* ignore */ } }
+    if (server) { try { await Promise.race([new Promise((resolve) => server.close(resolve)), sleep(1500)]); } catch { /* ignore */ } }
+    await sleep(300);
+    try {
+      const afterBytes = fs.readFileSync(CARD);
+      const afterStat = fs.statSync(CARD);
+      report.card.unchanged = afterBytes.equals(originalBytes) && sha256(afterBytes) === report.card.sha256Before && afterStat.size === afterBytes.length && afterBytes.length === report.card.bytes;
+    } catch { report.card.unchanged = false; }
+    if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); report.gates.tempDataCleaned = !fs.existsSync(tempDir); } catch { report.gates.tempDataCleaned = false; } }
+    report.finishedAt = new Date().toISOString();
+    report.elapsedMs = Date.now() - startedAt;
   }
-  if (backend) { try { backend.kill(); } catch { /* ignore */ } }
-  if (server) { try { await Promise.race([new Promise((resolve) => server.close(resolve)), sleep(1500)]); } catch { /* ignore */ } }
-  await sleep(300);
-  try {
-    const afterBytes = fs.readFileSync(CARD);
-    const afterStat = fs.statSync(CARD);
-    report.card.unchanged = afterBytes.equals(originalBytes) && sha256(afterBytes) === report.card.sha256Before && afterStat.size === afterBytes.length && afterBytes.length === report.card.bytes;
-  } catch { report.card.unchanged = false; }
-  if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); report.gates.tempDataCleaned = !fs.existsSync(tempDir); } catch { report.gates.tempDataCleaned = false; } }
-  report.finishedAt = new Date().toISOString();
-  report.elapsedMs = Date.now() - startedAt;
+  console.log('\n=== facade real-card diagnostic summary (aggregates only) ===');
+  console.log(JSON.stringify(report, null, 2));
+  if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true || report.gates.hostFacadeDiagnosticsValid !== true || report.gates.hostLifecycleEventDelivered !== true || report.gates.chatUpdateApplied !== true) process.exitCode = 1;
 }
-console.log('\n=== facade real-card diagnostic summary (aggregates only) ===');
-console.log(JSON.stringify(report, null, 2));
-if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true || report.gates.hostFacadeDiagnosticsValid !== true || report.gates.hostLifecycleEventDelivered !== true || report.gates.chatUpdateApplied !== true) process.exitCode = 1;
+
+if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) await runCli();

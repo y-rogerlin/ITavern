@@ -103,3 +103,9 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - Nonce-authenticated `itavern-stage-chat-update` atomically replaces frozen frame-local read model only for strictly increasing revision; bounded 512 messages/4MiB total text, rejects malformed/stale updates. Synthetic proof7/7; existing read/lifecycle/facade suites pass.
 - Real local run: initial rev1 then host rev2 adding synthetic assistant message accepted once. Polling switched to getChatMessages range0-1 returning two messages each; 10 calls succeeded, zero errors/rejections/network/dialogs. No getVariables calls, no generate calls, DOM still43 elements and no post-update growth. Reading new data alone does not activate the card interface. Prototype only, prod unchanged.
+
+### v1.16.0 follow-up: structural telemetry corrects earlier UI interpretation
+
+- Earlier element +1 was only a non-rendered `<script>` inserted under head, not card UI. Visible body remains stage plus baseline scripts; no ST selector roots, shadow roots or custom elements.
+- Script adds window names AutoCardUpdaterAPI, ACU_Visualizer_Refresh and uscript bridge markers. Timers are one-shot only: scheduled51/fired50/pending1, delay buckets mostly 50ms plus6 up to2000ms; final pending one in<=2000 and burst polling drains. No intervals or cleared timers.
+- Therefore current prototype registers polling/bridge scaffolding only and waits on host initialization. Zero generated UI or interactive card surface; next investigate facade property reads/init predicates rather than counting DOM nodes. Diagnostic only, not production.

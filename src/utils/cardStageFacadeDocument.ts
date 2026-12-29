@@ -25,6 +25,8 @@ export const CARD_STAGE_FACADE_CHAT_UPDATE_TYPE = 'itavern-stage-chat-update';
 /** Host-to-frame lifecycle delivery is deliberately narrower than the in-frame event bus. */
 export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed', 'generation_ended', 'generation_after_commands'] as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
+export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '.mes', '.mes_block', '.mes_text'] as const;
+export const CARD_STAGE_FACADE_STRUCTURE_LIMITS = { elements: 40, bodyChildren: 40, classes: 16, attributeKeys: 16, parentChain: 10, windowGlobals: 64, lastDelays: 8, tokenLength: 64 } as const;
 
 export interface CardStageFacadeChatReadMessage {
   message_id: number;
@@ -185,17 +187,71 @@ export interface CardStageFacadeTelemetryErrorEntry {
   count: number;
 }
 
+export interface CardStageFacadeTelemetryDelayBuckets {
+  zero: number;
+  le16: number;
+  le100: number;
+  le500: number;
+  le2000: number;
+  gt2000: number;
+}
+
 export interface CardStageFacadeTelemetryTimers {
   scheduled: number;
   fired: number;
   cleared: number;
   pending: number;
+  pendingTimeouts: number;
+  pendingIntervals: number;
   intervalsScheduled: number;
   intervalTicks: number;
   maxDelayMs: number;
   delaysAtLeast1s: number;
   delaysAtLeast5s: number;
   trackingCapped: boolean;
+  delayBuckets: CardStageFacadeTelemetryDelayBuckets;
+  pendingDelayBuckets: CardStageFacadeTelemetryDelayBuckets;
+  lastScheduledDelaysMs: number[];
+}
+
+/** Structural identifiers only: no text, attribute values or inline style is ever retained. */
+export interface CardStageFacadeTelemetryNodeRef {
+  tag: string;
+  id: string | null;
+  classes: string[];
+  omittedClasses: number;
+}
+
+export interface CardStageFacadeTelemetryElement extends CardStageFacadeTelemetryNodeRef {
+  attributeKeys: string[];
+  omittedAttributeKeys: number;
+  display: string;
+  visibility: string;
+  inert: boolean;
+  openShadowRoot: boolean;
+  textLength: number;
+  childElementCount: number;
+  parents: CardStageFacadeTelemetryNodeRef[];
+  parentChainTruncated: boolean;
+}
+
+export interface CardStageFacadeTelemetryDomStructure {
+  addedTotal: number;
+  addedOmitted: number;
+  added: CardStageFacadeTelemetryElement[];
+  bodyChildrenTotal: number;
+  bodyChildrenOmitted: number;
+  bodyChildren: CardStageFacadeTelemetryElement[];
+  openShadowRoots: number;
+  customElementCount: number;
+  selectors: Record<string, boolean>;
+}
+
+export interface CardStageFacadeTelemetryWindowGlobals {
+  observed: boolean;
+  baselineCount: number;
+  added: string[];
+  omitted: number;
 }
 
 export interface CardStageFacadeTelemetryDom {
@@ -234,8 +290,9 @@ export interface CardStageFacadeTelemetry {
     entries: CardStageFacadeTelemetryErrorEntry[];
   };
   timers: CardStageFacadeTelemetryTimers;
-  dom: CardStageFacadeTelemetryDom;
+  dom: CardStageFacadeTelemetryDom & { structure: CardStageFacadeTelemetryDomStructure | null };
   globals: Record<string, boolean>;
+  windowGlobals: CardStageFacadeTelemetryWindowGlobals;
   jquery: { active: boolean; version: string | null; ready: boolean };
   hostFacade: CardStageFacadeHostDiagnostics;
   hostEdits: CardStageFacadeHostEdits;
@@ -376,6 +433,9 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var nativeParent = nativeWindow.parent;
   var nativePost = nativeParent && typeof nativeParent.postMessage === 'function' ? nativeParent.postMessage.bind(nativeParent) : null;
   var nativeNow = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now.bind(performance) : null;
+  var nativeGetComputedStyle = typeof nativeWindow.getComputedStyle === 'function' ? nativeWindow.getComputedStyle.bind(nativeWindow) : null;
+  var nativeGetOwnPropertyNames = Object.getOwnPropertyNames;
+  var nativeQuerySelector = nativeWindow.Document && nativeWindow.Document.prototype && typeof nativeWindow.Document.prototype.querySelector === 'function' ? nativeWindow.Document.prototype.querySelector : null;
   var NativePromise = nativeWindow.Promise;
   // Saved before instrumentation so telemetry polling never counts itself or depends on card-modified globals.
   var nativeTimers = {
@@ -1241,12 +1301,46 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var telemetryStartedAt = 0;
   var telemetryFinishedAt = 0;
   var timersInstrumented = false;
-  var timerStats = { scheduled: 0, fired: 0, cleared: 0, intervalsScheduled: 0, intervalTicks: 0, maxDelayMs: 0, delaysAtLeast1s: 0, delaysAtLeast5s: 0, trackingCapped: false };
+  var TIMER_BUCKET_KEYS = ['zero', 'le16', 'le100', 'le500', 'le2000', 'gt2000'];
+  function emptyDelayBuckets() { return { zero: 0, le16: 0, le100: 0, le500: 0, le2000: 0, gt2000: 0 }; }
+  function timerDelayBucket(delay) {
+    if (delay === 0) return 'zero';
+    if (delay <= 16) return 'le16';
+    if (delay <= 100) return 'le100';
+    if (delay <= 500) return 'le500';
+    if (delay <= 2000) return 'le2000';
+    return 'gt2000';
+  }
+  function copyDelayBuckets(source) {
+    var copy = emptyDelayBuckets();
+    for (var i = 0; i < TIMER_BUCKET_KEYS.length; i += 1) copy[TIMER_BUCKET_KEYS[i]] = source[TIMER_BUCKET_KEYS[i]];
+    return copy;
+  }
+  function removeTrackedTimer(id) {
+    var tracked = trackedTimers.get(id);
+    if (!tracked) return false;
+    trackedTimers.delete(id);
+    if (tracked.repeat) { if (timerStats.pendingIntervals > 0) timerStats.pendingIntervals -= 1; }
+    else if (timerStats.pendingTimeouts > 0) timerStats.pendingTimeouts -= 1;
+    if (tracked.bucket && timerStats.pendingDelayBuckets[tracked.bucket] > 0) timerStats.pendingDelayBuckets[tracked.bucket] -= 1;
+    return true;
+  }
+  var timerStats = { scheduled: 0, fired: 0, cleared: 0, pendingTimeouts: 0, pendingIntervals: 0, intervalsScheduled: 0, intervalTicks: 0, maxDelayMs: 0, delaysAtLeast1s: 0, delaysAtLeast5s: 0, trackingCapped: false, delayBuckets: emptyDelayBuckets(), pendingDelayBuckets: emptyDelayBuckets(), lastScheduledDelaysMs: [] };
   var trackedTimers = new Map();
+  var STRUCTURE_SELECTORS = ${JSON.stringify(CARD_STAGE_FACADE_STRUCTURE_SELECTORS)};
+  var STRUCTURE_LIMITS = ${JSON.stringify(CARD_STAGE_FACADE_STRUCTURE_LIMITS)};
+  var TOKEN_RE = /^[A-Za-z0-9_-]{1,64}$/;
+  var TAG_RE = /^[a-z][a-z0-9_-]{0,63}$/;
+  var DATA_ATTRIBUTE_RE = /^data-[a-z0-9][a-z0-9_-]{0,63}$/;
+  var DISPLAY_RE = /^[a-z][a-z -]{0,47}$/;
+  var SAFE_ATTRIBUTE_KEYS = { role: true, 'aria-hidden': true, hidden: true, inert: true };
+  var SAFE_VISIBILITY = { visible: true, hidden: true, collapse: true };
   var domBaseline = null;
+  var domBaselineNodes = null;
   var domCompleteBaseline = null;
   var domObserver = null;
   var domMutations = { mutations: 0, addedElements: 0, removedElements: 0, addedTextNodes: 0, removedTextNodes: 0, attributeChanges: 0, characterDataChanges: 0 };
+  var windowGlobalBaseline = null;
   var IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
   var KNOWN_ERROR_NAME_RE = /^(Error|EvalError|RangeError|ReferenceError|SyntaxError|TypeError|URIError|AggregateError|DOMException|SecurityError|QuotaExceededError|NotAllowedError|InvalidStateError|DataCloneError|AbortError)$/;
 
@@ -1394,8 +1488,189 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       return !!element && (element.id === 'stage-status' || element.id === 'stage-badge');
     } catch (ignored) { return false; }
   }
+  function captureWindowGlobalsBaseline() {
+    windowGlobalBaseline = null;
+    try {
+      if (typeof nativeGetOwnPropertyNames !== 'function') return;
+      var names = nativeGetOwnPropertyNames(nativeWindow);
+      var known = new Set();
+      for (var i = 0; i < names.length; i += 1) if (typeof names[i] === 'string') known.add(names[i]);
+      windowGlobalBaseline = { names: known, count: known.size };
+    } catch (ignored) { windowGlobalBaseline = null; }
+  }
+  function collectWindowGlobals() {
+    var result = { observed: windowGlobalBaseline !== null, baselineCount: windowGlobalBaseline ? windowGlobalBaseline.count : 0, added: [], omitted: 0 };
+    if (windowGlobalBaseline === null) return result;
+    try {
+      var names = nativeGetOwnPropertyNames(nativeWindow);
+      for (var i = 0; i < names.length; i += 1) {
+        var name = names[i];
+        if (typeof name !== 'string' || windowGlobalBaseline.names.has(name)) continue;
+        if (name.length <= STRUCTURE_LIMITS.tokenLength && IDENTIFIER_RE.test(name)) {
+          if (result.added.length < STRUCTURE_LIMITS.windowGlobals) result.added.push(name);
+          else bump(result, 'omitted');
+        } else bump(result, 'omitted');
+      }
+    } catch (ignored) {}
+    return result;
+  }
+  function readStructureNodeRef(element, includeAttributes) {
+    if (!element || element.nodeType !== 1) return null;
+    var tag = 'unknown';
+    try {
+      var rawTag = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : '';
+      if (TAG_RE.test(rawTag)) tag = rawTag;
+    } catch (ignored) {}
+    var id = null;
+    try { var rawId = element.id; if (typeof rawId === 'string' && rawId.length <= STRUCTURE_LIMITS.tokenLength && TOKEN_RE.test(rawId)) id = rawId; } catch (ignored) {}
+    var classes = [];
+    var omittedClasses = 0;
+    try {
+      var tokens = element.classList;
+      var total = tokens && typeof tokens.length === 'number' ? tokens.length : 0;
+      var scanned = Math.min(total, STRUCTURE_LIMITS.classes + 32);
+      for (var i = 0; i < scanned; i += 1) {
+        var token = tokens[i];
+        if (classes.length < STRUCTURE_LIMITS.classes && typeof token === 'string' && token.length <= STRUCTURE_LIMITS.tokenLength && TOKEN_RE.test(token)) classes.push(token);
+        else omittedClasses += 1;
+      }
+      if (total > scanned) omittedClasses += total - scanned;
+    } catch (ignored) {}
+    if (omittedClasses > MAX_COUNTER) omittedClasses = MAX_COUNTER;
+    var ref = { tag: tag, id: id, classes: classes, omittedClasses: omittedClasses };
+    if (includeAttributes === true) {
+      var attributeKeys = [];
+      var omittedAttributeKeys = 0;
+      try {
+        var attributes = element.attributes;
+        var attributeCount = attributes && typeof attributes.length === 'number' ? attributes.length : 0;
+        for (var a = 0; a < attributeCount; a += 1) {
+          var attribute = attributes.item(a);
+          var rawName = attribute && typeof attribute.name === 'string' ? attribute.name.toLowerCase() : '';
+          if (rawName === 'id' || rawName === 'class' || rawName === '') continue;
+          if (SAFE_ATTRIBUTE_KEYS[rawName] === true || DATA_ATTRIBUTE_RE.test(rawName)) {
+            if (attributeKeys.length < STRUCTURE_LIMITS.attributeKeys) attributeKeys.push(rawName);
+            else omittedAttributeKeys += 1;
+          } else omittedAttributeKeys += 1;
+        }
+      } catch (ignored) {}
+      if (omittedAttributeKeys > MAX_COUNTER) omittedAttributeKeys = MAX_COUNTER;
+      ref.attributeKeys = attributeKeys;
+      ref.omittedAttributeKeys = omittedAttributeKeys;
+    }
+    return ref;
+  }
+  function describeStructureElement(element) {
+    var ref = readStructureNodeRef(element, true);
+    if (ref === null) return null;
+    var display = 'unknown';
+    var visibility = 'unknown';
+    try {
+      var style = nativeGetComputedStyle ? nativeGetComputedStyle(element) : null;
+      if (style) {
+        var rawDisplay = style.display;
+        var rawVisibility = style.visibility;
+        if (typeof rawDisplay === 'string' && rawDisplay.length <= 48 && DISPLAY_RE.test(rawDisplay)) display = rawDisplay;
+        if (typeof rawVisibility === 'string' && SAFE_VISIBILITY[rawVisibility] === true) visibility = rawVisibility;
+      }
+    } catch (ignored) {}
+    ref.display = display;
+    ref.visibility = visibility;
+    var inert = false;
+    try { inert = element.inert === true; } catch (ignored) {}
+    ref.inert = inert;
+    var openShadowRoot = false;
+    try { openShadowRoot = element.shadowRoot !== null && element.shadowRoot !== undefined; } catch (ignored) {}
+    ref.openShadowRoot = openShadowRoot;
+    var textLength = 0;
+    try {
+      var text = element.textContent;
+      if (typeof text === 'string') textLength = Math.min(text.length, MAX_COUNTER);
+    } catch (ignored) {}
+    ref.textLength = textLength;
+    var childElementCount = 0;
+    try { childElementCount = Math.min(element.childElementCount, MAX_COUNTER); } catch (ignored) {}
+    ref.childElementCount = childElementCount;
+    var parents = [];
+    var parentChainTruncated = false;
+    try {
+      var parent = element.parentElement;
+      while (parent) {
+        if (parents.length >= STRUCTURE_LIMITS.parentChain) { parentChainTruncated = true; break; }
+        var parentRef = readStructureNodeRef(parent, false);
+        if (parentRef !== null) parents.push(parentRef);
+        parent = parent.parentElement;
+      }
+    } catch (ignored) {}
+    ref.parents = parents;
+    ref.parentChainTruncated = parentChainTruncated;
+    return ref;
+  }
+  function collectElementList(collection, limit) {
+    var info = { total: 0, omitted: 0, elements: [] };
+    if (!collection) return info;
+    for (var i = 0; i < collection.length; i += 1) {
+      info.total += 1;
+      if (info.elements.length >= limit) { info.omitted += 1; continue; }
+      var entry = null;
+      try { entry = describeStructureElement(collection[i]); } catch (ignored) { entry = null; }
+      if (entry === null) { info.omitted += 1; continue; }
+      info.elements.push(entry);
+    }
+    if (info.total > MAX_COUNTER) info.total = MAX_COUNTER;
+    if (info.omitted > MAX_COUNTER) info.omitted = MAX_COUNTER;
+    return info;
+  }
+  function collectDomStructure() {
+    var result = { addedTotal: 0, addedOmitted: 0, added: [], bodyChildrenTotal: 0, bodyChildrenOmitted: 0, bodyChildren: [], openShadowRoots: 0, customElementCount: 0, selectors: {} };
+    var doc = nativeWindow.document;
+    var added = [];
+    try {
+      var all = doc.getElementsByTagName('*');
+      for (var i = 0; i < all.length; i += 1) {
+        var element = all[i];
+        try {
+          if (domBaselineNodes !== null && !domBaselineNodes.has(element)) {
+            result.addedTotal += 1;
+            if (added.length < STRUCTURE_LIMITS.elements) added.push(element);
+            else result.addedOmitted += 1;
+          }
+        } catch (ignored) {}
+        try { if (element.shadowRoot) result.openShadowRoots += 1; } catch (ignored) {}
+        try { var tag = typeof element.tagName === 'string' ? element.tagName : ''; if (tag.indexOf('-') > 0) result.customElementCount += 1; } catch (ignored) {}
+      }
+    } catch (ignored) {}
+    try {
+      var addedInfo = collectElementList(added, STRUCTURE_LIMITS.elements);
+      result.added = addedInfo.elements;
+      result.addedOmitted += addedInfo.omitted;
+      result.addedTotal = Math.min(result.addedTotal, MAX_COUNTER);
+      result.addedOmitted = Math.min(result.addedOmitted, MAX_COUNTER);
+    } catch (ignored) {}
+    try {
+      var bodyInfo = collectElementList(doc.body ? doc.body.children : null, STRUCTURE_LIMITS.bodyChildren);
+      result.bodyChildren = bodyInfo.elements;
+      result.bodyChildrenTotal = bodyInfo.total;
+      result.bodyChildrenOmitted = bodyInfo.omitted;
+    } catch (ignored) {}
+    if (result.openShadowRoots > MAX_COUNTER) result.openShadowRoots = MAX_COUNTER;
+    if (result.customElementCount > MAX_COUNTER) result.customElementCount = MAX_COUNTER;
+    for (var s = 0; s < STRUCTURE_SELECTORS.length; s += 1) {
+      var matched = false;
+      try { matched = nativeQuerySelector !== null && nativeQuerySelector.call(doc, STRUCTURE_SELECTORS[s]) !== null; } catch (ignored) { matched = false; }
+      result.selectors[STRUCTURE_SELECTORS[s]] = matched;
+    }
+    return result;
+  }
   function startDomObservation() {
     domBaseline = readDocumentSize();
+    domBaselineNodes = null;
+    try {
+      var initial = nativeWindow.document.getElementsByTagName('*');
+      var baselineNodes = new Set();
+      for (var n = 0; n < initial.length; n += 1) baselineNodes.add(initial[n]);
+      domBaselineNodes = baselineNodes;
+    } catch (ignored) { domBaselineNodes = null; }
     domCompleteBaseline = null;
     domMutations = { mutations: 0, addedElements: 0, removedElements: 0, addedTextNodes: 0, removedTextNodes: 0, attributeChanges: 0, characterDataChanges: 0 };
     if (typeof MutationObserver !== 'function') { domObserver = null; return; }
@@ -1433,15 +1708,21 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   function installTimerInstrumentation() {
     if (timersInstrumented) return;
     function noteDelay(rawDelay) {
+      var bucket = null;
       try {
         var delay = Number(rawDelay);
         if (!isFinite(delay) || delay < 0) delay = 0;
         if (delay > MAX_TIMER_DELAY) delay = MAX_TIMER_DELAY;
         delay = Math.floor(delay);
+        bucket = timerDelayBucket(delay);
+        bump(timerStats.delayBuckets, bucket);
+        timerStats.lastScheduledDelaysMs.push(delay);
+        if (timerStats.lastScheduledDelaysMs.length > STRUCTURE_LIMITS.lastDelays) timerStats.lastScheduledDelaysMs.shift();
         if (delay > timerStats.maxDelayMs) timerStats.maxDelayMs = delay;
         if (delay >= 1000) bump(timerStats, 'delaysAtLeast1s');
         if (delay >= 5000) bump(timerStats, 'delaysAtLeast5s');
       } catch (ignored) {}
+      return bucket;
     }
     function wrapScheduler(kind, nativeFn) {
       if (typeof nativeFn !== 'function') return null;
@@ -1452,7 +1733,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         }
         var args = Array.prototype.slice.call(arguments);
         var repeat = kind === 'interval';
-        noteDelay(delay);
+        var bucket = noteDelay(delay);
         bump(timerStats, 'scheduled');
         if (repeat) bump(timerStats, 'intervalsScheduled');
         var functionCallback = typeof callback === 'function';
@@ -1460,19 +1741,22 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         if (functionCallback) {
           args[0] = function () {
             if (repeat) { bump(timerStats, 'intervalTicks'); bump(timerStats, 'fired'); }
-            else { trackedTimers.delete(id); bump(timerStats, 'fired'); }
+            else { removeTrackedTimer(id); bump(timerStats, 'fired'); }
             return callback.apply(this, arguments);
           };
         }
         id = nativeFn.apply(nativeWindow, args);
-        trackedTimers.set(id, { repeat: repeat });
+        trackedTimers.set(id, { repeat: repeat, bucket: bucket });
+        if (repeat) bump(timerStats, 'pendingIntervals');
+        else bump(timerStats, 'pendingTimeouts');
+        if (bucket !== null) bump(timerStats.pendingDelayBuckets, bucket);
         return id;
       };
     }
     function wrapClear(nativeFn) {
       if (typeof nativeFn !== 'function') return null;
       return function (id) {
-        if (trackedTimers.delete(id)) bump(timerStats, 'cleared');
+        if (removeTrackedTimer(id)) bump(timerStats, 'cleared');
         return nativeFn.apply(nativeWindow, arguments);
       };
     }
@@ -1530,12 +1814,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         fired: timerStats.fired,
         cleared: timerStats.cleared,
         pending: trackedTimers.size,
+        pendingTimeouts: timerStats.pendingTimeouts,
+        pendingIntervals: timerStats.pendingIntervals,
         intervalsScheduled: timerStats.intervalsScheduled,
         intervalTicks: timerStats.intervalTicks,
         maxDelayMs: timerStats.maxDelayMs,
         delaysAtLeast1s: timerStats.delaysAtLeast1s,
         delaysAtLeast5s: timerStats.delaysAtLeast5s,
-        trackingCapped: timerStats.trackingCapped === true
+        trackingCapped: timerStats.trackingCapped === true,
+        delayBuckets: copyDelayBuckets(timerStats.delayBuckets),
+        pendingDelayBuckets: copyDelayBuckets(timerStats.pendingDelayBuckets),
+        lastScheduledDelaysMs: timerStats.lastScheduledDelaysMs.slice()
       },
       dom: {
         observed: domObserver !== null,
@@ -1553,9 +1842,11 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         addedTextNodes: domMutations.addedTextNodes,
         removedTextNodes: domMutations.removedTextNodes,
         attributeChanges: domMutations.attributeChanges,
-        characterDataChanges: domMutations.characterDataChanges
+        characterDataChanges: domMutations.characterDataChanges,
+        structure: sequence === TELEMETRY_DELAYS.length ? collectDomStructure() : null
       },
       globals: presentGlobalApis(),
+      windowGlobals: collectWindowGlobals(),
       jquery: {
         active: jqueryRuntime !== null && jqueryLoadedVersion === JQUERY_VERSION,
         version: jqueryLoadedVersion,
@@ -1598,6 +1889,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     loadVendorJquery();
     installTimerInstrumentation();
     startDomObservation();
+    captureWindowGlobalsBaseline();
     function next() {
       if (index >= received) { finish(); return; }
       var item = scripts[index];
