@@ -3,9 +3,15 @@
 Replacement strings are treated as plain templates; nothing is evaluated as code.
 This mirrors the browser engine in ``src/utils/stRegex.ts`` for the subset the
 backend needs: ``/pattern/flags`` literal parsing, ``{{match}}``/``$n``/``$<name>``
-capture expansion and capture trimming. Macros are NOT expanded here (neither in
-``find_regex``, replacement text, nor ``trim_strings``); rules relying on them
-run with their literal text or are skipped when the pattern fails to compile.
+capture expansion and capture trimming. Macro expansion is optional and driven
+by a caller-supplied static mapping of identity fields: with ``macro_context``
+the rule follows ST's ``substituteRegex`` modes (1 = raw expansion of
+``find_regex``, 2 = expanded values escaped for regex metas/controls, 0/unknown
+= raw pattern), ``trim_strings`` items are macro-expanded before literal
+removal, and the final replacement (captures included) is macro-expanded per
+match. Only fixed values are substituted: unknown/dynamic macros stay literal,
+no variable operations or random/time sources are evaluated. Without
+``macro_context`` macros stay literal (legacy behaviour).
 
 Python ``re`` is not JavaScript RegExp: JS-only syntax outside simple named
 groups may fail to compile and is reported as a skipped rule. Catastrophic
@@ -52,6 +58,160 @@ def _field(rule: Mapping[str, Any], snake: str, camel: str, default: Any = None)
     if camel in rule and rule[camel] is not None:
         return rule[camel]
     return default
+
+
+_MACRO_TOKEN = re.compile(r"\{\{\s*([A-Za-z][A-Za-z0-9_-]*)\s*\}\}")
+_MACRO_NEVER = frozenset({"match"})
+_REGEX_MACRO_SPECIAL = frozenset("\n\r\t\v\f\0.^$*+?{}[]\\/|()")
+_REGEX_MACRO_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\v": "\\v", "\f": "\\f", "\0": "\\0"}
+_MACRO_BUILTINS = {"newline": "\n", "space": " ", "noop": ""}
+# Field name -> (snake/camel keys, lowercase macro aliases). Order is not significant.
+_CHAR_MACRO_FIELDS: tuple[tuple[tuple[str, ...], tuple[str, ...]], ...] = (
+    (("name", "charName"), ("char",)),
+    (("description", "charDescription"), ("description", "chardescription")),
+    (("personality", "charPersonality"), ("personality", "charpersonality")),
+    (("scenario", "charScenario"), ("scenario", "charscenario")),
+    (("charPrompt", "systemPrompt", "system_prompt", "system"), ("charprompt",)),
+    (("charInstruction", "postHistoryInstructions", "post_history_instructions", "jailbreak"), ("charinstruction", "posthistoryinstructions")),
+    (("mesExamples", "mesExample", "mes_example"), ("mesexamples",)),
+    (("mesExamplesRaw", "mesExample", "mes_example", "mesExamples"), ("mesexamplesraw",)),
+    (("charVersion", "version"), ("charversion",)),
+    (("charCreatorNotes", "creatorNotes", "creator_notes"), ("charcreatornotes", "creatornotes")),
+)
+
+
+def _first_text(mapping: Any, *keys: str) -> str:
+    if not isinstance(mapping, Mapping):
+        return ""
+    for key in keys:
+        value = mapping.get(key)
+        if isinstance(value, str) and value:
+            return value
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            return str(value)
+    return ""
+
+
+def _as_macro_values(macro_context: Any) -> dict[str, str] | None:
+    """Normalize a static macro mapping (or zero-arg callable) to lowercase keys; None disables expansion."""
+    if macro_context is None:
+        return None
+    source = macro_context() if callable(macro_context) else macro_context
+    if not isinstance(source, Mapping):
+        return {}
+    values: dict[str, str] = {}
+    for key, value in source.items():
+        if isinstance(key, str) and isinstance(value, str):
+            values[key.strip().lower()] = value
+    return values
+
+
+def build_static_macro_values(char: Mapping[str, Any] | None = None, persona: Mapping[str, Any] | str | None = None) -> dict[str, str]:
+    """Build deterministic identity-only macro values from character/persona data.
+
+    The result contains no chat state, time, RNG or variables, so using it cannot
+    cause side effects. Keys are lowercase; unknown macros are simply absent.
+    """
+    char = char if isinstance(char, Mapping) else {}
+    values: dict[str, str] = {}
+    for keys, aliases in _CHAR_MACRO_FIELDS:
+        text = _first_text(char, *keys)
+        for alias in aliases:
+            values[alias] = text
+    depth_prompt = _first_text(char, "charDepthPrompt", "char_depth_prompt")
+    if not depth_prompt:
+        extensions = char.get("extensions")
+        depth = extensions.get("depth_prompt") if isinstance(extensions, Mapping) else None
+        if isinstance(depth, Mapping):
+            depth_prompt = _first_text(depth, "prompt")
+    values["chardepthprompt"] = depth_prompt
+    if isinstance(persona, Mapping):
+        persona_name = _first_text(persona, "name", "personaName", "userName", "user_name", "username")
+        persona_description = _first_text(persona, "description", "personaDescription", "persona", "text")
+    elif isinstance(persona, str):
+        persona_name, persona_description = "", persona
+    else:
+        persona_name, persona_description = "", ""
+    persona_name = persona_name.strip() or "旅人"
+    char_name = values["char"]
+    values["user"] = persona_name
+    values["personaname"] = persona_name
+    values["persona"] = persona_description
+    # This backend only builds solo-character prompts, so group aliases resolve to the active character.
+    values["group"] = char_name
+    values["groupnotmuted"] = char_name
+    values["charifnotgroup"] = char_name
+    values["notchar"] = persona_name if persona_name.casefold() != char_name.casefold() else ""
+    return values
+
+
+def escape_regex_macro_value(value: str) -> str:
+    """Mirror ST's sanitizeRegexMacro: escape regex metacharacters and control characters."""
+    return "".join(_REGEX_MACRO_ESCAPES.get(ch) or ("\\" + ch if ch in _REGEX_MACRO_SPECIAL else ch) for ch in value)
+
+
+def expand_static_macros(
+    text: str,
+    macro_values: Mapping[str, str] | None,
+    *,
+    escape_regex: bool = False,
+    max_length: int | None = None,
+    limit_reason: str = "output_limit",
+) -> str:
+    """Single-pass substitution of fixed macro values; unknown/macro-like tokens stay literal.
+
+    Values are inserted verbatim (never re-scanned), so a value containing macro
+    syntax cannot trigger further expansion. ``None`` disables expansion entirely.
+    """
+    if macro_values is None or not isinstance(text, str) or "{{" not in text:
+        return text
+    parts: list[str] = []
+    size = 0
+    last = 0
+    changed = False
+    for match in _MACRO_TOKEN.finditer(text):
+        name = match.group(1).lower()
+        if name in _MACRO_NEVER:
+            continue
+        value = macro_values.get(name)
+        if value is None:
+            value = _MACRO_BUILTINS.get(name)
+        if value is None:
+            continue
+        piece = escape_regex_macro_value(value) if escape_regex else value
+        literal = text[last:match.start()]
+        size += len(literal) + len(piece)
+        if max_length is not None and size > max_length:
+            raise _RuleAbort(limit_reason)
+        parts.append(literal)
+        parts.append(piece)
+        last = match.end()
+        changed = True
+    if not changed:
+        return text
+    tail = text[last:]
+    size += len(tail)
+    if max_length is not None and size > max_length:
+        raise _RuleAbort(limit_reason)
+    parts.append(tail)
+    return "".join(parts)
+
+
+def substitute_regex_mode(rule: Mapping[str, Any]) -> int:
+    """Return ST's effective findRegex macro mode: 1 or 2, otherwise 0 (raw)."""
+    raw = _field(rule, "substitute_regex", "substituteRegex", 0)
+    if raw is None or isinstance(raw, bool):
+        return 0
+    if isinstance(raw, (int, float)):
+        number = float(raw)
+    elif isinstance(raw, str):
+        try:
+            number = float(raw.strip() or "nan")
+        except ValueError:
+            return 0
+    else:
+        return 0
+    return 1 if number == 1 else 2 if number == 2 else 0
 
 
 def parse_regex_literal(find_regex: str) -> tuple[str, str, bool] | str:
@@ -158,11 +318,15 @@ def _render_replacement(
     match: re.Match[str],
     trim_strings: tuple[str, ...],
     max_length: int,
+    macro_values: Mapping[str, str] | None = None,
+    intermediate_limit: int | None = None,
 ) -> str:
     full = match.group(0)
     groups = match.re.groupindex
     parts: list[str] = []
     size = 0
+    # The un-expanded template may be longer than the final output (macros can shrink), but stays bounded.
+    hard_limit = max_length + 262144 if intermediate_limit is None else max(intermediate_limit, max_length)
     for kind, value in tokens:
         if kind == "literal":
             piece = value
@@ -181,15 +345,27 @@ def _render_replacement(
                 if isinstance(captured, str):
                     piece = _clean(captured, trim_strings)
         size += len(piece)
-        if size > max_length:
+        if size > hard_limit:
             raise _RuleAbort("output_limit")
         if piece:
             parts.append(piece)
-    return "".join(parts)
+    rendered = "".join(parts)
+    # ST runs substituteParams on the final per-match template, so macros in literal text and in captured values expand here.
+    return expand_static_macros(rendered, macro_values, max_length=max_length, limit_reason="output_limit")
 
 
-def apply_rule(text: str, rule: Mapping[str, Any], limits: RegexLimits | None = None) -> tuple[str, int, str | None]:
-    """Apply one rule. Returns ``(new_text, replacements, error_reason)``; on error text is unchanged."""
+def apply_rule(
+    text: str,
+    rule: Mapping[str, Any],
+    limits: RegexLimits | None = None,
+    *,
+    macro_context: Any = None,
+) -> tuple[str, int, str | None]:
+    """Apply one rule. Returns ``(new_text, replacements, error_reason)``; on error text is unchanged.
+
+    ``macro_context`` is an optional static mapping (or zero-arg callable returning one)
+    of macro name -> literal value. When omitted, macros are left untouched.
+    """
     limits = limits or RegexLimits()
     if _field(rule, "disabled", "disabled", False):
         return text, 0, "disabled"
@@ -209,7 +385,25 @@ def apply_rule(text: str, rule: Mapping[str, Any], limits: RegexLimits | None = 
         return text, 0, None
     if len(text) > limits.max_input_length:
         return text, 0, "input_limit"
-    compiled = compile_rule(find_regex)
+    macro_values = _as_macro_values(macro_context)
+    find_source = find_regex
+    mode = substitute_regex_mode(rule)
+    if mode and macro_values is not None:
+        try:
+            find_source = expand_static_macros(
+                find_regex,
+                macro_values,
+                escape_regex=(mode == 2),
+                max_length=limits.max_pattern_length,
+                limit_reason="pattern_too_long",
+            )
+        except _RuleAbort as abort:
+            return text, 0, abort.reason
+        if find_source == "":
+            return text, 0, "empty_pattern"
+        if len(find_source) > limits.max_pattern_length:
+            return text, 0, "pattern_too_long"
+    compiled = compile_rule(find_source)
     if isinstance(compiled, str):
         return text, 0, compiled
     pattern, global_replace = compiled
@@ -225,7 +419,14 @@ def apply_rule(text: str, rule: Mapping[str, Any], limits: RegexLimits | None = 
         if len(item) > limits.max_trim_string_length:
             return text, 0, "trim_limit"
         if item:
-            trim_strings.append(item)
+            try:
+                expanded_trim = expand_static_macros(
+                    item, macro_values, max_length=limits.max_trim_string_length, limit_reason="trim_limit"
+                )
+            except _RuleAbort as abort:
+                return text, 0, abort.reason
+            if expanded_trim:
+                trim_strings.append(expanded_trim)
     tokens = _parse_template(replace_string)
     matches = 0
     output_length = len(text)
@@ -235,8 +436,11 @@ def apply_rule(text: str, rule: Mapping[str, Any], limits: RegexLimits | None = 
         matches += 1
         if matches > limits.max_matches_per_rule:
             raise _RuleAbort("match_limit")
-        budget = limits.max_output_length - (output_length - len(match.group(0)))
-        replacement = _render_replacement(tokens, match, tuple(trim_strings), max(0, budget))
+        budget = max(0, limits.max_output_length - (output_length - len(match.group(0))))
+        replacement = _render_replacement(
+            tokens, match, tuple(trim_strings), budget, macro_values,
+            intermediate_limit=budget + limits.max_replacement_length,
+        )
         output_length += len(replacement) - len(match.group(0))
         if output_length > limits.max_output_length:
             raise _RuleAbort("output_limit")
@@ -294,13 +498,16 @@ def transform_text(
     placement: int,
     depth: int | None = None,
     limits: RegexLimits | None = None,
+    macro_context: Any = None,
 ) -> dict[str, Any]:
     """Run the prompt-pass rule chain over one message text.
 
     Returns ``{"text", "applied": [...], "skipped": [{"id","name","reason"}], "errors": [...]}``.
     Skipped/error entries carry identifiers and reasons only, never rule content.
+    ``macro_context`` is an optional static macro mapping (or zero-arg callable) shared by all rules.
     """
     limits = limits or RegexLimits()
+    macro_values = _as_macro_values(macro_context)
     current = text
     applied: list[dict[str, Any]] = []
     skipped: list[dict[str, Any]] = []
@@ -338,7 +545,7 @@ def transform_text(
             continue
         if current == "":
             continue
-        updated, replacements, error = apply_rule(current, rule, limits)
+        updated, replacements, error = apply_rule(current, rule, limits, macro_context=macro_values)
         if error:
             skipped.append({**ident, "reason": error})
             errors.append({**ident, "reason": error})
@@ -354,15 +561,19 @@ def apply_prompt_rules(
     rules: Iterable[Mapping[str, Any]],
     *,
     limits: RegexLimits | None = None,
+    macro_context: Any = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     """Apply prompt regexes to a chronological copy of the history.
 
     ``history`` items are ``{"role", "content"}`` oldest to newest. Depth is
     zero-based from the newest included message. User messages use placement 1
     and assistant messages placement 2. Returns new message dicts and a report
-    with counts only (no replacement text).
+    with counts only (no replacement text). ``macro_context`` is an optional
+    static macro mapping (or zero-arg callable) used for substituteRegex and
+    per-match replacement/capture/trim expansion.
     """
     rule_list = [rule for rule in rules if isinstance(rule, Mapping)]
+    macro_values = _as_macro_values(macro_context)
     source = [dict(message) for message in history]
     output: list[dict[str, Any]] = []
     applied: dict[tuple[str, str], dict[str, Any]] = {}
@@ -381,7 +592,7 @@ def apply_prompt_rules(
             output.append(message)
             continue
         depth = highest_depth - index
-        result = transform_text(content, rule_list, placement=placement, depth=depth, limits=limits)
+        result = transform_text(content, rule_list, placement=placement, depth=depth, limits=limits, macro_context=macro_values)
         for entry in result["skipped"]:
             reason = str(entry["reason"])
             skipped[reason] = skipped.get(reason, 0) + 1

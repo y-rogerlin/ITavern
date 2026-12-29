@@ -46,7 +46,7 @@ scope.onmessage = (event: MessageEvent<unknown>) => {
   const message = event.data;
   if (!isRunMessage(message)) return;
   try {
-    const result = applyRegexRule(message.text, message.rule, message.limits);
+    const result = applyRegexRule(message.text, message.rule, message.limits, { macroValues: message.macroValues });
     scope.postMessage({ type: 'st-regex/result', id: message.id, result });
   } catch (error) {
     scope.postMessage({ type: 'st-regex/error', id: message.id, error: serializeError(error) });

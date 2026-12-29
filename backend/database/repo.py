@@ -2690,7 +2690,9 @@ class Repo:
                 nonlocal compat_regex_report
                 if not regex_rules:
                     return items
-                rewritten, report = card_regex_engine.apply_prompt_rules(items, regex_rules)
+                # Deterministic identity-only macro values (no chat variables/time/RNG); the engine never runs variable setters.
+                macro_values = card_regex_engine.build_static_macro_values(char, macro_persona)
+                rewritten, report = card_regex_engine.apply_prompt_rules(items, regex_rules, macro_context=macro_values)
                 # The engine reports first-seen order while walking messages oldest-first.
                 # Expose applied rules in trusted array/position order instead.
                 order = {str(rule.get("id")): index for index, rule in enumerate(regex_rules) if rule.get("id") is not None}

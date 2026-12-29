@@ -269,7 +269,13 @@ export function normalizeRegexRule(
     if (typeof findRegex !== 'string') {
       throw new StRegexError('invalid-find-regex', 'findRegex must be a string.', 'findRegex');
     }
-    compileRegexLiteral(findRegex, resolved);
+    const substituteRegex = normalizeSubstituteRegex(source.substituteRegex);
+    if (substituteRegex === 0) {
+      compileRegexLiteral(findRegex, resolved);
+    } else {
+      // Macro-dependent patterns are compiled only after expansion (e.g. `{{char}}` is invalid under the `u` flag raw).
+      parseRegexLiteral(findRegex, resolved);
+    }
 
     const id = typeof source.id === 'string' && source.id.trim() !== ''
       ? source.id.trim()
@@ -290,7 +296,7 @@ export function normalizeRegexRule(
       runOnEdit: Boolean(source.runOnEdit),
       minDepth: normalizeDepth(source.minDepth),
       maxDepth: normalizeDepth(source.maxDepth),
-      substituteRegex: normalizeSubstituteRegex(source.substituteRegex),
+      substituteRegex,
       disabled: Boolean(source.disabled),
     };
     return { ok: true, rule };
@@ -327,6 +333,16 @@ export interface StRegexContext {
   isMarkdown?: boolean;
   isPrompt?: boolean;
   isEdit?: boolean;
+  /**
+   * Static, already-resolved macro values (identity fields such as char/user/persona/description).
+   * Providing this object enables substituteRegex 1/2 and per-match expansion of replacements,
+   * captures and trimStrings. Omit it to keep legacy literal behaviour. Unknown macros stay literal.
+   */
+  macroValues?: Record<string, string>;
+}
+
+export interface StRegexRunOptions {
+  macroValues?: Record<string, string>;
 }
 
 export type RegexSkipReason =
@@ -422,8 +438,8 @@ export function selectRegexRules(
       skipped.push(skipRule(rule, index, 'placement-mismatch', 'Rule does not include this placement.'));
       continue;
     }
-    if (rule.substituteRegex !== 0) {
-      skipped.push(skipRule(rule, index, 'unsupported-substitute-regex', 'Macro substitution in findRegex is not supported by this data-only engine.'));
+    if (rule.substituteRegex !== 0 && context.macroValues === undefined) {
+      skipped.push(skipRule(rule, index, 'unsupported-substitute-regex', 'Macro substitution in findRegex requires static macro values in this engine.'));
       continue;
     }
     eligible.push(rule);
@@ -494,6 +510,71 @@ function filterTrimmed(value: string, trimStrings: readonly string[]): string {
   return result;
 }
 
+const STATIC_MACRO_TOKEN = /\{\{\s*([A-Za-z][A-Za-z0-9_-]*)\s*\}\}/g;
+// Same character set as ST's sanitizeRegexMacro: regex metacharacters, the '/' delimiter and controls.
+const REGEX_MACRO_ESCAPE = /[\n\r\t\v\f\0.^$*+?{}[\]\\/|()]/g;
+const REGEX_MACRO_CONTROLS: ReadonlyMap<string, string> = new Map([
+  ['\n', '\\n'], ['\r', '\\r'], ['\t', '\\t'], ['\v', '\\v'], ['\f', '\\f'], ['\0', '\\0'],
+]);
+// A Map (not a plain object) so names like "constructor" or "__proto__" can never resolve inherited members.
+const MACRO_BUILTINS: ReadonlyMap<string, string> = new Map([['newline', '\n'], ['space', ' '], ['noop', '']]);
+
+function escapeRegexMacroValue(value: string): string {
+  return value.replace(REGEX_MACRO_ESCAPE, (char) => REGEX_MACRO_CONTROLS.get(char) ?? '\\' + char);
+}
+
+function normalizeMacroValues(macroValues: Record<string, string> | undefined): Map<string, string> | null {
+  if (macroValues === undefined || macroValues === null) return null;
+  if (typeof macroValues !== 'object' || Array.isArray(macroValues)) return new Map();
+  const values = new Map<string, string>();
+  for (const key of Object.keys(macroValues)) {
+    const value = macroValues[key];
+    if (typeof value === 'string') values.set(key.trim().toLowerCase(), value);
+  }
+  return values;
+}
+
+/**
+ * Single-pass substitution of static macro values (plus newline/space/noop). Values are inserted
+ * verbatim and never re-scanned; unknown macros and {{match}} stay literal. Nothing is executed.
+ */
+function expandStaticMacros(
+  text: string,
+  values: Map<string, string> | null,
+  options: { escapeRegex?: boolean; maxLength?: number; limitCode?: StRegexErrorCode } = {},
+): string {
+  if (values === null || text.length === 0 || !text.includes('{{')) return text;
+  const { escapeRegex = false, maxLength, limitCode = 'output-limit' } = options;
+  const parts: string[] = [];
+  let size = 0;
+  let last = 0;
+  let changed = false;
+  for (const match of text.matchAll(STATIC_MACRO_TOKEN)) {
+    const name = match[1].toLowerCase();
+    if (name === 'match') continue;
+    let value = values.get(name);
+    if (value === undefined) value = MACRO_BUILTINS.get(name);
+    if (value === undefined) continue;
+    const piece = escapeRegex ? escapeRegexMacroValue(value) : value;
+    const literal = text.slice(last, match.index);
+    size += literal.length + piece.length;
+    if (maxLength !== undefined && size > maxLength) {
+      throw new StRegexError(limitCode, 'Macro expansion exceeds the configured length limit.');
+    }
+    parts.push(literal, piece);
+    last = (match.index ?? 0) + match[0].length;
+    changed = true;
+  }
+  if (!changed) return text;
+  const tail = text.slice(last);
+  size += tail.length;
+  if (maxLength !== undefined && size > maxLength) {
+    throw new StRegexError(limitCode, 'Macro expansion exceeds the configured length limit.');
+  }
+  parts.push(tail);
+  return parts.join('');
+}
+
 function renderReplacement(
   tokens: readonly ReplacementToken[],
   fullMatch: string,
@@ -501,12 +582,16 @@ function renderReplacement(
   groups: Record<string, string | undefined> | undefined,
   trimStrings: readonly string[],
   maxLength: number,
+  macroValues: Map<string, string> | null,
+  intermediateLimit: number,
 ): string {
   const parts: string[] = [];
   let length = 0;
+  // The un-expanded template may be longer than the final output (macros can shrink), but stays bounded.
+  const hardLimit = Math.max(intermediateLimit, maxLength);
   const append = (piece: string) => {
     length += piece.length;
-    if (length > maxLength) {
+    if (length > hardLimit) {
       throw new StRegexError('output-limit', 'Rule output exceeds the configured length limit.');
     }
     if (piece.length > 0) parts.push(piece);
@@ -525,7 +610,9 @@ function renderReplacement(
       if (typeof value === 'string') append(clean(value));
     }
   }
-  return parts.join('');
+  const rendered = parts.join('');
+  // ST runs substituteParams on the final per-match template, so macros in literal text and captures expand here.
+  return expandStaticMacros(rendered, macroValues, { maxLength, limitCode: 'output-limit' });
 }
 
 const RULE_ERROR_CODES: ReadonlySet<string> = new Set<StRegexErrorCode>([
@@ -550,25 +637,46 @@ export function applyRegexRule(
   text: string,
   rule: StRegexRule,
   limits: Partial<StRegexLimits> = {},
+  options: StRegexRunOptions = {},
 ): StRegexRuleRunResult {
   if (typeof text !== 'string') throw new TypeError('text must be a string.');
   const resolved = resolveRegexLimits(limits);
   if (rule.disabled) return { text, replacements: 0 };
-  if (rule.substituteRegex !== 0) {
-    throw new StRegexError('unsupported-substitute-regex', 'Macro substitution in findRegex is not supported by this data-only engine.');
+  const macroValues = normalizeMacroValues(options.macroValues);
+  const substitute = normalizeSubstituteRegex(rule.substituteRegex);
+  if (substitute !== 0 && macroValues === null) {
+    throw new StRegexError('unsupported-substitute-regex', 'Macro substitution in findRegex requires static macro values in this engine.');
   }
   if (text.length > resolved.maxInputLength) {
     throw new StRegexError('input-limit', `Input exceeds the ${resolved.maxInputLength} character limit.`);
   }
   if (text.length === 0) return { text, replacements: 0 };
-  const regex = compileRegexLiteral(rule.findRegex, resolved);
+  let findRegex = rule.findRegex;
+  if (substitute !== 0 && macroValues !== null) {
+    findRegex = expandStaticMacros(findRegex, macroValues, {
+      escapeRegex: substitute === 2,
+      maxLength: resolved.maxPatternLength,
+      limitCode: 'pattern-too-long',
+    });
+    // ST's regexFromString returns undefined for an empty expanded source, which is a no-op.
+    if (findRegex.length === 0) return { text, replacements: 0 };
+  }
+  const regex = compileRegexLiteral(findRegex, resolved);
   if (typeof rule.replaceString !== 'string') {
     throw new StRegexError('invalid-replacement', 'replaceString must be a string.', 'replaceString');
   }
   if (rule.replaceString.length > resolved.maxReplacementLength) {
     throw new StRegexError('replacement-too-long', `replaceString exceeds the ${resolved.maxReplacementLength} character limit.`, 'replaceString');
   }
-  const trimStrings = normalizeTrimStrings(rule.trimStrings, resolved);
+  let trimStrings = normalizeTrimStrings(rule.trimStrings, resolved);
+  if (macroValues !== null && trimStrings.length > 0) {
+    trimStrings = trimStrings
+      .map((trim) => expandStaticMacros(trim, macroValues, {
+        maxLength: resolved.maxTrimStringLength,
+        limitCode: 'trim-limit',
+      }))
+      .filter((trim) => trim.length > 0);
+  }
   const tokens = parseReplacementTemplate(rule.replaceString);
   regex.lastIndex = 0;
   let replacements = 0;
@@ -585,7 +693,8 @@ export function applyRegexRule(
     const captures = args.slice(1, capturesEnd);
     const groups = hasGroups ? tail as Record<string, string | undefined> : undefined;
     const unchangedBudget = resolved.maxOutputLength - (outputLength - fullMatch.length);
-    const replacement = renderReplacement(tokens, fullMatch, captures, groups, trimStrings, Math.max(0, unchangedBudget));
+    const budget = Math.max(0, unchangedBudget);
+    const replacement = renderReplacement(tokens, fullMatch, captures, groups, trimStrings, budget, macroValues, budget + resolved.maxReplacementLength);
     outputLength += replacement.length - fullMatch.length;
     if (outputLength > resolved.maxOutputLength) {
       throw new StRegexError('output-limit', `Rule output exceeds the ${resolved.maxOutputLength} character limit.`);
@@ -638,7 +747,7 @@ export function transformRegexText(
 
   for (const { rule, index } of withinBudget) {
     try {
-      const result = applyRegexRule(current, rule, resolved);
+      const result = applyRegexRule(current, rule, resolved, { macroValues: context.macroValues });
       current = result.text;
       if (result.replacements > 0) {
         applied.push({ index, id: rule.id, name: rule.name, sourceIndex: rule.sourceIndex, replacements: result.replacements });
@@ -658,6 +767,8 @@ export interface StRegexWorkerRunRequest {
   text: string;
   rule: StRegexRule;
   limits: StRegexLimits;
+  /** Static identity-only macro values resolved by the UI; never executable data. */
+  macroValues?: Record<string, string>;
 }
 
 export interface StRegexWorkerErrorData {
@@ -865,6 +976,7 @@ export async function transformRegexTextInWorker(
         }
       }
       const request: StRegexWorkerRunRequest = { type: 'st-regex/run', id: nextId++, text: current, rule, limits: resolved };
+      if (context.macroValues !== undefined) request.macroValues = context.macroValues;
       try {
         const result = await requestWorkerRule(port, request, resolved.ruleTimeoutMs);
         current = result.text;

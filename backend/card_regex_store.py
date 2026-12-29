@@ -54,6 +54,7 @@ _SCHEMA = (
       source_fingerprint TEXT,
       created_at TEXT NOT NULL,
       updated_at TEXT NOT NULL,
+      substitute_regex INTEGER NOT NULL DEFAULT 0 CHECK (substitute_regex IN (0, 1, 2)),
       UNIQUE (character_id, position)
     )""",
     """CREATE TABLE IF NOT EXISTS character_regex_trust (
@@ -90,23 +91,39 @@ _SCHEMA = (
           revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
       WHERE character_id = OLD.character_id AND trusted = 1;
     END""",
-    """CREATE TRIGGER IF NOT EXISTS trg_character_regex_scripts_au_revoke_trust
+)
+
+# Recreated (not just IF NOT EXISTS) so databases migrated before substitute_regex was added
+# also revoke trust when that column is updated directly.
+_AU_TRIGGER = """CREATE TRIGGER trg_character_regex_scripts_au_revoke_trust
     AFTER UPDATE OF character_id, name, find_regex, replace_string, placement_json,
       markdown_only, prompt_only, run_on_edit, trim_strings_json, min_depth,
-      max_depth, disabled, position, source ON character_regex_scripts
+      max_depth, disabled, position, source, substitute_regex ON character_regex_scripts
     BEGIN
       UPDATE character_regex_trust
       SET trusted = 0, fingerprint = NULL, trusted_at = NULL,
           revoked_at = strftime('%Y-%m-%dT%H:%M:%SZ', 'now')
       WHERE character_id IN (OLD.character_id, NEW.character_id) AND trusted = 1;
-    END""",
-)
+    END"""
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create the additive regex/trust/version tables and triggers if absent."""
+    """Create the additive regex/trust/version tables and triggers if absent.
+
+    Idempotently adds ``substitute_regex`` (default 0) to pre-existing tables.
+    Adding the column does not alter stored rules or fingerprints, so existing
+    trust grants for unchanged rules remain valid.
+    """
     for statement in _SCHEMA:
         conn.execute(statement)
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(character_regex_scripts)").fetchall()}
+    if "substitute_regex" not in columns:
+        conn.execute(
+            "ALTER TABLE character_regex_scripts ADD COLUMN substitute_regex INTEGER NOT NULL DEFAULT 0 "
+            "CHECK (substitute_regex IN (0, 1, 2))"
+        )
+    conn.execute("DROP TRIGGER IF EXISTS trg_character_regex_scripts_au_revoke_trust")
+    conn.execute(_AU_TRIGGER)
 
 
 @contextmanager
@@ -176,6 +193,22 @@ def _as_int(value: Any, field: str, index: int, *, nullable: bool = False) -> in
     raise ValueError(f"regex rule {index}: {field} must be an integer")
 
 
+def _as_substitute_regex(value: Any) -> int:
+    """ST semantics: only numeric 1 and 2 select macro expansion; anything else is 0 (raw)."""
+    if value is None or isinstance(value, bool):
+        return 0
+    if isinstance(value, (int, float)):
+        number = float(value)
+    elif isinstance(value, str):
+        try:
+            number = float(value.strip() or "nan")
+        except ValueError:
+            return 0
+    else:
+        return 0
+    return 1 if number == 1 else 2 if number == 2 else 0
+
+
 def _as_list(value: Any, field: str, index: int) -> list[Any]:
     if value is None:
         return []
@@ -230,6 +263,7 @@ def _normalize_rule(rule: Any, index: int) -> dict[str, Any]:
         "min_depth": _as_int(_pick(rule, "min_depth", "minDepth", default=None), "min_depth", index, nullable=True),
         "max_depth": _as_int(_pick(rule, "max_depth", "maxDepth", default=None), "max_depth", index, nullable=True),
         "disabled": disabled,
+        "substitute_regex": _as_substitute_regex(_pick(rule, "substitute_regex", "substituteRegex", default=0)),
         "id": "" if rule_id is None else str(rule_id),
     }
     return normalized
@@ -244,11 +278,15 @@ def _normalize_rules(rules: Any) -> list[dict[str, Any]]:
 
 
 def _canonical_from_normalized(rule: Mapping[str, Any]) -> dict[str, Any]:
-    return {key: rule[key] for key in _CANONICAL_KEYS}
+    canonical = {key: rule[key] for key in _CANONICAL_KEYS}
+    # Absent/0 must hash exactly like pre-substituteRegex canonicals so existing grants stay valid.
+    if rule.get("substitute_regex"):
+        canonical["substitute_regex"] = rule["substitute_regex"]
+    return canonical
 
 
 def _canonical_from_row(row: sqlite3.Row) -> dict[str, Any]:
-    return {
+    canonical = {
         "name": row["name"],
         "find_regex": row["find_regex"],
         "replace_string": row["replace_string"],
@@ -261,6 +299,10 @@ def _canonical_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "max_depth": row["max_depth"],
         "disabled": bool(row["disabled"]),
     }
+    substitute = row["substitute_regex"] if "substitute_regex" in row.keys() else 0
+    if substitute:
+        canonical["substitute_regex"] = substitute
+    return canonical
 
 
 def canonical_rules(rules: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
@@ -292,6 +334,7 @@ def _current_fingerprint(conn: sqlite3.Connection, character_id: str) -> tuple[l
 
 
 def _rule_from_row(row: sqlite3.Row) -> dict[str, Any]:
+    substitute = row["substitute_regex"] if "substitute_regex" in row.keys() else 0
     return {
         "id": row["id"],
         "character_id": row["character_id"],
@@ -306,6 +349,8 @@ def _rule_from_row(row: sqlite3.Row) -> dict[str, Any]:
         "min_depth": row["min_depth"],
         "max_depth": row["max_depth"],
         "disabled": bool(row["disabled"]),
+        "substitute_regex": substitute,
+        "substituteRegex": substitute,
         "position": row["position"],
         "source": row["source"],
         "source_fingerprint": row["source_fingerprint"],
@@ -341,6 +386,8 @@ def mask_rule(rule: Mapping[str, Any]) -> dict[str, Any]:
         "position": rule.get("position") if isinstance(rule, Mapping) else None,
         "source": rule.get("source") if isinstance(rule, Mapping) else None,
         "disabled": normalized["disabled"],
+        "substitute_regex": normalized["substitute_regex"],
+        "substituteRegex": normalized["substitute_regex"],
         "placement": normalized["placement"],
         "markdown_only": normalized["markdown_only"],
         "prompt_only": normalized["prompt_only"],
@@ -429,8 +476,8 @@ def import_character_regexes(
                   id, character_id, name, find_regex, replace_string, placement_json,
                   markdown_only, prompt_only, run_on_edit, trim_strings_json,
                   min_depth, max_depth, disabled, position, source, source_fingerprint,
-                  created_at, updated_at
-                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
+                  created_at, updated_at, substitute_regex
+                ) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""",
                 (
                     script_id,
                     cid,
@@ -450,6 +497,7 @@ def import_character_regexes(
                     source_fp,
                     now,
                     now,
+                    rule["substitute_regex"],
                 ),
             )
         for index, script_id in enumerate(manual_ids):

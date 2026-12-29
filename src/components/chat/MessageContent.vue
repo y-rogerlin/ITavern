@@ -4,12 +4,55 @@ import { cachedMessage, renderMessage, renderStats, type RenderOptions } from '.
 import { looksLikeRichHtml } from '../../utils/safeHtml';
 import { ST_REGEX_PLACEMENT, transformRegexTextInWorker, type StRegexContext, type StRegexSkippedRule, type StRegexTransformResult } from '../../utils/stRegex';
 import { useSettingsStore } from '../../stores/settings';
+import { useCatalogStore } from '../../stores/catalog';
 import { cardRegexStates, ensureCharacterRegex, type CardRegexState } from '../../services/api';
 import SafeCardHtml from './SafeCardHtml.vue';
 
 const props = defineProps<{ text: string; streaming?: boolean; characterId?: string | null; depth?: number | null }>();
 const emit = defineEmits<{ (e: 'layout'): void }>();
 const settings = useSettingsStore();
+const catalog = useCatalogStore();
+
+function recordOf(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+function firstText(...values: unknown[]): string {
+  for (const value of values) if (typeof value === 'string' && value !== '') return value;
+  return '';
+}
+/** Static identity-only macro values (no chat variables/time/RNG), mirroring the backend prompt resolver. */
+function staticMacroValues(characterId: string | null): Record<string, string> {
+  const values: Record<string, string> = {};
+  const character = characterId ? catalog.characters.find((item) => item.id === characterId) : undefined;
+  const charName = typeof character?.name === 'string' ? character.name : '';
+  const text = (value: unknown) => typeof value === 'string' ? value : '';
+  values.char = charName;
+  values.description = text(character?.description);
+  values.personality = text(character?.personality);
+  values.scenario = text(character?.scenario);
+  values.charprompt = text(character?.systemPrompt);
+  values.charinstruction = text(character?.postHistoryInstructions);
+  values.posthistoryinstructions = values.charinstruction;
+  values.mesexamples = text(character?.mesExample);
+  values.mesexamplesraw = values.mesexamples;
+  values.charversion = text(character?.version);
+  values.creatornotes = text(character?.creatorNotes);
+  values.charcreatornotes = values.creatornotes;
+  values.chardepthprompt = text(recordOf(recordOf(character?.extensions).depth_prompt).prompt);
+  values.charifnotgroup = charName;
+  values.group = charName;
+  values.groupnotmuted = charName;
+  const root = settings.prefs as unknown as Record<string, unknown>;
+  const top = recordOf(root.persona);
+  const flat = recordOf(root.settings);
+  const userName = firstText(top.name, flat.personaName, flat.userName, flat.user_name, root.personaName, root.userName).trim() || '旅人';
+  const personaDescription = firstText(top.description, flat.personaDescription, flat.persona, root.personaDescription);
+  values.user = userName;
+  values.personaname = userName;
+  values.persona = personaDescription;
+  values.notchar = userName.toLowerCase() !== charName.toLowerCase() ? userName : '';
+  return values;
+}
 const html = ref('');
 const rendered = ref(false);
 type DisplaySegment = { kind: 'markdown'; html: string } | { kind: 'card'; html: string };
@@ -124,6 +167,8 @@ async function update() {
   try {
     const context: StRegexContext = { placement: ST_REGEX_PLACEMENT.AI_OUTPUT, isMarkdown: true };
     if (typeof props.depth === 'number' && Number.isFinite(props.depth)) context.depth = props.depth;
+    // Static values only: substituteRegex modes and per-match replacement macros expand from these fixed fields.
+    context.macroValues = staticMacroValues(charId);
     result = await transformRegexTextInWorker(props.text, state.rules, context);
   } catch (err) {
     if (id !== requestId) return;
@@ -164,6 +209,10 @@ function onCardResize() { emit('layout'); }
 watch([
   () => props.text, () => props.streaming, () => settings.prefs.jsonRender, () => settings.prefs.htmlRender,
   () => props.characterId, () => props.depth,
+  () => {
+    const values = staticMacroValues(props.characterId || null);
+    return [values.char, values.user, values.persona, values.description, values.personality, values.scenario, values.charprompt, values.charinstruction, values.mesexamples, values.charversion, values.creatornotes, values.chardepthprompt].join('\u0000');
+  },
   () => {
     const state = regexState();
     return state ? [state.phase, state.trusted, state.effective, state.fingerprint ?? '', state.rules.length, state.rejected, state.missingRules, state.error].join('|') : 'none';

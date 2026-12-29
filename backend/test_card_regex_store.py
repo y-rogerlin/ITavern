@@ -135,6 +135,7 @@ class CardRegexStoreTests(unittest.TestCase):
                 "id", "character_id", "name", "find_regex", "replace_string", "placement_json",
                 "markdown_only", "prompt_only", "run_on_edit", "trim_strings_json", "min_depth",
                 "max_depth", "disabled", "position", "source", "source_fingerprint", "created_at", "updated_at",
+                "substitute_regex",
             ],
         )
         self.assertEqual(
