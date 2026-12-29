@@ -521,6 +521,17 @@ class Handler(BaseHTTPRequestHandler):
                 self._handle_card_stage_snapshot(); return
             if path == "/api/card-stage/generation-binding":
                 self._json(200, {"binding": self._card_stage_generation_service().binding_state()}, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}); return
+            if path == "/api/card-stage/generation-usage":
+                query = parse_qs(parsed.query)
+                character_id = (query.get("characterId") or query.get("character_id") or [None])[0]
+                token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
+                try:
+                    usage = self._card_stage_generation_service().generation_usage(character_id, raw_token=token)
+                except card_stage_gateway.StageLeaseError as exc:
+                    self._error(exc.status, exc.message, code=exc.code); return
+                except card_stage_generation_http.CardStageGenerationError as exc:
+                    self._error(exc.status, exc.message, code=exc.code, **exc.extra); return
+                self._json(200, usage, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}); return
             if path == "/api/card-stage/runtime-bundle":
                 token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
                 try:

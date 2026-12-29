@@ -6,17 +6,25 @@ sampling and credentials the trusted host chose. No real network is used.
 """
 from __future__ import annotations
 
+import contextlib
 import http.client
 import json
 import pathlib
 import shutil
+import sqlite3
 import tempfile
 import threading
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
+from unittest import mock
 
+from backend import card_stage_budget as durable
 from backend import card_stage_gateway as gateway
+from backend import card_stage_generation as generation
+from backend import card_stage_generation_http as generation_http
 from backend import main as backend_main
+from backend.database.repo import Repo
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 BODY = "/* SYNTHETIC_GENERATION_SCRIPT_CANARY */ globalThis.__generationProbe = 1;"
@@ -278,6 +286,25 @@ class CardStageGenerationHttpTests(unittest.TestCase):
         with backend_main.REPO.db() as conn:
             rows = [dict(r) for r in conn.execute("SELECT * FROM chat_model_calls ORDER BY rowid").fetchall()]
         return json.dumps(rows, ensure_ascii=False)
+
+    @contextlib.contextmanager
+    def temporary_service(self, *, repo=None, **kwargs):
+        original = self.server.card_stage_generation
+        service = generation_http.CardStageGenerationService(repo or backend_main.REPO, **kwargs)
+        self.server.card_stage_generation = service
+        try:
+            yield service
+        finally:
+            self.server.card_stage_generation = original
+            service.close()
+
+    def usage(self, cid=None, *, headers=None, query=True):
+        path = "/api/card-stage/generation-usage"
+        if query:
+            from urllib.parse import quote
+            path += "?characterId=" + quote(str(cid or ""), safe="")
+        hdrs = self.auth_headers() if headers is None else headers
+        return self.json_request("GET", path, headers=hdrs)
 
     # ---------------- authentication / authorization ----------------
 
@@ -723,7 +750,7 @@ class CardStageGenerationHttpTests(unittest.TestCase):
 
     # ---------------- budgets / concurrency ----------------
 
-    def test_15_call_budget_persists_across_calls_for_same_stage_lease(self):
+    def test_15_daily_call_budget_persists_across_calls_and_new_stage_leases(self):
         _other, bound = self.bound_stack()
         fx = self.setup_stage()
         sid, token = fx["sid"], fx["token"]
@@ -749,8 +776,14 @@ class CardStageGenerationHttpTests(unittest.TestCase):
         status, issued = self.issue(fx["cid"], sid)
         self.assertEqual(status, 200, issued)
         status, obj = self.generate(issued["leaseToken"], {"prompt": "new stage lease", "max_tokens": 8})
-        self.assertEqual(status, 200, obj)
-        self.assertEqual(len(_MockChatUpstream.requests), 9)
+        self.assertEqual(status, 429, obj)
+        self.assertEqual(obj["code"], "call_budget_exhausted")
+        self.assertEqual(len(_MockChatUpstream.requests), 8)
+        rows = self.calls(sid)
+        self.assertEqual(sum(1 for row in rows if row["status"] == "ok"), 8)
+        rejected = [row for row in rows if row["error"] == "call_budget_exhausted"]
+        self.assertEqual(len(rejected), 2)
+        self.assertTrue(all(row["mode"] == "card_stage" and row["status"] == "error" for row in rejected))
 
     def test_16_output_token_budget_is_shared_and_settled_across_calls(self):
         _other, bound = self.bound_stack()
@@ -856,6 +889,389 @@ class CardStageGenerationHttpTests(unittest.TestCase):
         self.assertEqual(len(rows), 2)
         self.assertEqual(rows[0]["status"], "ok")
         self.assertEqual(rows[1]["status"], "error")
+
+    # ---------------- durable per-character budgets ----------------
+
+    def test_19_durable_usage_survives_new_repo_and_service_on_same_database(self):
+        other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        with self.temporary_service() as first:
+            for index in range(8):
+                status, obj = self.generate(fx["token"], {"prompt": f"restart call {index}", "max_tokens": 8})
+                self.assertEqual(status, 200, (index, obj))
+            self.assertEqual(len(_MockChatUpstream.requests), 8)
+        # The first service and its in-memory gateway leases are now closed. Build a
+        # fresh Repo/service on the same SQLite file; neither quotas nor usage reset.
+        restarted_repo = Repo(self.data_dir)
+        with self.temporary_service(repo=restarted_repo) as restarted:
+            self.assertIs(restarted.repo, restarted_repo)
+            self.assertEqual(restarted.active_lease_count(), 0)
+            status, obj = self.generate(fx["token"], {"prompt": "after restart", "max_tokens": 8})
+            self.assertEqual(status, 429, obj)
+            self.assertEqual(obj["code"], "call_budget_exhausted")
+            self.assertEqual(len(_MockChatUpstream.requests), 8)
+            self.assertEqual(restarted.active_lease_count(), 1)
+            status, obj = self.bind(other["config"]["id"])
+            self.assertEqual(status, 200, obj)
+            status, issued = self.issue(fx["cid"], fx["sid"])
+            self.assertEqual(status, 200, issued)
+            status, obj = self.generate(issued["leaseToken"], {"prompt": "new lease and binding", "max_tokens": 8})
+            self.assertEqual(status, 429, obj)
+            self.assertEqual(obj["code"], "call_budget_exhausted")
+            self.assertEqual(len(_MockChatUpstream.requests), 8)
+            rows = self.calls(fx["sid"])
+            self.assertEqual(sum(1 for row in rows if row["status"] == "ok"), 8)
+            rejected = list(reversed([row for row in rows if row["error"] == "call_budget_exhausted"]))
+            self.assertEqual(len(rejected), 2)
+            self.assertTrue(all(row["mode"] == "card_stage" and row["status"] == "error" for row in rejected))
+            self.assertEqual(rejected[-1]["configId"], other["config"]["id"])
+
+    def test_20_usage_endpoint_reports_character_day_limits_and_requires_host_auth(self):
+        _other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        fixed = datetime(2026, 12, 29, 12, 0, tzinfo=timezone.utc)
+        limits = durable.BudgetLimits(max_calls=3, max_input_chars=1000, max_output_tokens=50)
+        with self.temporary_service(limits=limits, wall_clock=lambda: fixed):
+            status, obj = self.usage(headers={gateway.LEASE_HEADER: fx["token"]})
+            self.assertEqual(status, 401, obj)
+            status, obj = self.usage(headers={"Cookie": "lin_session=" + "x" * 32})
+            self.assertEqual(status, 401, obj)
+            expected_limits = {"calls": 3, "inputChars": 1000, "outputTokens": 50}
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual(status, 200, obj)
+            self.assertEqual(obj, {"day": "2026-12-29", "calls": 0, "inputChars": 0, "outputTokens": 0, "limits": expected_limits})
+            for bad in ("", "   "):
+                status, obj = self.usage(bad)
+                self.assertEqual(status, 400, obj)
+                self.assertEqual(obj["code"], "invalid_character_id")
+            status, obj = self.usage(query=False)
+            self.assertEqual(status, 400, obj)
+            self.assertEqual(obj["code"], "invalid_character_id")
+            prompt = "abcde"
+            status, obj = self.generate(fx["token"], {"prompt": prompt, "max_tokens": 10})
+            self.assertEqual(status, 200, obj)
+            expected = {"day": "2026-12-29", "calls": 1, "inputChars": 5, "outputTokens": 7, "limits": expected_limits}
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual(status, 200, obj)
+            self.assertEqual(obj, expected)
+            status, by_lease = self.usage(query=False, headers=self.auth_headers(lease=fx["token"]))
+            self.assertEqual(status, 200, by_lease)
+            self.assertEqual(by_lease, expected)
+            serialized = json.dumps((obj, by_lease))
+            self.assertNotIn(prompt, serialized)
+            self.assertNotIn(fx["token"], serialized)
+            self.assertNotIn("sk-bound-secret", serialized)
+            status, unknown = self.usage("char-without-usage")
+            self.assertEqual(status, 200, unknown)
+            self.assertEqual(unknown, {"day": "2026-12-29", "calls": 0, "inputChars": 0, "outputTokens": 0, "limits": expected_limits})
+
+    def test_21_input_character_budget_rejects_valid_overage_without_charging_invalid_payloads(self):
+        _other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        limits = durable.BudgetLimits(max_calls=10, max_input_chars=10, max_output_tokens=100)
+        with self.temporary_service(limits=limits):
+            status, obj = self.generate(fx["token"], {"prompt": "123456", "max_tokens": 10})
+            self.assertEqual(status, 200, obj)
+            self.assertEqual(len(_MockChatUpstream.requests), 1)
+            for bad, code in (({"prompt": "x" * 40000}, "prompt_too_long"), ({"prompt": "x", "model": "evil"}, "forbidden_override")):
+                status, obj = self.generate(fx["token"], bad)
+                self.assertEqual(status, 400, (code, obj))
+                self.assertEqual(obj["code"], code)
+            status, obj = self.generate(fx["token"], {"prompt": "12345", "max_tokens": 10})
+            self.assertEqual(status, 429, obj)
+            self.assertEqual(obj["code"], "input_budget_exhausted")
+            self.assertEqual(len(_MockChatUpstream.requests), 1)
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual(status, 200, obj)
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (1, 6, 7))
+            # Exactly reaching the daily character allowance is admitted.
+            status, obj = self.generate(fx["token"], {"prompt": "7890", "max_tokens": 10})
+            self.assertEqual(status, 200, obj)
+            self.assertEqual(len(_MockChatUpstream.requests), 2)
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (2, 10, 14))
+            rows = self.calls(fx["sid"])
+            self.assertEqual(sum(1 for row in rows if row["status"] == "ok"), 2)
+            self.assertEqual({row["error"] for row in rows if row["status"] == "error"},
+                             {"prompt_too_long", "forbidden_override", "input_budget_exhausted"})
+
+    def test_22_output_budget_records_reported_overshoot_verbatim_and_denies_the_next_call(self):
+        _other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        limits = durable.BudgetLimits(max_calls=5, max_input_chars=1000, max_output_tokens=20)
+        with self.temporary_service(limits=limits):
+            _MockChatUpstream.set_usage(prompt=1, completion=7, total=8)
+            status, obj = self.generate(fx["token"], {"prompt": "a", "max_tokens": 10})
+            self.assertEqual(status, 200, obj)
+            _MockChatUpstream.set_usage(prompt=1, completion=15, total=16)
+            status, obj = self.generate(fx["token"], {"prompt": "bb", "max_tokens": 10})
+            self.assertEqual(status, 200, obj)
+            self.assertEqual(obj["usage"], {"promptTokens": 1, "completionTokens": 15, "totalTokens": 16})
+            self.assertEqual([rec["body"]["max_tokens"] for rec in _MockChatUpstream.requests], [10, 10])
+            status, obj = self.generate(fx["token"], {"prompt": "c", "max_tokens": 1})
+            self.assertEqual(status, 429, obj)
+            self.assertEqual(obj["code"], "output_budget_exhausted")
+            self.assertEqual(len(_MockChatUpstream.requests), 2)
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual(status, 200, obj)
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (2, 3, 22))
+            rows = list(reversed(self.calls(fx["sid"])))
+            self.assertEqual([row["status"] for row in rows], ["ok", "ok", "error"])
+            self.assertEqual(rows[1]["completionTokens"], 15)
+            self.assertEqual(rows[2]["error"], "output_budget_exhausted")
+            self.assertEqual(rows[2]["configId"], bound["config"]["id"])
+
+    def test_23_upstream_errors_and_timeouts_retain_full_output_reservations(self):
+        _other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        limits = durable.BudgetLimits(max_calls=6, max_input_chars=1000, max_output_tokens=100)
+        transport = generation.GenerationBudget(call_timeout_seconds=0.2, lease_seconds=5)
+        cls = _MockChatUpstream
+        with self.temporary_service(limits=limits, budget=transport):
+            with cls.lock:
+                cls.status = 500
+            status, obj = self.generate(fx["token"], {"prompt": "err", "max_tokens": 16})
+            self.assertEqual(status, 502, obj)
+            self.assertEqual(obj["code"], "generation_failed")
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (1, 3, 16))
+            with cls.lock:
+                cls.status = 200
+            _MockChatUpstream.set_usage(prompt=1, completion=7, total=8)
+            status, obj = self.generate(fx["token"], {"prompt": "success", "max_tokens": 12})
+            self.assertEqual(status, 200, obj)
+            self.assertEqual(obj["usage"]["completionTokens"], 7)
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (2, 10, 23))
+            received, release = threading.Event(), threading.Event()
+            with cls.lock:
+                cls.gate_enabled = True
+                cls.gate_received = received
+                cls.gate_release = release
+            try:
+                status, obj = self.generate(fx["token"], {"prompt": "slow timeout", "max_tokens": 20})
+            finally:
+                release.set()
+            self.assertEqual(status, 504, obj)
+            self.assertEqual(obj["code"], "generation_timeout")
+            self.assertEqual((obj["result"]["status"], obj["result"]["error"], obj["result"]["text"]), ("timeout", "timeout", ""))
+            self.assertTrue(received.is_set())
+            self.assertEqual(len(cls.requests), 3)
+            self.assertEqual(cls.requests[-1]["body"]["max_tokens"], 20)
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (3, 22, 43))
+            rows = list(reversed(self.calls(fx["sid"])))
+            self.assertEqual([(row["status"], row["error"]) for row in rows],
+                             [("error", "invoker_error"), ("ok", ""), ("error", "timeout")])
+
+    def test_24_concurrent_http_calls_are_atomically_capped_by_durable_call_budget(self):
+        _other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        limits = durable.BudgetLimits(max_calls=2, max_input_chars=1000, max_output_tokens=100)
+        transport = generation.GenerationBudget(max_concurrent=4)
+        cls = _MockChatUpstream
+        release = threading.Event()
+        results: list[tuple[int, object] | None] = [None] * 5
+        with cls.lock:
+            cls.gate_enabled = True
+            cls.gate_received = threading.Event()
+            cls.gate_release = release
+        with self.temporary_service(limits=limits, budget=transport):
+            def invoke(index):
+                try:
+                    results[index] = self.generate(fx["token"], {"prompt": f"parallel {index}", "max_tokens": 8})
+                except Exception as exc:  # pragma: no cover - surfaced by assertions
+                    results[index] = (-1, repr(exc))
+
+            workers = [threading.Thread(target=invoke, args=(index,), daemon=True) for index in range(5)]
+            try:
+                for worker in workers:
+                    worker.start()
+                deadline = time.monotonic() + 8
+                while time.monotonic() < deadline and sum(result is not None for result in results) < 3:
+                    time.sleep(0.01)
+                self.assertEqual(sum(result is not None for result in results), 3, results)
+                self.assertEqual(len(cls.requests), 2, "only the two reserved calls may reach upstream")
+            finally:
+                release.set()
+                for worker in workers:
+                    worker.join(10)
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(len(cls.requests), 2)
+            statuses = [result[0] if result is not None else None for result in results]
+            self.assertEqual(sorted(statuses), [200, 200, 429, 429, 429])
+            denied = [result[1] for result in results if result is not None and result[0] == 429]
+            self.assertTrue(all(obj["code"] == "call_budget_exhausted" for obj in denied))
+            self.assertEqual(cls.requests[0]["body"]["max_tokens"], 8)
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual(status, 200, obj)
+            prompts = [rec["body"]["messages"][0]["content"] for rec in cls.requests]
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]),
+                             (2, sum(len(prompt) for prompt in prompts), 14))
+            rows = self.calls(fx["sid"])
+            self.assertEqual(len(rows), 5)
+            self.assertEqual(sum(1 for row in rows if row["status"] == "ok"), 2)
+            rejected = [row for row in rows if row["status"] != "ok"]
+            self.assertEqual(len(rejected), 3)
+            self.assertTrue(all(row["mode"] == "card_stage" and row["error"] == "call_budget_exhausted" for row in rejected))
+
+    def test_25_settlement_failure_fails_closed_logs_sanitized_and_keeps_the_hold(self):
+        _other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        limits = durable.BudgetLimits(max_calls=5, max_input_chars=1000, max_output_tokens=20)
+        prompt = "SETTLEMENT_PROMPT_CANARY_71d1"
+        with self.temporary_service(limits=limits):
+            canary = "SETTLEMENT_SECRET_CANARY_44f0 sk-settlement-secret"
+            with mock.patch.object(durable, "settle", side_effect=sqlite3.OperationalError(canary)):
+                with self.assertLogs("backend.card_stage_generation", level="WARNING") as captured:
+                    status, obj = self.generate(fx["token"], {"prompt": prompt, "max_tokens": 15})
+            self.assertEqual(status, 503, obj)
+            self.assertEqual(obj["code"], "accounting_error")
+            self.assertEqual(obj["result"]["status"], "error")
+            self.assertEqual(obj["result"]["error"], "accounting_error")
+            self.assertEqual(obj["result"]["text"], "")
+            self.assertEqual(obj["result"]["usage"], {"promptTokens": 0, "completionTokens": 0, "totalTokens": 0})
+            self.assertEqual(len(_MockChatUpstream.requests), 1)
+            serialized = json.dumps(obj) + "\n".join(captured.output)
+            for forbidden in ("SETTLEMENT_SECRET_CANARY", "sk-settlement-secret", "Synthetic card stage reply 42", prompt):
+                self.assertNotIn(forbidden, serialized)
+            self.assertIn("OperationalError", "\n".join(captured.output))
+            rows = self.calls(fx["sid"])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["mode"], rows[0]["status"], rows[0]["error"], rows[0]["configId"]),
+                             ("card_stage", "error", "accounting_error", bound["config"]["id"]))
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (1, len(prompt), 0))
+            with backend_main.REPO.db() as conn:
+                raw = durable.get_usage(conn, fx["cid"], day=durable.day_scope())
+            self.assertEqual((raw.calls, raw.input_chars, raw.output_tokens, raw.reserved_tokens),
+                             (1, len(prompt), 0, 15))
+            # The unfinalized hold remains charged, so another call cannot fit.
+            status, obj = self.generate(fx["token"], {"prompt": "after failed settlement", "max_tokens": 6})
+            self.assertEqual(status, 429, obj)
+            self.assertEqual(obj["code"], "output_budget_exhausted")
+            self.assertEqual(len(_MockChatUpstream.requests), 1)
+            self.assertEqual(len(self.calls(fx["sid"])), 2)
+
+    def test_26_reservation_store_failure_fails_closed_before_upstream(self):
+        _other, bound = self.bound_stack()
+        fx = self.setup_stage()
+        self.bind(bound["config"]["id"])
+        limits = durable.BudgetLimits(max_calls=5, max_input_chars=1000, max_output_tokens=100)
+        prompt = "RESERVATION_PROMPT_CANARY_92b2"
+        with self.temporary_service(limits=limits):
+            canary = "RESERVATION_SECRET_CANARY_8b9c sk-reservation-secret"
+            with mock.patch.object(durable, "reserve", side_effect=sqlite3.OperationalError(canary)):
+                with self.assertLogs("backend.card_stage_generation", level="WARNING") as captured:
+                    status, obj = self.generate(fx["token"], {"prompt": prompt, "max_tokens": 15})
+            self.assertEqual(status, 503, obj)
+            self.assertEqual(obj["code"], "budget_unavailable")
+            self.assertEqual(len(_MockChatUpstream.requests), 0)
+            logs = "\n".join(captured.output)
+            serialized = json.dumps(obj) + logs + self.raw_ledger_dump()
+            for forbidden in ("RESERVATION_SECRET_CANARY", "sk-reservation-secret", prompt, fx["token"]):
+                self.assertNotIn(forbidden, serialized)
+            self.assertIn("OperationalError", logs)
+            rows = self.calls(fx["sid"])
+            self.assertEqual(len(rows), 1)
+            self.assertEqual((rows[0]["mode"], rows[0]["status"], rows[0]["error"], rows[0]["configId"]),
+                             ("card_stage", "error", "budget_unavailable", bound["config"]["id"]))
+            status, obj = self.usage(fx["cid"])
+            self.assertEqual((obj["calls"], obj["inputChars"], obj["outputTokens"]), (0, 0, 0))
+
+    def test_27_environment_budget_limits_have_defaults_clamps_and_explicit_override(self):
+        env = generation_http
+        self.assertEqual(env.budget_limits_from_env({}), durable.BudgetLimits(max_calls=8, max_input_chars=200000, max_output_tokens=4096))
+        tuned = {
+            env.ENV_DAILY_CALLS: " 3 ", env.ENV_DAILY_INPUT_CHARS: "1200", env.ENV_DAILY_OUTPUT_TOKENS: "75",
+        }
+        self.assertEqual(env.budget_limits_from_env(tuned), durable.BudgetLimits(max_calls=3, max_input_chars=1200, max_output_tokens=75))
+        huge = {
+            env.ENV_DAILY_CALLS: str(env.MAX_DAILY_CALLS + 1),
+            env.ENV_DAILY_INPUT_CHARS: str(env.MAX_DAILY_INPUT_CHARS + 1),
+            env.ENV_DAILY_OUTPUT_TOKENS: str(env.MAX_DAILY_OUTPUT_TOKENS + 1),
+        }
+        self.assertEqual(env.budget_limits_from_env(huge), durable.BudgetLimits(
+            max_calls=env.MAX_DAILY_CALLS, max_input_chars=env.MAX_DAILY_INPUT_CHARS, max_output_tokens=env.MAX_DAILY_OUTPUT_TOKENS,
+        ))
+        nonpositive = {env.ENV_DAILY_CALLS: "-5", env.ENV_DAILY_INPUT_CHARS: "-1", env.ENV_DAILY_OUTPUT_TOKENS: "-100"}
+        self.assertEqual(env.budget_limits_from_env(nonpositive), durable.BudgetLimits(max_calls=0, max_input_chars=0, max_output_tokens=0))
+        invalid = {env.ENV_DAILY_CALLS: "many", env.ENV_DAILY_INPUT_CHARS: "2.5", env.ENV_DAILY_OUTPUT_TOKENS: ""}
+        self.assertEqual(env.budget_limits_from_env(invalid), durable.BudgetLimits(max_calls=8, max_input_chars=200000, max_output_tokens=4096))
+        with mock.patch.dict("os.environ", tuned):
+            with self.temporary_service() as configured:
+                self.assertEqual(configured.limits, durable.BudgetLimits(max_calls=3, max_input_chars=1200, max_output_tokens=75))
+            explicit = durable.BudgetLimits(max_calls=4, max_input_chars=4321, max_output_tokens=99)
+            with self.temporary_service(limits=explicit) as overridden:
+                self.assertEqual(overridden.limits, explicit)
+
+    def test_28_daily_budget_is_per_character_and_rolls_over_at_utc_midnight(self):
+        _other, bound = self.bound_stack()
+        self.bind(bound["config"]["id"])
+        clock = {"now": datetime(2026, 12, 30, 7, 30, tzinfo=timezone(timedelta(hours=8)))}
+        limits = durable.BudgetLimits(max_calls=1, max_input_chars=1000, max_output_tokens=100)
+        with self.temporary_service(limits=limits, wall_clock=lambda: clock["now"]):
+            first = self.setup_stage()
+            second = self.setup_stage()
+            status, obj = self.generate(first["token"], {"prompt": "first", "max_tokens": 8})
+            self.assertEqual(status, 200, obj)
+            status, obj = self.generate(first["token"], {"prompt": "second", "max_tokens": 8})
+            self.assertEqual(status, 429, obj)
+            self.assertEqual(obj["code"], "call_budget_exhausted")
+            status, usage = self.usage(first["cid"])
+            self.assertEqual(status, 200, usage)
+            self.assertEqual((usage["day"], usage["calls"], usage["inputChars"], usage["outputTokens"]), ("2026-12-29", 1, 5, 7))
+            status, obj = self.generate(second["token"], {"prompt": "other", "max_tokens": 8})
+            self.assertEqual(status, 200, obj)
+            status, usage = self.usage(second["cid"])
+            self.assertEqual((usage["day"], usage["calls"], usage["outputTokens"]), ("2026-12-29", 1, 7))
+            # Just after UTC midnight the same character receives a fresh daily allowance.
+            clock["now"] = datetime(2026, 12, 30, 0, 1, tzinfo=timezone.utc)
+            status, obj = self.generate(first["token"], {"prompt": "next day", "max_tokens": 8})
+            self.assertEqual(status, 200, obj)
+            status, usage = self.usage(first["cid"])
+            self.assertEqual((usage["day"], usage["calls"], usage["inputChars"], usage["outputTokens"]), ("2026-12-30", 1, 8, 7))
+            status, usage = self.usage(second["cid"])
+            self.assertEqual((usage["day"], usage["calls"], usage["inputChars"], usage["outputTokens"]), ("2026-12-30", 0, 0, 0))
+            self.assertEqual(len(_MockChatUpstream.requests), 3)
+
+    def test_29_configured_daily_limits_above_gateway_defaults_are_authoritative(self):
+        stack = self.make_chat_stack("Raised Limits", model="raised-model", api_key="sk-raised-secret", params={})
+        fx = self.setup_stage()
+        self.bind(stack["config"]["id"])
+        limits = durable.BudgetLimits(max_calls=11, max_input_chars=300000, max_output_tokens=6000)
+        _MockChatUpstream.set_usage(prompt=1, completion=500, total=501)
+        prompts = []
+        with self.temporary_service(limits=limits):
+            for index in range(11):
+                prefix = f"raised {index} "
+                prompt = prefix + "x" * (20000 - len(prefix))
+                prompts.append(prompt)
+                status, obj = self.generate(fx["token"], {"prompt": prompt, "max_tokens": 500})
+                self.assertEqual(status, 200, (index, obj))
+                self.assertEqual(obj["usage"]["completionTokens"], 500)
+            self.assertEqual(len(_MockChatUpstream.requests), 11)
+            self.assertEqual([rec["body"]["max_tokens"] for rec in _MockChatUpstream.requests], [500] * 11)
+            status, obj = self.generate(fx["token"], {"prompt": "twelve", "max_tokens": 500})
+            self.assertEqual(status, 429, obj)
+            self.assertEqual(obj["code"], "call_budget_exhausted")
+            self.assertEqual(len(_MockChatUpstream.requests), 11)
+            status, usage = self.usage(fx["cid"])
+            self.assertEqual(status, 200, usage)
+            self.assertEqual((usage["calls"], usage["inputChars"], usage["outputTokens"]), (11, sum(map(len, prompts)), 5500))
+            self.assertEqual(usage["limits"], {"calls": 11, "inputChars": 300000, "outputTokens": 6000})
+            rows = self.calls(fx["sid"])
+            self.assertEqual(sum(1 for row in rows if row["status"] == "ok"), 11)
+            self.assertEqual([row["error"] for row in rows if row["status"] != "ok"], ["call_budget_exhausted"])
+            self.assertNotIn("raised 0", self.raw_ledger_dump())
+            self.assertNotIn("x" * 100, self.raw_ledger_dump())
 
 
 if __name__ == "__main__":

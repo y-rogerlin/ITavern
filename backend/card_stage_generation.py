@@ -3,13 +3,16 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import math
 import secrets
 import threading
 import time
 import uuid
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Callable, Protocol
+
+_LOGGER = logging.getLogger(__name__)
 
 GENERATION_MODE = "card_stage"
 PROTOCOL_VERSION = "1"
@@ -166,6 +169,19 @@ class TrustedContext:
     binding: HostBinding | None
 
 
+class DurableGenerationBudget(Protocol):
+    """Trusted quota store called once before invocation and once at terminal settlement.
+
+    ``reserve`` raises ``GenerationRejected`` (for example from ``card_stage_budget``)
+    when a quota denies the call. Any other reservation or settlement exception is
+    treated as an accounting failure, which fails closed without exposing its text.
+    """
+
+    def reserve(self, context: TrustedContext, *, input_chars: int, max_output_tokens: int) -> Any: ...
+
+    def settle(self, reservation: Any, *, actual_output_tokens: int) -> None: ...
+
+
 @dataclass(frozen=True, slots=True)
 class GenerationBudget:
     """Per-lease fixed limits; reserve effective max_tokens, refunding unused completion allowance only on accepted success."""
@@ -256,6 +272,7 @@ class _CallState:
     reply: Any = None
     failed: bool = False
     terminal: bool = False
+    durable_reservation: Any = None
 
 
 @dataclass(slots=True)
@@ -471,7 +488,7 @@ def _build_request(normalized: _NormalizedInput, max_tokens: int, *, call_id: st
     )
 
 
-def _validated_reply(reply: Any, reserved_output_tokens: int) -> tuple[str, str | None, GenerationUsage] | None:
+def _validated_reply(reply: Any, reserved_output_tokens: int, *, allow_output_overshoot: bool = False) -> tuple[str, str | None, GenerationUsage] | None:
     if not isinstance(reply, GenerationResult):
         return None
     text = reply.text
@@ -491,27 +508,38 @@ def _validated_reply(reply: Any, reserved_output_tokens: int) -> tuple[str, str 
         if isinstance(value, bool) or not isinstance(value, int) or value < 0 or value > MAX_REPORTED_TOKENS:
             return None
         counts.append(value)
-    if counts[1] > reserved_output_tokens:
+    if counts[1] > reserved_output_tokens and not allow_output_overshoot:
         return None
     return text, finish_reason, GenerationUsage(prompt_tokens=counts[0], completion_tokens=counts[1], total_tokens=counts[2])
 
 
 class GenerationGateway:
-    """In-memory single-process gateway with unpersisted lease budgets; workers enforce deadlines cooperatively and a blocking invoker keeps its slot until exit."""
+    """Single-process gateway for leases, concurrency and deadlines.
+
+    Without ``durable_budget`` its call/input/output allowances are in-memory and
+    lease-scoped. With a hook those three allowances become authoritative in the
+    trusted store instead: local concurrency, expiry and timeouts still apply.
+    """
 
     def __init__(self, invoke: Callable[[GenerationRequest, HostBinding, threading.Event], GenerationResult], *,
                  on_ledger: Callable[[dict[str, Any]], Any] | None = None,
-                 default_budget: GenerationBudget | None = None, clock: Callable[[], float] | None = None):
-        """Wire the trusted invoker, ledger sink, default budget and monotonic clock; invoker failures stay sanitized."""
+                 default_budget: GenerationBudget | None = None, clock: Callable[[], float] | None = None,
+                 durable_budget: DurableGenerationBudget | None = None):
+        """Wire the trusted invoker, ledger sink, default budget, monotonic clock and optional durable quota hook."""
         if not callable(invoke):
             raise TypeError("invoke must be callable")
         if on_ledger is not None and not callable(on_ledger):
             raise TypeError("on_ledger must be callable")
         if clock is not None and not callable(clock):
             raise TypeError("clock must be callable")
+        if durable_budget is not None and not (
+            callable(getattr(durable_budget, "reserve", None)) and callable(getattr(durable_budget, "settle", None))
+        ):
+            raise TypeError("durable_budget must provide reserve and settle")
         self._invoke = invoke
         self._on_ledger = on_ledger
         self._clock = time.monotonic if clock is None else clock
+        self._durable_budget = durable_budget
         self._default_budget = _validate_budget(GenerationBudget() if default_budget is None else default_budget)
         self._lock = threading.Lock()
         self._condition = threading.Condition(self._lock)
@@ -662,6 +690,27 @@ class GenerationGateway:
             self._emit_rejected(call_id, lease_hash, lease, exc.code)
             raise
 
+        effective_max_tokens: int | None = None
+        durable_reservation: Any = None
+        if self._durable_budget is not None:
+            effective_max_tokens = (
+                min(DEFAULT_MAX_TOKENS, lease.budget.max_output_tokens) if normalized.max_tokens is None else normalized.max_tokens
+            )
+            try:
+                durable_reservation = self._durable_budget.reserve(
+                    lease.context, input_chars=normalized.input_chars, max_output_tokens=effective_max_tokens,
+                )
+                if durable_reservation is None:
+                    raise ValueError("durable budget returned no reservation")
+            except GenerationRejected as exc:
+                self._emit_rejected(call_id, lease_hash, lease, exc.code, stream=normalized.stream)
+                raise
+            except Exception as exc:
+                _LOGGER.warning("card stage generation budget reservation failed (%s)", type(exc).__name__)
+                refusal = GenerationRejected("budget_unavailable", "generation budget is unavailable", status=503)
+                self._emit_rejected(call_id, lease_hash, lease, refusal.code, stream=normalized.stream)
+                raise refusal from None
+
         call: _CallState | None = None
         with self._condition:
             now = self._clock()
@@ -676,47 +725,56 @@ class GenerationGateway:
                 refusal = GenerationRejected("lease_expired", "generation lease has expired", status=403)
             elif len(lease.active) >= budget.max_concurrent:
                 refusal = GenerationRejected("concurrency_limit", "generation concurrency limit reached", status=429)
-            elif lease.calls_started >= budget.max_calls:
-                refusal = GenerationRejected("call_budget_exhausted", "generation call budget exhausted", status=429)
-            elif lease.input_chars_used + normalized.input_chars > budget.max_input_chars:
-                refusal = GenerationRejected("input_budget_exhausted", "generation input character budget exhausted", status=429)
-            else:
-                available = lease.remaining_output_tokens
-                if available <= 0:
-                    refusal = GenerationRejected("output_budget_exhausted", "generation output token budget exhausted", status=429)
+            elif self._durable_budget is None:
+                if lease.calls_started >= budget.max_calls:
+                    refusal = GenerationRejected("call_budget_exhausted", "generation call budget exhausted", status=429)
+                elif lease.input_chars_used + normalized.input_chars > budget.max_input_chars:
+                    refusal = GenerationRejected("input_budget_exhausted", "generation input character budget exhausted", status=429)
                 else:
-                    effective_max_tokens = min(DEFAULT_MAX_TOKENS, available) if normalized.max_tokens is None else normalized.max_tokens
-                    if effective_max_tokens > available:
-                        refusal = GenerationRejected("output_budget_exhausted", "requested output tokens exceed the remaining lease budget", status=429)
+                    available = lease.remaining_output_tokens
+                    if available <= 0:
+                        refusal = GenerationRejected("output_budget_exhausted", "generation output token budget exhausted", status=429)
                     else:
-                        lease.remaining_output_tokens -= effective_max_tokens
-                        lease.calls_started += 1
-                        lease.input_chars_used += normalized.input_chars
-                        request = _build_request(normalized, effective_max_tokens, call_id=call_id,
-                                                 timeout_seconds=float(budget.call_timeout_seconds))
-                        call = _CallState(
-                            call_id=call_id, cancel_event=threading.Event(), deadline=now + float(budget.call_timeout_seconds),
-                            reserved_output_tokens=effective_max_tokens, started_at=now, stream=normalized.stream,
-                        )
-                        worker = threading.Thread(target=self._run_call, args=(lease, call, request), daemon=True,
-                                                  name="card-stage-generation")
-                        call.thread = worker
-                        lease.active[call_id] = call
-                        self._threads.add(worker)
-                        try:
-                            worker.start()
-                        except RuntimeError:
-                            lease.active.pop(call_id, None)
-                            self._threads.discard(worker)
-                            lease.remaining_output_tokens += effective_max_tokens
-                            lease.calls_started -= 1
-                            lease.input_chars_used -= normalized.input_chars
-                            call.terminal = True
-                            call = None
-                            refusal = GenerationRejected("worker_unavailable", "generation worker could not be started", status=503)
+                        effective_max_tokens = min(DEFAULT_MAX_TOKENS, available) if normalized.max_tokens is None else normalized.max_tokens
+                        if effective_max_tokens > available:
+                            refusal = GenerationRejected("output_budget_exhausted", "requested output tokens exceed the remaining lease budget", status=429)
+            if refusal is None and effective_max_tokens is not None:
+                previous_remaining = lease.remaining_output_tokens
+                if self._durable_budget is None:
+                    lease.remaining_output_tokens -= effective_max_tokens
+                else:
+                    # Local counters remain informational; the durable hook is the quota authority.
+                    lease.remaining_output_tokens = max(0, previous_remaining - effective_max_tokens)
+                lease.calls_started += 1
+                lease.input_chars_used += normalized.input_chars
+                request = _build_request(normalized, effective_max_tokens, call_id=call_id,
+                                         timeout_seconds=float(budget.call_timeout_seconds))
+                call = _CallState(
+                    call_id=call_id, cancel_event=threading.Event(), deadline=now + float(budget.call_timeout_seconds),
+                    reserved_output_tokens=effective_max_tokens, started_at=now, stream=normalized.stream,
+                    durable_reservation=durable_reservation,
+                )
+                worker = threading.Thread(target=self._run_call, args=(lease, call, request), daemon=True,
+                                          name="card-stage-generation")
+                call.thread = worker
+                lease.active[call_id] = call
+                self._threads.add(worker)
+                try:
+                    worker.start()
+                except RuntimeError:
+                    lease.active.pop(call_id, None)
+                    self._threads.discard(worker)
+                    lease.remaining_output_tokens = previous_remaining
+                    lease.calls_started -= 1
+                    lease.input_chars_used -= normalized.input_chars
+                    call.terminal = True
+                    call = None
+                    refusal = GenerationRejected("worker_unavailable", "generation worker could not be started", status=503)
         if refusal is not None or call is None:
             if refusal is None:
                 refusal = GenerationRejected("worker_unavailable", "generation worker could not be started", status=503)
+            if durable_reservation is not None and not self._settle_durable(durable_reservation, effective_max_tokens or 0):
+                refusal = GenerationRejected("accounting_error", "generation could not be accounted for", status=503)
             self._emit_rejected(call_id, lease_hash, lease, refusal.code, stream=normalized.stream)
             raise refusal
 
@@ -743,6 +801,17 @@ class GenerationGateway:
                 lease.active.pop(call.call_id, None)
                 self._threads.discard(threading.current_thread())
                 self._condition.notify_all()
+
+    def _settle_durable(self, reservation: Any, actual_output_tokens: int) -> bool:
+        budget = self._durable_budget
+        if budget is None:
+            return False
+        try:
+            budget.settle(reservation, actual_output_tokens=actual_output_tokens)
+            return True
+        except Exception as exc:
+            _LOGGER.warning("card stage generation budget settlement failed (%s)", type(exc).__name__)
+            return False
 
     def _finish_call(self, lease: _LeaseState, call: _CallState) -> GenerationResult:
         status = "error"
@@ -774,13 +843,21 @@ class GenerationGateway:
                         elif reply.status != "ok":
                             status, error = "error", "invoker_error"
                         else:
-                            validated = _validated_reply(reply, call.reserved_output_tokens)
+                            validated = _validated_reply(
+                                reply, call.reserved_output_tokens,
+                                allow_output_overshoot=self._durable_budget is not None,
+                            )
                             if validated is None:
                                 status, error = "error", "invalid_result"
                             else:
                                 text, finish_reason, usage = validated
                                 status, error = "ok", None
-                                lease.remaining_output_tokens += call.reserved_output_tokens - usage.completion_tokens
+                                if self._durable_budget is None:
+                                    lease.remaining_output_tokens += call.reserved_output_tokens - usage.completion_tokens
+                                else:
+                                    lease.remaining_output_tokens = max(
+                                        0, lease.remaining_output_tokens + call.reserved_output_tokens - usage.completion_tokens
+                                    )
                     break
                 if now >= call.deadline:
                     status, error = "timeout", "timeout"
@@ -794,6 +871,13 @@ class GenerationGateway:
                 call.cancel_event.set()
             duration_ms = max(0, int((self._clock() - call.started_at) * 1000.0))
 
+        if call.durable_reservation is not None:
+            # Only a positive trusted completion count settles to actual; failures,
+            # cancellation, timeout and absent/zero usage retain the whole hold.
+            charge = usage.completion_tokens if status == "ok" and usage.completion_tokens > 0 else call.reserved_output_tokens
+            if not self._settle_durable(call.durable_reservation, charge):
+                status, error = "error", "accounting_error"
+                text, finish_reason, usage = "", None, GenerationUsage()
         if status != "ok":
             text, finish_reason, usage = "", None, GenerationUsage()
         result = GenerationResult(
@@ -817,5 +901,5 @@ __all__ = [
     "HARD_MAX_INPUT_CHARS", "HARD_MAX_OUTPUT_TOKENS", "HARD_MAX_LEASE_SECONDS", "HARD_MAX_CALL_SECONDS",
     "EVENT_START", "EVENT_SUCCESS", "EVENT_ERROR", "EVENT_TIMEOUT", "EVENT_CANCELLED", "EVENT_REJECTED", "LEDGER_EVENTS",
     "GenerationRejected", "GenerationUsage", "GenerationResult", "HostBinding", "TrustedContext",
-    "GenerationBudget", "LeaseStatus", "GenerationMessage", "GenerationRequest", "GenerationGateway",
+    "GenerationBudget", "DurableGenerationBudget", "LeaseStatus", "GenerationMessage", "GenerationRequest", "GenerationGateway",
 ]

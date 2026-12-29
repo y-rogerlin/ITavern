@@ -5,21 +5,27 @@ configuration may be called is decided server-side from an explicit host setting
 (``settings.cardStage.scriptGenerationConfigId``) that only the dedicated,
 CSRF-protected host route can write. The card stage lease remains the capability:
 every call re-validates it through the snapshot gateway and maps it to one
-in-memory generation lease so call budgets persist across calls until the stage
-lease is superseded, revoked or expires. Nothing here logs or returns prompts,
-tokens, credentials or upstream response bodies.
+in-memory generation lease for concurrency, cancellation and deadlines. Calls,
+input characters and output tokens are charged to durable per-character UTC-day
+budgets in SQLite before the invoker starts, so they survive lease changes,
+rebinding and process restarts. Nothing here logs or returns prompts, tokens,
+credentials or upstream response bodies.
 """
 from __future__ import annotations
 
 import hashlib
+import os
 import threading
 import time
 from dataclasses import dataclass, replace
-from typing import Any, Callable
+from typing import Any, Callable, Mapping
 
-from backend import card_stage_gateway
+from backend import card_stage_budget, card_stage_gateway
 from backend.card_stage_generation import (
     GENERATION_MODE,
+    HARD_MAX_CALLS,
+    HARD_MAX_INPUT_CHARS,
+    HARD_MAX_OUTPUT_TOKENS,
     MAX_REPORTED_TOKENS,
     GenerationBudget,
     GenerationGateway,
@@ -37,6 +43,62 @@ SETTINGS_SECTION = "cardStage"
 BINDING_KEY = "scriptGenerationConfigId"
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_SETTING_BYTES = 16 * 1024
+
+DEFAULT_DAILY_CALLS = HARD_MAX_CALLS
+DEFAULT_DAILY_INPUT_CHARS = HARD_MAX_INPUT_CHARS
+DEFAULT_DAILY_OUTPUT_TOKENS = HARD_MAX_OUTPUT_TOKENS
+MAX_DAILY_CALLS = 10_000
+MAX_DAILY_INPUT_CHARS = 100_000_000
+MAX_DAILY_OUTPUT_TOKENS = 32_000_000
+ENV_DAILY_CALLS = "LIN_TAVERN_CARD_GEN_DAILY_CALLS"
+ENV_DAILY_INPUT_CHARS = "LIN_TAVERN_CARD_GEN_DAILY_INPUT_CHARS"
+ENV_DAILY_OUTPUT_TOKENS = "LIN_TAVERN_CARD_GEN_DAILY_OUTPUT_TOKENS"
+
+
+def _bounded_env_int(environ: Mapping[str, str], name: str, default: int, maximum: int) -> int:
+    raw = environ.get(name)
+    if not isinstance(raw, str) or not raw.strip():
+        return default
+    try:
+        value = int(raw.strip(), 10)
+    except ValueError:
+        return default
+    return max(0, min(value, maximum))
+
+
+def budget_limits_from_env(environ: Mapping[str, str] | None = None) -> card_stage_budget.BudgetLimits:
+    """Resolve host-tunable daily quotas; invalid values use defaults and out-of-range values clamp."""
+    source = os.environ if environ is None else environ
+    return card_stage_budget.BudgetLimits(
+        max_calls=_bounded_env_int(source, ENV_DAILY_CALLS, DEFAULT_DAILY_CALLS, MAX_DAILY_CALLS),
+        max_input_chars=_bounded_env_int(source, ENV_DAILY_INPUT_CHARS, DEFAULT_DAILY_INPUT_CHARS, MAX_DAILY_INPUT_CHARS),
+        max_output_tokens=_bounded_env_int(source, ENV_DAILY_OUTPUT_TOKENS, DEFAULT_DAILY_OUTPUT_TOKENS, MAX_DAILY_OUTPUT_TOKENS),
+    )
+
+
+class _DurableGenerationBudget:
+    """Adapts the SQLite budget store to the gateway's reserve/settle hook."""
+
+    def __init__(self, repo: Repo, limits: card_stage_budget.BudgetLimits, wall_clock: Callable[[], Any] | None):
+        self._repo = repo
+        self._limits = limits
+        self._wall_clock = wall_clock
+
+    def reserve(self, context: TrustedContext, *, input_chars: int, max_output_tokens: int) -> card_stage_budget.Reservation:
+        try:
+            with self._repo.db() as conn:
+                return card_stage_budget.reserve(
+                    conn, context.character_id, self._limits,
+                    input_chars=input_chars, max_output_tokens=max_output_tokens, clock=self._wall_clock,
+                )
+        except card_stage_budget.BudgetExceeded as exc:
+            raise GenerationRejected(exc.code, exc.message, status=429) from None
+
+    def settle(self, reservation: card_stage_budget.Reservation, *, actual_output_tokens: int) -> None:
+        with self._repo.db() as conn:
+            card_stage_budget.settle(
+                conn, reservation.id, actual_output_tokens=actual_output_tokens, clock=self._wall_clock,
+            )
 
 
 class CardStageGenerationError(Exception):
@@ -238,7 +300,13 @@ class _GenerationLease:
 
 
 class CardStageGenerationService:
-    """Process-local binding between verified stage leases and generation gateway leases."""
+    """Binding between verified stage leases, generation gateway leases and durable daily quotas.
+
+    ``budget`` controls transport concurrency and deadlines. ``limits`` controls
+    the durable per-character UTC-day call/input/output quotas; by default it is
+    read from the ``LIN_TAVERN_CARD_GEN_DAILY_*`` environment variables and can
+    be injected directly. ``wall_clock`` is the UTC clock used for day scoping.
+    """
 
     def __init__(
         self,
@@ -247,14 +315,26 @@ class CardStageGenerationService:
         invoker: Callable[[Any, HostBinding, threading.Event], GenerationResult] | None = None,
         budget: GenerationBudget | None = None,
         clock: Callable[[], float] | None = None,
+        limits: card_stage_budget.BudgetLimits | None = None,
+        wall_clock: Callable[[], Any] | None = None,
     ):
+        if limits is not None and not isinstance(limits, card_stage_budget.BudgetLimits):
+            raise TypeError("limits must be a BudgetLimits instance")
+        if wall_clock is not None and not callable(wall_clock):
+            raise TypeError("wall_clock must be callable")
         self.repo = repo
+        self.limits = limits if limits is not None else budget_limits_from_env()
+        self._wall_clock = wall_clock
         self._budget = budget if isinstance(budget, GenerationBudget) else GenerationBudget()
+        with repo.db() as conn:
+            card_stage_budget.ensure_schema(conn)
+        self._durable_budget = _DurableGenerationBudget(repo, self.limits, wall_clock)
         self._gateway = GenerationGateway(
             invoker if invoker is not None else _runtime_invoker(repo),
             on_ledger=self._on_ledger,
             default_budget=self._budget,
             clock=clock,
+            durable_budget=self._durable_budget,
         )
         self._lock = threading.Lock()
         self._leases: dict[str, _GenerationLease] = {}
@@ -466,6 +546,8 @@ class CardStageGenerationService:
         if result.ok:
             return 200, data
         error = result.error or ""
+        if error == "accounting_error":
+            return 503, {"error": "generation could not be accounted for", "code": "accounting_error", "result": data}
         if result.status == "timeout":
             return 504, {"error": "generation timed out", "code": "generation_timeout", "result": data}
         if result.status == "cancelled":
@@ -473,6 +555,43 @@ class CardStageGenerationService:
                 return 403, {"error": "generation was cancelled because its lease ended", "code": error, "result": data}
             return 409, {"error": "generation was cancelled", "code": "generation_cancelled", "result": data}
         return 502, {"error": "generation failed", "code": "generation_failed", "result": data}
+
+    def generation_usage(self, character_id: Any = None, *, raw_token: Any = None) -> dict[str, Any]:
+        """Return today's durable usage and configured limits for an explicitly named or lease-bound character."""
+        if (character_id is None or character_id == "") and raw_token:
+            character_id = self._stage_lease(raw_token).get("characterId")
+        if (
+            not isinstance(character_id, str) or not character_id.strip()
+            or len(character_id) > card_stage_budget.MAX_OWNER_CHARS
+            or any(ord(ch) < 32 or ord(ch) == 127 for ch in character_id)
+        ):
+            raise CardStageGenerationError(
+                "invalid_character_id", "a valid characterId query parameter or stage lease is required", status=400,
+            )
+        try:
+            character_id.encode("utf-8")
+        except UnicodeEncodeError:
+            raise CardStageGenerationError("invalid_character_id", "characterId is invalid", status=400) from None
+        try:
+            scope = card_stage_budget.day_scope(self._wall_clock)
+            with self.repo.db() as conn:
+                usage = card_stage_budget.get_usage(conn, character_id, day=scope)
+        except Exception:
+            raise CardStageGenerationError(
+                "generation_unavailable", "generation usage is unavailable", status=503, reason="budget_store_unavailable",
+            ) from None
+        limits = self.limits
+        return {
+            "day": scope[len("day:"):],
+            "calls": usage.calls,
+            "inputChars": usage.input_chars,
+            "outputTokens": usage.output_tokens,
+            "limits": {
+                "calls": limits.max_calls,
+                "inputChars": limits.max_input_chars,
+                "outputTokens": limits.max_output_tokens,
+            },
+        }
 
     def generate(self, raw_token: Any, payload: Any) -> tuple[int, dict[str, Any]]:
         self.sweep()
@@ -579,5 +698,8 @@ def for_repo(repo: Repo) -> CardStageGenerationService:
 
 __all__ = [
     "SETTINGS_SECTION", "BINDING_KEY", "MAX_REQUEST_BYTES", "MAX_SETTING_BYTES",
-    "CardStageGenerationError", "CardStageGenerationService", "for_repo",
+    "DEFAULT_DAILY_CALLS", "DEFAULT_DAILY_INPUT_CHARS", "DEFAULT_DAILY_OUTPUT_TOKENS",
+    "MAX_DAILY_CALLS", "MAX_DAILY_INPUT_CHARS", "MAX_DAILY_OUTPUT_TOKENS",
+    "ENV_DAILY_CALLS", "ENV_DAILY_INPUT_CHARS", "ENV_DAILY_OUTPUT_TOKENS",
+    "budget_limits_from_env", "CardStageGenerationError", "CardStageGenerationService", "for_repo",
 ]
