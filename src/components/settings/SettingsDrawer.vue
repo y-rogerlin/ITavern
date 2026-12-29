@@ -10,6 +10,7 @@ import { usePluginsStore } from '../../stores/plugins';
 import { csrfHeaders, get, post, redirectIfUnauthorized } from '../../services/api';
 import { clearChatCache } from '../../composables/useChatPersistence';
 import RegexTrustSettings from './RegexTrustSettings.vue';
+import ScriptTrustSettings from './ScriptTrustSettings.vue';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -95,7 +96,8 @@ async function doReset() {
           <div class="settings-foot-links"><button class="btn btn-secondary btn-sm" type="button" data-action="settings-go-models" @click="goModels">配置工作区 →</button></div>
         </nav>
         <div class="settings-content">
-          <div v-if="activeTab === 'features'" class="settings-section v-settings-features" data-testid="settings-features">
+          <template v-if="activeTab === 'features'">
+          <div class="settings-section v-settings-features" data-testid="settings-features">
             <div class="settings-section-title">消息显示与回复<HelpTip text="HTML 渲染会先净化脚本、事件属性和危险 URL。回复选项开启后，每条最终助手回复会额外调用一次当前对话模型生成 4 条短建议，仅填入输入框。" /></div>
             <div class="settings-feature-list" data-testid="feature-switches">
               <label class="setting-switch-row compact" data-testid="json-render-setting"><span class="setting-switch-copy"><strong>JSON 渲染</strong></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.jsonRender" aria-label="JSON 渲染" @change="toggleFeature('jsonRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.jsonRender ? '开' : '关' }}</span></label>
@@ -104,6 +106,8 @@ async function doReset() {
             </div>
             <RegexTrustSettings />
           </div>
+          <ScriptTrustSettings />
+          </template>
           <div v-else-if="activeTab === 'data'" class="settings-section">
             <div class="settings-section-title">数据与备份</div>
             <div class="info-grid">

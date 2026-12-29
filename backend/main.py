@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from server import auth as legacy_auth, upstream
 from backend import native_auth as native_auth_mode
-from backend import card_regex_store, card_widget_runtime
+from backend import card_regex_store, card_script_grants, card_widget_runtime
 from backend.database.repo import Repo, backfill_character_regexes
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
@@ -52,7 +52,7 @@ AUTH = legacy_auth.AuthGate(
     session_ttl=int(os.environ.get("LIN_TAVERN_SESSION_TTL", str(7 * 24 * 3600)) or 7 * 24 * 3600),
 )
 PING = "\u4e00"
-APP_VERSION = "1.12.0"
+APP_VERSION = "1.13.0"
 
 
 def _character_regex_payload(character_id: str) -> dict:
@@ -385,6 +385,8 @@ class Handler(BaseHTTPRequestHandler):
     def _route_st_compat_put(self, path: str):
         if not self._guard(is_api=True):
             return
+        if path == "/api/card-scripts/settings":
+            self._handle_card_script_settings(); return
         if not path.startswith(ST_COMPAT_API_PREFIX):
             self._error(404, "api not found")
             return
@@ -461,9 +463,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.12.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.13.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.12.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.13.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -507,6 +509,10 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
+            if path == "/api/card-scripts":
+                with REPO.db() as conn:
+                    state = card_script_grants.api_state(conn)
+                self._json(200, state); return
             if path == "/api/stage/cast":
                 self._json(200, STAGE.cast.snapshot() if STAGE else {"items": [], "counts": {}}); return
             if path == "/api/stage/cast/sources":
@@ -773,6 +779,30 @@ class Handler(BaseHTTPRequestHandler):
             traceback.print_exc()
             self._error(500, f"server error: {exc}")
 
+    def _card_script_error(self, exc: card_script_grants.GrantError):
+        self._error(exc.status, exc.message, code=exc.code)
+
+    def _handle_card_script_settings(self):
+        data = self._json_body(16 * 1024)
+        try:
+            with REPO.db() as conn:
+                policy = card_script_grants.set_global(conn, data.get("enabled"), confirm=data.get("confirm") is True)
+        except card_script_grants.GrantError as exc:
+            self._card_script_error(exc); return
+        self._json(200, {"ok": True, **policy})
+
+    def _handle_card_script_action(self, character_id: str, action: str):
+        data = self._json_body(16 * 1024)
+        try:
+            with REPO.db() as conn:
+                if action == "grant":
+                    item = card_script_grants.grant_script(conn, character_id, data.get("fingerprint"), scope=data.get("scope", "isolated"), confirm=data.get("confirm") is True)
+                else:
+                    item = card_script_grants.revoke_script(conn, character_id, confirm=data.get("confirm") is True)
+        except card_script_grants.GrantError as exc:
+            self._card_script_error(exc); return
+        self._json(200, {"ok": True, "item": item})
+
     def _route_post(self, path: str):
         if path == "/login":
             AUTH.handle_login_post(self); return
@@ -782,6 +812,9 @@ class Handler(BaseHTTPRequestHandler):
             return
         if self._route_st_compat_post(path):
             return
+        m = re.fullmatch(r"/api/card-scripts/([^/]+)/(grant|revoke)", path)
+        if m:
+            self._handle_card_script_action(m.group(1), m.group(2)); return
         if path == "/api/auth/change-password":
             AUTH.handle_change_password(self); return
         if path == "/api/import":

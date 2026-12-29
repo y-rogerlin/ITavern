@@ -132,7 +132,7 @@ class BootstrapLiteTests(unittest.TestCase):
         lite = json.loads(lite_raw.decode("utf-8"))
         self.assertEqual(set(lite), LITE_KEYS)
         self.assertIs(lite["lite"], True)
-        self.assertEqual(lite["version"], "1.12.0")
+        self.assertEqual(lite["version"], "1.13.0")
         self.assertIs(lite["authRequired"], False)
         self.assertEqual(lite["deferred"], ["characterDetails", "books", "memory", "importLog"])
         for omitted in ("books", "memory", "importLog"):
@@ -160,7 +160,7 @@ class BootstrapLiteTests(unittest.TestCase):
         self.assertEqual(self.json_get("/api/bootstrap?lite=1"), lite)
         full = self.json_get("/api/bootstrap")
         self.assertEqual(set(full), FULL_KEYS)
-        self.assertEqual(full["version"], "1.12.0")
+        self.assertEqual(full["version"], "1.13.0")
         self.assertIs(full["authRequired"], False)
         self.assertEqual(len(full["characters"]), 1)
         full_char = full["characters"][0]
@@ -175,7 +175,7 @@ class BootstrapLiteTests(unittest.TestCase):
         self.assertGreater(len(json.dumps(full, ensure_ascii=False).encode("utf-8")), 2 * 1024 * 1024)
         direct = self.repo.bootstrap()
         direct["authRequired"] = False
-        direct["version"] = "1.12.0"
+        direct["version"] = "1.13.0"
         self.assertEqual(full, direct, "full /api/bootstrap must stay byte-for-byte equivalent to Repo.bootstrap() + flags")
         self.assertEqual(self.json_get("/api/bootstrap?lite=0"), full)
         self.assertEqual(self.json_get("/api/bootstrap?lite=false"), full)
@@ -320,7 +320,7 @@ class BootstrapLiteTests(unittest.TestCase):
         # Every event is independently decodable and carries actual per-stage payload bytes.
         payload = events[-1]["payload"]
         self.assertEqual(set(payload), LITE_KEYS)
-        self.assertEqual(events[0]["data"], {"authRequired": False, "version": "1.12.0"})
+        self.assertEqual(events[0]["data"], {"authRequired": False, "version": "1.13.0"})
         self.assertEqual(events[1]["data"], {"settings": payload["settings"]})
         self.assertEqual(events[2]["data"], {"providers": payload["providers"], "configs": payload["configs"]})
         self.assertEqual(events[3]["data"], {"characters": payload["characters"]})

@@ -15,7 +15,7 @@ from ..models.defaults import default_settings
 from ..security import REDACTED as _REDACTED, SecretBox, SecretError, is_encrypted as _is_encrypted, is_sensitive_key, redact_export_headers, redact_export_params, sanitize_url_credentials
 from ..services import model_runtime as mr
 from ..entity_kind import classify_world_entry, normalize_entity_kind
-from .. import card_macro_state, card_regex_engine, card_regex_store, st_macro_engine, st_worldbook_engine
+from .. import card_macro_state, card_regex_engine, card_regex_store, card_script_grants, st_macro_engine, st_worldbook_engine
 
 CONTINUE_NUDGE = "请从最后一条助手回复的结尾自然续写下一段，只输出新续写的文字，不要重复已有内容。"
 CONTINUE_NUDGE_PLAIN = "请从最后一条助手回复的结尾自然续写下一段，只输出新续写的文字，不要重复已有内容或角色名。"
@@ -631,6 +631,7 @@ class Repo:
                 ensure_world_runtime(conn)
                 card_regex_store.ensure_schema(conn)
                 card_macro_state.ensure_schema(conn)
+                card_script_grants.ensure_schema(conn)
 
     def backfill_character_regexes(self, character_id: str | None = None) -> dict:
         """Lazily import stored card regex scripts for characters that have no rule rows yet."""
@@ -3713,5 +3714,6 @@ class Repo:
             with transaction(conn):
                 for table in ["archive_items", "pending_imports", "import_logs", "files", "memory_chunks", "memory_sources", "session_summaries", "messages", "sessions", "character_books", "world_entries", "books", "configs", "prompts", "presets", "characters", "providers"]:
                     conn.execute(f"DELETE FROM {table}")
+                card_script_grants.set_global(conn, False)
                 self._write_settings(conn, default_settings())
         # uploaded raw bytes are intentionally left on disk as forensic/rollback copies; files table records are cleared

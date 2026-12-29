@@ -163,6 +163,7 @@ export async function streamNdjson(path: string, onEvent: (event: any) => void |
 
 export const get = <T = any>(path: string) => api<T>('GET', path);
 export const post = <T = any>(path: string, body: unknown = {}) => api<T>('POST', path, body);
+export const put = <T = any>(path: string, body: unknown = {}) => api<T>('PUT', path, body);
 export const patch = <T = any>(path: string, body: unknown) => api<T>('PATCH', path, body);
 export const del = <T = any>(path: string) => api<T>('DELETE', path);
 
@@ -425,4 +426,73 @@ export async function setCharacterRegexTrust(characterId: string, trusted: boole
 export function invalidateCharacterRegex(characterId?: string | null): void {
   if (!characterId) { regexRuleCache.clear(); return; }
   for (const key of Array.from(regexRuleCache.keys())) if (key.startsWith(characterId + '\u0000')) regexRuleCache.delete(key);
+}
+
+// ---------- Privileged card scripts: consent records only (no execution) ----------
+export interface CardScriptMetadata {
+  id: string;
+  name: string;
+  enabled: boolean;
+  size: number;
+}
+export interface CardScriptItem {
+  characterId: string;
+  name: string;
+  eligible: boolean;
+  status: 'ineligible' | 'grant_required' | 'revoked' | 'stale' | 'unavailable' | 'paused' | 'active' | string;
+  active: boolean;
+  reason: string;
+  scope: string | null;
+  networkPolicy: string | null;
+  fingerprint: string;
+  grantedFingerprint: string | null;
+  grantedAt: string | null;
+  revokedAt?: string | null;
+  scriptCount: number;
+  enabledScriptCount: number;
+  inlineScriptCount: number;
+  scripts?: CardScriptMetadata[];
+}
+export interface CardScriptOverview {
+  globalEnabled: boolean;
+  globalUpdatedAt?: string | null;
+  items: CardScriptItem[];
+}
+export interface CardScriptSettingsResult {
+  ok: boolean;
+  globalEnabled: boolean;
+  updatedAt?: string | null;
+}
+function asCardScriptItem(raw: unknown): CardScriptItem {
+  const data = asRecord(raw);
+  if (typeof data.characterId !== 'string' || typeof data.fingerprint !== 'string') throw new ApiError('卡片脚本接口返回了无法识别的条目', 0, raw);
+  return data as unknown as CardScriptItem;
+}
+function asCardScriptOverview(raw: unknown): CardScriptOverview {
+  const data = asRecord(raw);
+  if (typeof data.globalEnabled !== 'boolean' || !Array.isArray(data.items)) throw new ApiError('卡片脚本接口返回了无法识别的数据', 0, raw);
+  return { globalEnabled: data.globalEnabled, globalUpdatedAt: typeof data.globalUpdatedAt === 'string' ? data.globalUpdatedAt : null, items: data.items as CardScriptItem[] };
+}
+/** Authoritative global switch and per-card consent inventory; ineligible characters are included by the backend. */
+export async function fetchCardScripts(): Promise<CardScriptOverview> {
+  return asCardScriptOverview(await get<unknown>('/api/card-scripts'));
+}
+/** Turning on requires confirm=true; turning off pauses everything without granting anything. */
+export async function setCardScriptGlobal(enabled: boolean): Promise<CardScriptSettingsResult> {
+  const raw = asRecord(await put<unknown>('/api/card-scripts/settings', enabled ? { enabled: true, confirm: true } : { enabled: false }));
+  if (typeof raw.globalEnabled !== 'boolean') throw new ApiError('卡片脚本设置接口返回了无法识别的数据', 0, raw);
+  return { ok: raw.ok === true, globalEnabled: raw.globalEnabled, updatedAt: typeof raw.updatedAt === 'string' ? raw.updatedAt : null };
+}
+/** Saves consent for exactly this fingerprint; the backend re-hashes the card and rejects stale fingerprints. */
+export async function grantCardScript(characterId: string, fingerprint: string): Promise<CardScriptItem> {
+  const id = String(characterId || '');
+  if (!id) throw new ApiError('缺少角色 ID', 400);
+  const raw = asRecord(await post<unknown>(`/api/card-scripts/${encodeURIComponent(id)}/grant`, { fingerprint, scope: 'isolated', confirm: true }));
+  return asCardScriptItem(raw.item);
+}
+export async function revokeCardScript(characterId: string): Promise<CardScriptItem> {
+  const id = String(characterId || '');
+  if (!id) throw new ApiError('缺少角色 ID', 400);
+  const raw = asRecord(await post<unknown>(`/api/card-scripts/${encodeURIComponent(id)}/revoke`, { confirm: true }));
+  return asCardScriptItem(raw.item);
 }
