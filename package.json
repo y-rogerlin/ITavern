@@ -18,7 +18,7 @@
     "seed:bench": "python tools/bench_seed.py --data-dir .tmp-bench-data --messages 50000 --force",
     "test": "node tools/vue-e2e-test.mjs",
     "test:perf": "node tools/vue-perf-test.mjs",
-    "test:backend": "python -m unittest backend.test_backend backend.test_models backend.test_security backend.test_plugins -v",
+    "test:backend": "python -m unittest discover -s backend -t . -p \"test_*.py\" -v",
     "test:models": "python -m unittest backend.test_models -v",
     "test:cast": "python tools/run_plugin_tests.py test_stage_cast test_stage_cast_lazy",
     "test:stage": "python tools/run_plugin_tests.py test_stage",
