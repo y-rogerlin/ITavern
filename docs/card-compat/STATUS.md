@@ -41,3 +41,8 @@ This matrix records what is wired into the running product. A passing pure modul
 
 - Storage/engine/UI substituteRegex modes and static secondary macros are implemented and tested; dynamic macros remain literal.
 - The privileged JavaScript runtime is **not implemented**. Before building it, the product owner must approve its origin, network policy, exposed host RPCs, revocation UX, storage and incident handling. Until then, existing TavernHelper cards receive static/prompt compatibility only.
+
+## v1.14.0 addendum
+
+- Read-only Card Stage host snapshot/lease backend exists, authenticated and fail-closed; no stage UI or script runtime consumes it yet.
+- Privileged scripts remain disabled; consent `active` is not execution.

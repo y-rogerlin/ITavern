@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from server import auth as legacy_auth, upstream
 from backend import native_auth as native_auth_mode
-from backend import card_regex_store, card_script_grants, card_widget_runtime
+from backend import card_regex_store, card_script_grants, card_stage_gateway, card_widget_runtime
 from backend.database.repo import Repo, backfill_character_regexes
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
@@ -52,7 +52,7 @@ AUTH = legacy_auth.AuthGate(
     session_ttl=int(os.environ.get("LIN_TAVERN_SESSION_TTL", str(7 * 24 * 3600)) or 7 * 24 * 3600),
 )
 PING = "\u4e00"
-APP_VERSION = "1.13.0"
+APP_VERSION = "1.14.0"
 
 
 def _character_regex_payload(character_id: str) -> dict:
@@ -463,9 +463,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.13.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.14.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.13.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.14.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -513,6 +513,8 @@ class Handler(BaseHTTPRequestHandler):
                 with REPO.db() as conn:
                     state = card_script_grants.api_state(conn)
                 self._json(200, state); return
+            if path == "/api/card-stage/snapshot":
+                self._handle_card_stage_snapshot(); return
             if path == "/api/stage/cast":
                 self._json(200, STAGE.cast.snapshot() if STAGE else {"items": [], "counts": {}}); return
             if path == "/api/stage/cast/sources":
@@ -799,9 +801,32 @@ class Handler(BaseHTTPRequestHandler):
                     item = card_script_grants.grant_script(conn, character_id, data.get("fingerprint"), scope=data.get("scope", "isolated"), confirm=data.get("confirm") is True)
                 else:
                     item = card_script_grants.revoke_script(conn, character_id, confirm=data.get("confirm") is True)
+                # Any new consent decision invalidates previously issued stage views for this card.
+                card_stage_gateway.revoke_leases(conn, character_id)
         except card_script_grants.GrantError as exc:
             self._card_script_error(exc); return
         self._json(200, {"ok": True, "item": item})
+
+    def _handle_card_stage_issue(self):
+        data = self._json_body(16 * 1024)
+        try:
+            with REPO.db() as conn:
+                issued = card_stage_gateway.issue_snapshot(
+                    conn, data.get("characterId"), data.get("sessionId"),
+                    ttl_seconds=data.get("ttlSeconds", card_stage_gateway.DEFAULT_TTL_SECONDS),
+                )
+        except card_stage_gateway.StageLeaseError as exc:
+            self._error(exc.status, exc.message, code=exc.code); return
+        self._json(200, issued, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
+
+    def _handle_card_stage_snapshot(self):
+        token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
+        try:
+            with REPO.db() as conn:
+                snapshot = card_stage_gateway.get_snapshot(conn, token)
+        except card_stage_gateway.StageLeaseError as exc:
+            self._error(exc.status, exc.message, code=exc.code); return
+        self._json(200, snapshot)
 
     def _route_post(self, path: str):
         if path == "/login":
@@ -815,6 +840,8 @@ class Handler(BaseHTTPRequestHandler):
         m = re.fullmatch(r"/api/card-scripts/([^/]+)/(grant|revoke)", path)
         if m:
             self._handle_card_script_action(m.group(1), m.group(2)); return
+        if path == "/api/card-stage/leases":
+            self._handle_card_stage_issue(); return
         if path == "/api/auth/change-password":
             AUTH.handle_change_password(self); return
         if path == "/api/import":
