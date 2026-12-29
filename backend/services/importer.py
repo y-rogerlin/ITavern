@@ -1,9 +1,12 @@
 """Adapter from the recovered legacy importer payloads into normalized SQLite rows."""
 from __future__ import annotations
 
+import copy
+import json
+
 from server import importers as legacy
 from ..database.connection import now_iso, new_id, transaction
-from ..database.repo import Repo, jdumps, _loads, _str_items, _to_int
+from ..database.repo import Repo, jdumps, _loads, _str_items, _to_int, ensure_world_runtime, world_entry_raw
 from .. import card_regex_store
 
 
@@ -49,7 +52,64 @@ def preview_files(repo: Repo, files: list[tuple[str, bytes, str]]) -> list[dict]
     return rows
 
 
-def _insert_worldbook(conn, wb: dict, linked_char_id: str | None = None) -> tuple[str, str]:
+def _raw_book_entries(raw_book) -> list[dict] | None:
+    if not isinstance(raw_book, dict):
+        return None
+    raw_entries = raw_book.get("entries")
+    if isinstance(raw_entries, dict):
+        return [v for v in raw_entries.values() if isinstance(v, dict)]
+    if isinstance(raw_entries, list):
+        return [v for v in raw_entries if isinstance(v, dict)]
+    return None
+
+
+def _raw_embedded_book_entries(raw_card) -> list[dict] | None:
+    if not isinstance(raw_card, dict):
+        return None
+    inner = raw_card.get("data") if isinstance(raw_card.get("data"), dict) else raw_card
+    return _raw_book_entries(inner.get("character_book"))
+
+
+def _uploaded_raw_object(repo: Repo, file_id: str | None):
+    if not file_id:
+        return None
+    found = repo.read_file(file_id)
+    if not found:
+        return None
+    content, meta = found
+    try:
+        if content.startswith(b"\x89PNG\r\n\x1a\n"):
+            obj, _fmt = legacy.parse_png_card(content)
+            return obj if isinstance(obj, dict) else None
+        if str(meta.get("filename") or "").lower().endswith(".json"):
+            obj = json.loads(content.decode("utf-8-sig"))
+            return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+    return None
+
+
+def _raw_uploaded_book_entries(repo: Repo, file_id: str | None) -> list[dict] | None:
+    obj = _uploaded_raw_object(repo, file_id)
+    if isinstance(obj, dict) and isinstance(obj.get("data"), dict):
+        embedded = _raw_book_entries(obj["data"])
+        if embedded is not None:
+            return embedded
+    return _raw_book_entries(obj)
+
+
+def _raw_uploaded_embedded_book_entries(repo: Repo, file_id: str | None, fallback_card=None) -> list[dict] | None:
+    # normalize_worldbook currently folds top-level `selective` into entry.extensions in place,
+    # so read the untouched upload bytes for the lossless raw copy.
+    original = _uploaded_raw_object(repo, file_id)
+    embedded = _raw_embedded_book_entries(original)
+    if embedded is not None:
+        return embedded
+    return _raw_embedded_book_entries(fallback_card)
+
+
+def _insert_worldbook(conn, wb: dict, linked_char_id: str | None = None, raw_entries: list[dict] | None = None) -> tuple[str, str]:
+    ensure_world_runtime(conn)
     names = {r["name"] for r in conn.execute("SELECT name FROM books").fetchall()}
     name = _unique(names, str(wb.get("name") or "导入世界书"))
     bid = str(wb.get("id") or "")
@@ -70,9 +130,13 @@ def _insert_worldbook(conn, wb: dict, linked_char_id: str | None = None) -> tupl
         prob = 100 if prob in (None, "") else max(0, min(100, _to_int(prob, 100)))
         order = entry.get("order")
         order = (i + 1) * 10 if order in (None, "") else _to_int(order, (i + 1) * 10)
+        raw = None
+        if isinstance(raw_entries, list) and i < len(raw_entries) and isinstance(raw_entries[i], dict):
+            raw = raw_entries[i]
+        raw_entry = copy.deepcopy(raw) if isinstance(raw, dict) else world_entry_raw(entry)
         conn.execute(
-            "INSERT INTO world_entries(id,book_id,title,enabled,strategy,keywords_json,content,position,probability,idx,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
-            (eid, bid, str(entry.get("title") or f"条目 {i + 1}"), 1 if entry.get("enabled", True) else 0, str(entry.get("strategy") or "关键词"), jdumps(_str_items(keys)), str(entry.get("content") or ""), str(entry.get("position") or "角色定义后"), prob, order, now, now),
+            "INSERT INTO world_entries(id,book_id,title,enabled,strategy,keywords_json,content,position,probability,idx,created_at,updated_at,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (eid, bid, str(entry.get("title") or f"条目 {i + 1}"), 1 if entry.get("enabled", True) else 0, str(entry.get("strategy") or "关键词"), jdumps(_str_items(keys)), str(entry.get("content") or ""), str(entry.get("position") or "角色定义后"), prob, order, now, now, jdumps(raw_entry)),
         )
     return bid, name
 
@@ -155,8 +219,17 @@ def commit_payloads(repo: Repo, ids: list[str]) -> list[dict]:
                             (cid, name, str(ch.get("author") or ""), str(ch.get("version") or ""), str(ch.get("description") or ""), str(ch.get("personality") or ""), str(ch.get("scenario") or ""), first_mes, jdumps(alts), str(ch.get("mesExample") or ""), str(ch.get("systemPrompt") or ""), str(ch.get("postHistoryInstructions") or ""), str(ch.get("creatorNotes") or ""), jdumps(_str_items(ch.get("tags"))), 1 if ch.get("favorite") else 0, avatar, preview, str(ch.get("glyph") or (name[:1] if name else "角")), str(ch.get("tone") or "paper"), jdumps(replies), jdumps(src), jdumps(raw_card), jdumps(extensions), now, now),
                         )
                         if payload.get("worldbook"):
-                            bid, _book_name = _insert_worldbook(conn, payload["worldbook"], cid)
+                            raw_embedded = _raw_uploaded_embedded_book_entries(repo, pending.get("file_id"), raw_card)
+                            bid, _book_name = _insert_worldbook(conn, payload["worldbook"], cid, raw_embedded)
                             conn.execute("INSERT OR IGNORE INTO character_books(character_id,book_id) VALUES(?,?)", (cid, bid))
+                        else:
+                            # ST extensions.world is a lorebook name reference; only link an existing
+                            # standalone book, never synthesize or duplicate an embedded one.
+                            world_name = str(extensions.get("world") or "").strip()
+                            if world_name:
+                                existing = conn.execute("SELECT id FROM books WHERE name=? ORDER BY created_at, id LIMIT 1", (world_name,)).fetchone()
+                                if existing:
+                                    conn.execute("INSERT OR IGNORE INTO character_books(character_id,book_id) VALUES(?,?)", (cid, existing["id"]))
                         regex_scripts = [r for r in payload.get("regexScripts") or [] if isinstance(r, dict)]
                         if regex_scripts:
                             # Stored untrusted: importing must never grant execution without explicit trust.
@@ -168,7 +241,8 @@ def commit_payloads(repo: Repo, ids: list[str]) -> list[dict]:
                                 conn.execute("INSERT INTO archive_items(id,kind,name,raw_json,created_at) VALUES(?,?,?,?,?)", (new_id("ext"), "extension", str(e.get("name") or "扩展"), jdumps(e), now))
                         results.append({"id": pid, "ok": True, "kind": "character", "entityId": cid, "name": name})
                     elif kind == "worldbook":
-                        bid, book_name = _insert_worldbook(conn, payload["worldbook"], None)
+                        raw_entries = _raw_uploaded_book_entries(repo, pending.get("file_id"))
+                        bid, book_name = _insert_worldbook(conn, payload["worldbook"], None, raw_entries)
                         results.append({"id": pid, "ok": True, "kind": "worldbook", "entityId": bid, "name": book_name})
                     elif kind == "preset":
                         preset_pid, preset_name = _insert_preset(conn, payload["preset"], repo._secrets())

@@ -14,6 +14,7 @@ import http.client
 import json
 import os
 import pathlib
+import random
 import shutil
 import sqlite3
 import tempfile
@@ -243,7 +244,7 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(boot["importLog"], [])
         self.assertEqual(boot["stats"]["messages"], 0)
         self.assertIs(boot["authRequired"], False)
-        self.assertEqual(boot["version"], "1.7.0")
+        self.assertEqual(boot["version"], "1.8.0")
         s = boot["settings"]
         self.assertEqual(s["settings"]["msgSize"], 17)
         self.assertEqual(s["settings"]["theme"], "ink-copper")
@@ -1713,7 +1714,7 @@ class BackendTests(unittest.TestCase):
         first_system = "\n\n".join([
             "CHAR_SYS",
             "SYS 阿岚 / 旅人 / SC",
-            "BEFORE_CONST\n\nGLOBAL_BEFORE\n\nBEFORE_KW\n\nDEPTH_KW",
+            "BEFORE_CONST\n\nGLOBAL_BEFORE\n\nBEFORE_KW",
             "CHAR_DESC",
             "CHAR_PERS",
             "CHAR_SCEN",
@@ -1725,6 +1726,8 @@ class BackendTests(unittest.TestCase):
             {"role": "system", "content": first_system},
             {"role": "user", "content": "USER_SIDE 旅人"},
             {"role": "user", "content": "我走进旧巷"},
+            # normalized @深度 2 is injected into history at depth 2 with the default system role
+            {"role": "system", "content": "DEPTH_KW"},
             {"role": "assistant", "content": "旧巷里很安静，你收起雨伞。"},
             {"role": "user", "content": "深夜下雨了"},
             {"role": "system", "content": "TAIL 阿岚"},
@@ -1756,17 +1759,17 @@ class BackendTests(unittest.TestCase):
         # world entries appear in `order` order inside each joined block
         self.assertLess(first_system.index("BEFORE_CONST"), first_system.index("GLOBAL_BEFORE"))
         self.assertLess(first_system.index("GLOBAL_BEFORE"), first_system.index("BEFORE_KW"))
-        self.assertLess(first_system.index("BEFORE_KW"), first_system.index("DEPTH_KW"))
+        self.assertLess(first_system.index("BEFORE_KW"), first_system.index("CHAR_DESC"))
         self.assertLess(first_system.index("GLOBAL_CONST"), first_system.index("AFTER_KW"))
 
         # continue: nudge is a trailing user turn after PHI; excluded message still absent
         cont = self.ok("POST", f"/api/sessions/{sid}/context", {"excludeMessageId": m4["id"], "continueGeneration": True})
         self.assertEqual(cont["messages"][:2], ctx["messages"][:2])
         self.assertEqual(cont["messages"][2:5], ctx["messages"][2:5])
-        self.assertEqual(cont["messages"][5], {"role": "system", "content": "TAIL 阿岚"})
-        self.assertEqual(cont["messages"][6], {"role": "system", "content": "PHI_END"})
+        self.assertEqual(cont["messages"][6], {"role": "system", "content": "TAIL 阿岚"})
+        self.assertEqual(cont["messages"][7], {"role": "system", "content": "PHI_END"})
         self.assertEqual(cont["messages"][-1], {"role": "user", "content": CONTINUE_NUDGE})
-        self.assertEqual(len(cont["messages"]), 8)
+        self.assertEqual(len(cont["messages"]), 9)
         self.assertNotIn("【长期记忆】", "\n".join(m["content"] for m in cont["messages"]))
         self.assertEqual(cont["blocks"][-1]["label"], "继续生成")
         self.assertEqual(cont["total"], sum(b["tokens"] for b in cont["blocks"]))
@@ -1785,7 +1788,8 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(full["usedHistory"], 4)
         self.assertEqual(full["includedMessages"], 4)
         self.assertEqual(full["omittedMessages"], 0)
-        self.assertEqual(len(full["messages"]), 8)
+        self.assertEqual(len(full["messages"]), 9)
+        self.assertEqual(full["messages"][4], {"role": "system", "content": "DEPTH_KW"})
 
         # system prompt handling: when an enabled prompt references {{charPrompt}}, char.systemPrompt is not pushed separately
         self.make_preset("宏预设", isDefault=True, prompts=[
@@ -1794,10 +1798,13 @@ class BackendTests(unittest.TestCase):
         ])
         mac = self.ok("POST", f"/api/sessions/{sid}/context", {"excludeMessageId": m4["id"]})
         self.assertEqual(mac["messages"][0], {"role": "system", "content": "P CHAR_SYS PHI_END"})
-        self.assertEqual([m["content"] for m in mac["messages"][1:4]], ["我走进旧巷", "旧巷里很安静，你收起雨伞。", "深夜下雨了"])
+        self.assertEqual(mac["messages"][1], {"role": "user", "content": "我走进旧巷"})
+        self.assertEqual(mac["messages"][2], {"role": "system", "content": "DEPTH_KW"})
+        self.assertEqual([mac["messages"][i]["content"] for i in (3, 4)], ["旧巷里很安静，你收起雨伞。", "深夜下雨了"])
         self.assertEqual(mac["messages"][-1], {"role": "system", "content": "PHI_END"})
-        self.assertEqual(len(mac["messages"]), 5)
-        # structured preset without worldInfo markers does not inject lore entries (legacy parity)
+        self.assertEqual(len(mac["messages"]), 6)
+        # structured preset without worldInfo markers does not inject marker-bound lore entries
+        # (at-depth entries are still inserted relative to chat history)
         self.assertNotIn("BEFORE_CONST", "\n".join(m["content"] for m in mac["messages"]))
 
     def test_23_context_window_budget_trims_oldest_history(self):
@@ -2632,7 +2639,8 @@ class BackendTests(unittest.TestCase):
         self.assertEqual(ctx["omittedMessages"], 0)
 
         # ---- context on the migrated Repo: session preset override (harbor), markers/world routing/PHI ----
-        ctx1 = repo.build_context("lc-conv-letter")
+        # probability 80 is honored deterministically through the injectable RNG
+        ctx1 = repo.build_context("lc-conv-letter", rng=random.Random(1))
         self.assertEqual(ctx1["presetId"], "lp-harbor")
         self.assertEqual(ctx1["memoryHits"], [])
         self.assertEqual(ctx1["usedHistory"], 4)
@@ -2641,10 +2649,13 @@ class BackendTests(unittest.TestCase):
         m1 = ctx1["messages"]
         self.assertEqual(m1[0]["role"], "system")
         sys0 = m1[0]["content"]
-        for piece in ("保持克制。", "你正在协助创作旧港故事。", "旧港邮局每晚十一点放行最后一班邮路。", "旧港档案馆的夜班管理员。"):
+        for piece in ("保持克制。", "你正在协助创作旧港故事。", "旧港档案馆的夜班管理员。"):
             self.assertIn(piece, sys0)
         self.assertNotIn("潮汐塔的钟楼每小时只敲一次。", sys0)  # that is an after-entry, joined later
-        self.assertNotIn("潮汐塔立在旧港北侧的石堤尽头。", "\n".join(m["content"] for m in m1))  # keyword 塔 never appears in history
+        # @深度 2 is an in-chat entry; 80% probability passed via the deterministic RNG.
+        self.assertEqual(m1[3], {"role": "system", "content": "旧港邮局每晚十一点放行最后一班邮路。"})
+        # recursion is enabled: the constant lore mentions 塔, activating the tower entry via a recursive sweep.
+        self.assertIn("潮汐塔立在旧港北侧的石堤尽头。", "\n".join(m["content"] for m in m1))
         self.assertNotIn("停用的铜灯条目。", "\n".join(m["content"] for m in m1))
         self.assertNotIn("策略禁用的条目。", "\n".join(m["content"] for m in m1))
         self.assertEqual([m for m in m1[1:] if m["role"] in ("user", "assistant")], [
@@ -2654,7 +2665,7 @@ class BackendTests(unittest.TestCase):
             {"role": "assistant", "content": "钟楼的钟声停在三年前。"},
             {"role": "user", "content": "保持克制。"},  # harbor's trailing role=user prompt after the chatHistory marker
         ])
-        self.assertEqual(m1[-3], {"role": "system", "content": "潮汐塔的钟楼每小时只敲一次。"})
+        self.assertEqual(m1[-3], {"role": "system", "content": "潮汐塔的钟楼每小时只敲一次。\n\n潮汐塔立在旧港北侧的石堤尽头。"})
         self.assertEqual(m1[-2], {"role": "user", "content": "保持克制。"})
         self.assertEqual(m1[-1], {"role": "system", "content": "结尾留一个问题。"})
         self.assertEqual(ctx1["total"], sum(b["tokens"] for b in ctx1["blocks"]))

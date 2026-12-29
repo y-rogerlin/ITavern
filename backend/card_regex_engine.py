@@ -31,7 +31,7 @@ _FULL_MATCH = object()
 @dataclass(frozen=True)
 class RegexLimits:
     max_pattern_length: int = 8192
-    max_replacement_length: int = 65536
+    max_replacement_length: int = 262144
     max_trim_strings: int = 64
     max_trim_string_length: int = 1024
     max_input_length: int = 1_000_000

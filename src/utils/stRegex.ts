@@ -25,7 +25,7 @@ export interface StRegexLimits {
 
 export const ST_REGEX_LIMITS: Readonly<StRegexLimits> = Object.freeze({
   maxPatternLength: 8192,
-  maxReplacementLength: 65536,
+  maxReplacementLength: 262144,
   maxTrimStrings: 64,
   maxTrimStringLength: 1024,
   maxInputLength: 1_000_000,

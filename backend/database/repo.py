@@ -15,7 +15,7 @@ from ..models.defaults import default_settings
 from ..security import REDACTED as _REDACTED, SecretBox, SecretError, is_encrypted as _is_encrypted, is_sensitive_key, redact_export_headers, redact_export_params, sanitize_url_credentials
 from ..services import model_runtime as mr
 from ..entity_kind import classify_world_entry, normalize_entity_kind
-from .. import card_regex_engine, card_regex_store, st_macro_engine
+from .. import card_macro_state, card_regex_engine, card_regex_store, st_macro_engine, st_worldbook_engine
 
 CONTINUE_NUDGE = "请从最后一条助手回复的结尾自然续写下一段，只输出新续写的文字，不要重复已有内容。"
 CONTINUE_NUDGE_PLAIN = "请从最后一条助手回复的结尾自然续写下一段，只输出新续写的文字，不要重复已有内容或角色名。"
@@ -73,6 +73,213 @@ def _str_items(value) -> list[str]:
                 out.append(s)
         return out
     return []
+
+
+_WORLD_RAW_PASSTHROUGH = (
+    "uid", "selectiveLogic", "selective_logic", "useRegex", "use_regex", "useRegexKeys", "use_regex_keys",
+    "caseSensitive", "case_sensitive", "matchWholeWords", "match_whole_words", "group", "groupOverride",
+    "group_override", "groupWeight", "group_weight", "useGroupScoring", "use_group_scoring", "excludeRecursion",
+    "exclude_recursion", "preventRecursion", "prevent_recursion", "delayUntilRecursion", "delay_until_recursion",
+    "sticky", "cooldown", "delay", "useProbability", "use_probability", "ignoreBudget", "ignore_budget",
+    "scanDepth", "scan_depth", "outletName", "outlet_name", "role", "depth", "matchCharacterDescription",
+    "matchCharacterPersonality", "matchCharacterDepthPrompt", "matchScenario", "matchCreatorNotes",
+    "matchPersonaDescription", "triggers", "characterFilter", "vectorized", "addMemo", "world", "alwaysActive",
+    "constant", "selective",
+)
+_WORLD_POSITION_LABELS = {
+    "角色定义前": 0, "before_char": 0, "before_char_defs": 0, "before": 0,
+    "角色定义后": 1, "after_char": 1, "after_char_defs": 1, "after": 1,
+    "作者注前": 2, "before_an": 2, "before_author": 2, "an_top": 2,
+    "作者注后": 3, "after_an": 3, "after_author": 3, "an_bottom": 3,
+    "at_depth": 4, "in_chat": 4, "atdepth": 4, "@d": 4,
+    "示例消息前": 5, "before_em": 5, "before_examples": 5, "example_messages_before": 5,
+    "示例消息后": 6, "after_em": 6, "after_examples": 6, "example_messages_after": 6,
+    "outlet": 7, "Outlet": 7,
+}
+
+
+def _raw_dict(value) -> dict | None:
+    if isinstance(value, dict):
+        return copy.deepcopy(value)
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return None
+        return copy.deepcopy(parsed) if isinstance(parsed, dict) else None
+    return None
+
+
+def _explicit_raw_entry(data: dict) -> dict | None:
+    for key in ("raw_json", "rawJson", "raw"):
+        if key in data:
+            raw = _raw_dict(data.get(key))
+            if raw is not None:
+                return raw
+    return None
+
+
+def _raw_position(value, depth=None) -> tuple[int | None, int | None]:
+    """Return (numeric position, depth parsed from an @深度 label)."""
+    parsed_depth = None
+    if isinstance(value, bool) or value is None:
+        return None, None
+    if isinstance(value, (int, float)):
+        number = int(value)
+        return (number if number in range(8) else None), None
+    text = str(value).strip()
+    if re.fullmatch(r"[+-]?\d+", text):
+        number = int(text)
+        return (number if number in range(8) else None), None
+    found = re.search(r"@深度\s*([+-]?\d+)", text)
+    if found:
+        return 4, max(0, int(found.group(1)))
+    low = text.lower()
+    if low in _WORLD_POSITION_LABELS:
+        return _WORLD_POSITION_LABELS[low], parsed_depth
+    if text in _WORLD_POSITION_LABELS:
+        return _WORLD_POSITION_LABELS[text], parsed_depth
+    return None, parsed_depth
+
+
+def _merge_raw_sources(raw: dict, data: dict) -> None:
+    combined: dict = {}
+    if isinstance(data.get("extensions"), dict):
+        combined.update(copy.deepcopy(data["extensions"]))
+    if isinstance(data.get("meta"), dict):
+        combined.update(copy.deepcopy(data["meta"]))
+    if combined:
+        existing = raw.get("extensions") if isinstance(raw.get("extensions"), dict) else {}
+        raw["extensions"] = {**existing, **combined}
+        raw.update(combined)
+    for key in _WORLD_RAW_PASSTHROUGH:
+        if key in data and data[key] is not None:
+            raw[key] = copy.deepcopy(data[key])
+
+
+def _apply_normalized_raw_fields(raw: dict, data: dict, *, old_enabled: bool | None = None) -> None:
+    if "title" in data or "comment" in data or "name" in data:
+        raw["comment"] = str(data.get("title", data.get("comment", data.get("name", raw.get("comment", "")))) or "")
+    if "content" in data:
+        raw["content"] = str(data.get("content") or "")
+    if "keywords" in data or "keys" in data:
+        items = _str_items(data.get("keywords", data.get("keys")))
+        target = "keys" if "keys" in raw and "key" not in raw else "key"
+        raw[target] = items
+        if target == "key" and "keys" in raw and "keys" not in data:
+            raw.pop("keys", None)
+    secondary_given = any(k in data for k in ("secondaryKeywords", "secondary_keywords", "secondaryKeys", "keysecondary", "secondary_keys"))
+    if secondary_given:
+        value = next((data[k] for k in ("secondaryKeywords", "secondary_keywords", "secondaryKeys", "keysecondary", "secondary_keys") if k in data), [])
+        items = _str_items(value)
+        target = "secondary_keys" if "secondary_keys" in raw and "keysecondary" not in raw else "keysecondary"
+        raw[target] = items
+        if target == "keysecondary" and "secondary_keys" in raw and "secondary_keys" not in data:
+            raw.pop("secondary_keys", None)
+    if "order" in data or "insertion_order" in data:
+        value = data.get("order", data.get("insertion_order"))
+        try:
+            order = int(value)
+        except (TypeError, ValueError):
+            order = _to_int(value, 0)
+        target = "insertion_order" if "insertion_order" in raw and "order" not in raw else "order"
+        raw[target] = order
+        if target == "order" and "insertion_order" in raw and "insertion_order" not in data:
+            raw.pop("insertion_order", None)
+    if "probability" in data:
+        raw["probability"] = max(0, min(100, _to_int(data.get("probability"), 100)))
+    if "enabled" in data:
+        enabled = bool(data.get("enabled"))
+        raw["enabled"] = enabled
+        raw["disable"] = not enabled
+    if "strategy" in data:
+        strategy = str(data.get("strategy") or "关键词")
+        if strategy == "常驻":
+            raw["constant"] = True
+        elif strategy == "关键词":
+            raw["constant"] = False
+        elif strategy == "禁用":
+            raw["disable"] = True
+        if strategy != "禁用" and "enabled" not in data and (old_enabled is not None or isinstance(raw.get("enabled"), bool)):
+            enabled = old_enabled if old_enabled is not None else raw.get("enabled", True)
+            if raw.get("disable") is True and "disable" not in data:
+                raw["disable"] = not enabled
+    if "position" in data:
+        position, label_depth = _raw_position(data.get("position"))
+        if position is not None:
+            raw["position"] = position
+            if position == 4 and label_depth is not None and "depth" not in data:
+                raw["depth"] = label_depth
+            elif position != 4:
+                raw["depth"] = _to_int(data.get("depth", raw.get("depth", 4)), 4)
+        if "depth" in data:
+            raw["depth"] = max(0, _to_int(data.get("depth"), 4))
+    elif "depth" in data:
+        raw["depth"] = max(0, _to_int(data.get("depth"), 4))
+    if "role" in data and data.get("role") is not None:
+        raw["role"] = data.get("role")
+
+
+def world_entry_raw(data: dict, fallback: dict | None = None, *, old_enabled: bool | None = None) -> dict:
+    """Raw ST entry stored alongside normalized columns; explicit raw always wins."""
+    explicit = _explicit_raw_entry(data)
+    if explicit is not None:
+        return explicit
+    raw = copy.deepcopy(fallback) if isinstance(fallback, dict) else {}
+    _merge_raw_sources(raw, data)
+    _apply_normalized_raw_fields(raw, data, old_enabled=old_enabled)
+    if not raw:
+        raw = {"key": [], "keysecondary": [], "comment": "", "content": "", "constant": False, "disable": False,
+               "position": 1, "order": 0, "probability": 100, "selective": True}
+    raw.setdefault("selective", True)
+    return raw
+
+
+def _raw_from_world_row(row) -> dict:
+    keys = row.keys()
+    data = {
+        "id": row["id"], "title": row["title"], "enabled": bool(row["enabled"]), "strategy": row["strategy"],
+        "keywords": _loads(row["keywords_json"], []), "content": row["content"], "position": row["position"],
+        "probability": row["probability"], "order": row["idx"],
+    }
+    if "entity_kind" in keys:
+        data["entityKind"] = row["entity_kind"]
+    return world_entry_raw(data)
+
+
+def stored_world_entry_raw(row, *, fallback: dict | None = None) -> dict:
+    keys = row.keys()
+    raw = _raw_dict(row["raw_json"]) if "raw_json" in keys else None
+    if raw:
+        return raw
+    return copy.deepcopy(fallback) if isinstance(fallback, dict) else _raw_from_world_row(row)
+
+
+def ensure_world_runtime(conn) -> None:
+    """Additive idempotent migration for raw world entries and per-session timed state."""
+    entry_cols = {r[1] for r in conn.execute("PRAGMA table_info(world_entries)").fetchall()}
+    if "raw_json" not in entry_cols:
+        conn.execute("ALTER TABLE world_entries ADD COLUMN raw_json TEXT NOT NULL DEFAULT ''")
+    session_cols = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
+    if "world_state_json" not in session_cols:
+        conn.execute("ALTER TABLE sessions ADD COLUMN world_state_json TEXT NOT NULL DEFAULT ''")
+    rows = conn.execute(
+        "SELECT id,book_id,title,enabled,strategy,keywords_json,content,position,probability,idx,entity_kind FROM world_entries "
+        "WHERE raw_json IS NULL OR trim(raw_json)=''"
+    ).fetchall()
+    for row in rows:
+        raw = _raw_from_world_row(row)
+        conn.execute("UPDATE world_entries SET raw_json=? WHERE id=? AND (raw_json IS NULL OR trim(raw_json)='')", (jdumps(raw), row["id"]))
+
+
+def _world_history_chain(rows: list[dict], limit: int | None = None) -> str:
+    chain = ""
+    selected = rows if limit is None else rows[:limit]
+    for row in selected:
+        content_hash = hashlib.sha256(str(row["text"]).encode("utf-8")).hexdigest()
+        token = f"{row['id']}\x1f{row['sequence']}\x1f{row['role']}\x1f{row['active_swipe']}\x1f{content_hash}"
+        chain = hashlib.sha256((chain + "\x1e" + token).encode("utf-8")).hexdigest()
+    return chain
 
 
 def _normalize_candidates(value, fallback: str = "") -> list[str]:
@@ -407,7 +614,9 @@ class Repo:
             with transaction(conn):
                 self._ensure_model_catalog(conn)
                 self._migrate_session_titles(conn)
+                ensure_world_runtime(conn)
                 card_regex_store.ensure_schema(conn)
+                card_macro_state.ensure_schema(conn)
 
     def backfill_character_regexes(self, character_id: str | None = None) -> dict:
         """Lazily import stored card regex scripts for characters that have no rule rows yet."""
@@ -1229,7 +1438,8 @@ class Repo:
             idx = _to_int(idx, 0)
         prob = data.get("probability", 100)
         prob = 100 if prob in (None, "") else max(0, min(100, _to_int(prob, 100)))
-        conn.execute("INSERT INTO world_entries(id,book_id,title,enabled,strategy,keywords_json,content,position,probability,entity_kind,idx,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", (eid, book_id, str(data.get("title") or "新条目"), 1 if data.get("enabled", True) else 0, str(data.get("strategy") or "关键词"), jdumps(_str_items(data.get("keywords"))), str(data.get("content") or ""), str(data.get("position") or "角色定义后"), prob, normalize_entity_kind(data.get("entityKind")), idx, now, now))
+        raw = world_entry_raw(data)
+        conn.execute("INSERT INTO world_entries(id,book_id,title,enabled,strategy,keywords_json,content,position,probability,entity_kind,idx,created_at,updated_at,raw_json) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (eid, book_id, str(data.get("title") or "新条目"), 1 if data.get("enabled", True) else 0, str(data.get("strategy") or "关键词"), jdumps(_str_items(data.get("keywords"))), str(data.get("content") or ""), str(data.get("position") or "角色定义后"), prob, normalize_entity_kind(data.get("entityKind")), idx, now, now, jdumps(raw)))
         return eid
 
     def create_entry(self, book_id: str, data: dict) -> dict:
@@ -1264,9 +1474,13 @@ class Repo:
         sets.append("updated_at=?")
         args.append(now_iso())
         with self.db() as conn:
-            row = conn.execute("SELECT book_id FROM world_entries WHERE id=?", (eid,)).fetchone()
+            row = conn.execute("SELECT * FROM world_entries WHERE id=?", (eid,)).fetchone()
             if not row:
                 return None
+            old_raw = stored_world_entry_raw(row)
+            raw = world_entry_raw(data, old_raw, old_enabled=bool(row["enabled"]))
+            sets.append("raw_json=?")
+            args.append(jdumps(raw))
             with transaction(conn):
                 conn.execute(f"UPDATE world_entries SET {','.join(sets)} WHERE id=?", [*args, eid])
                 conn.execute("UPDATE books SET updated_at=? WHERE id=?", (now_iso(), row["book_id"]))
@@ -2094,7 +2308,91 @@ class Repo:
         history_desc.reverse()
         return history_desc, tokens
 
-    def build_context(self, sid: str, author_note: str = "", exclude_message_id: str | None = None, continue_generation: bool = False) -> dict:
+    def _world_runtime_entries(self, conn, char_id: str | None) -> list[dict]:
+        rows = conn.execute(
+            """
+            SELECT e.*, b.name AS book_name FROM world_entries e JOIN books b ON b.id = e.book_id
+            WHERE b.scope_key='global' OR b.linked_char_id=? OR b.id IN (SELECT book_id FROM character_books WHERE character_id=?)
+            ORDER BY b.created_at, b.rowid, e.idx, e.rowid
+            """,
+            (char_id, char_id),
+        ).fetchall()
+        entries: list[dict] = []
+        for row in rows:
+            raw = stored_world_entry_raw(row)
+            raw["uid"] = row["id"]
+            raw["world"] = row["book_id"]
+            entries.append(raw)
+        return entries
+
+    def _world_history_rows(self, conn, sid: str, exclude: str | None) -> list[dict]:
+        sql = "SELECT id, sequence, role, candidates_json, active_swipe FROM messages WHERE session_id=? AND included=1"
+        args: list = [sid]
+        if exclude:
+            sql += " AND id<>?"
+            args.append(exclude)
+        sql += " ORDER BY sequence ASC"
+        rows: list[dict] = []
+        for row in conn.execute(sql, args).fetchall():
+            text = self._message_text_from_row(row).strip()
+            if text:
+                rows.append({"id": row["id"], "sequence": row["sequence"], "role": row["role"],
+                             "active_swipe": int(row["active_swipe"] or 0), "text": text})
+        return rows
+
+    @staticmethod
+    def _depth_prompt_config(char_row, char: dict) -> dict | None:
+        raw_card = {}
+        if char_row is not None and "raw_json" in char_row.keys():
+            raw_card = _loads(char_row["raw_json"], {})
+        raw_inner = raw_card.get("data") if isinstance(raw_card.get("data"), dict) else raw_card
+        config = None
+
+        def from_extensions(ext) -> dict | None:
+            if not isinstance(ext, dict):
+                return None
+            candidate = ext.get("depth_prompt") if ext.get("depth_prompt") is not None else ext.get("depthPrompt")
+            return candidate if isinstance(candidate, dict) else None
+
+        config = from_extensions(char.get("extensions"))
+        holders = []
+        if isinstance(char.get("source"), dict):
+            holders.append(char["source"].get("raw"))
+        holders.extend([raw_inner, raw_card])
+        if config is None:
+            for holder in holders:
+                if not isinstance(holder, dict):
+                    continue
+                inner = holder.get("data") if isinstance(holder.get("data"), dict) else holder
+                if not isinstance(inner, dict):
+                    continue
+                config = from_extensions(inner.get("extensions"))
+                if config is not None:
+                    break
+                if holder is not raw_card and holder is not raw_inner:
+                    config = from_extensions(holder)
+                    if config is not None:
+                        break
+        if config is None:
+            config = from_extensions(raw_inner) or from_extensions(raw_card)
+        if not isinstance(config, dict):
+            return None
+        prompt = config.get("prompt")
+        if not isinstance(prompt, str) or not prompt.strip():
+            return None
+        depth_raw = config.get("depth", 4)
+        depth = max(0, _to_int(depth_raw, 4)) if not isinstance(depth_raw, bool) else 4
+        role_raw = config.get("role", "system")
+        if isinstance(role_raw, bool):
+            role_name = "system"
+        elif isinstance(role_raw, (int, float)):
+            role_name = {1: "user", 2: "assistant"}.get(int(role_raw), "system")
+        else:
+            text = str(role_raw or "system").strip().lower()
+            role_name = text if text in ("system", "user", "assistant") else "system"
+        return {"prompt": prompt, "depth": depth, "role": role_name}
+
+    def build_context(self, sid: str, author_note: str = "", exclude_message_id: str | None = None, continue_generation: bool = False, *, rng=None, now: int | None = None, scan_depth: int | None = None, token_budget: float | None = None, recursive: bool = True, case_sensitive: bool = False, match_whole_words: bool = False, use_group_scoring: bool = False, include_names: bool | None = None) -> dict:
         author_note = str(author_note or "").strip()
         exclude = str(exclude_message_id) if exclude_message_id not in (None, "") else None
         settings = self.get_settings()
@@ -2110,6 +2408,25 @@ class Repo:
                 char = {"name": "通用助手", "description": "", "personality": "", "scenario": "", "firstMes": "", "alternateGreetings": [], "mesExample": "", "systemPrompt": "", "postHistoryInstructions": "", "creatorNotes": "", "tags": [], "bookIds": []}
             char_name = char.get("name") or "通用助手"
             macro_persona = _macro_persona_from_settings(settings)
+            macro_maps = card_macro_state.load_variables(conn, sid)
+            macro_ops: list[dict] = []
+            macro_persist_error = ""
+
+            def remember_macro_ops(operations) -> None:
+                for operation in (operations or {}).get("ops", []):
+                    if not isinstance(operation, dict):
+                        continue
+                    scope = operation.get("scope")
+                    name = operation.get("name")
+                    if scope not in ("chat", "globals") or not isinstance(name, str):
+                        continue
+                    macro_ops.append(operation)
+                    target = macro_maps[scope]
+                    if operation.get("op") == "set":
+                        target[name] = copy.deepcopy(operation.get("value"))
+                    elif operation.get("op") == "delete":
+                        target.pop(name, None)
+
             regex_rules: list[dict] = []
             regex_state: dict = {"trusted": False, "effective": False, "reason": "no_rules", "rules_count": 0,
                                  "fingerprint": None, "current_fingerprint": None}
@@ -2193,7 +2510,39 @@ class Repo:
             if context_window <= 0:
                 context_window = 8192
             last_user_text = self._last_user_text(conn, sid, exclude)
-            triggered = self._triggered_entries(conn, sid, session["character_id"], exclude)
+            world_rows = self._world_history_rows(conn, sid, exclude)
+            wb_settings = settings.get("worldbooks") if isinstance(settings.get("worldbooks"), dict) else {}
+            world_scan_depth = _to_int(scan_depth if scan_depth is not None else wb_settings.get("scanDepth", wb_settings.get("scan_depth", 4)), 4)
+            world_budget = token_budget if token_budget is not None else wb_settings.get("tokenBudget", wb_settings.get("token_budget"))
+            if world_budget in (None, ""):
+                world_budget = None
+            world_clock = int(now) if now is not None else len(world_rows)
+            stored_state_raw = session["world_state_json"] if "world_state_json" in session.keys() else ""
+            stored_record = _loads(stored_state_raw, {}) if stored_state_raw else {}
+            prior_world_state = None
+            world_state_restored = False
+            if isinstance(stored_record, dict) and stored_record.get("version") == 1:
+                anchor = stored_record.get("anchor") if isinstance(stored_record.get("anchor"), dict) else {}
+                count = anchor.get("count")
+                if isinstance(count, int) and not isinstance(count, bool) and 0 <= count <= len(world_rows):
+                    if _world_history_chain(world_rows, count) == str(anchor.get("hash") or ""):
+                        prior_world_state = stored_record.get("state") if isinstance(stored_record.get("state"), dict) else None
+                        world_state_restored = prior_world_state is not None
+            world_result = st_worldbook_engine.activate_world_entries(
+                self._world_runtime_entries(conn, session["character_id"]),
+                [{"role": r["role"], "content": r["text"]} for r in world_rows],
+                char=char, persona=macro_persona, scan_depth=world_scan_depth, budget=world_budget,
+                rng=rng, token_counter=token_estimate, now=world_clock, state=prior_world_state,
+                recursive=recursive, case_sensitive=case_sensitive, match_whole_words=match_whole_words,
+                use_group_scoring=use_group_scoring, include_names=include_names,
+            )
+            world_state_record = {
+                "version": 1,
+                "anchor": {"count": len(world_rows), "hash": _world_history_chain(world_rows)},
+                "state": world_result.next_state,
+            }
+            with transaction(conn):
+                conn.execute("UPDATE sessions SET world_state_json=? WHERE id=?", (jdumps(world_state_record), sid))
             injected_all = settings.get("memory", {}) or {}
             mem_scope = injected_all.get("scope") or {"chat": True}
             hits = self._search_memory_conn(conn, last_user_text, sid, mem_scope, injected_all.get("threshold", 0.42), injected_all.get("topK", 4))
@@ -2214,12 +2563,94 @@ class Repo:
                         _literalize_macro_braces(char),
                         persona=_literalize_macro_braces(macro_persona),
                         context={"lastMessage": _literalize_macro_braces(last_user_text)},
+                        variables=macro_maps,
                     )
+                    remember_macro_ops(_operations)
                 except st_macro_engine.MacroLimitError:
                     return render_st_macros(source, char, last_user_text).strip()
                 # Legacy prompt parity: macros introduced by substituted values and unknown tokens are stripped.
                 rendered = re.sub(r"\{\{[^{}]*\}\}", "", rendered)
                 return rendered.strip()
+
+            def render_world_text(value) -> str:
+                source = str(value or "")
+                try:
+                    rendered, _operations = render_card_macros(
+                        source, char=char, persona=macro_persona, context={"lastMessage": last_user_text},
+                        variables=macro_maps,
+                    )
+                    remember_macro_ops(_operations)
+                except st_macro_engine.MacroLimitError:
+                    return render_st_macros(source, char, last_user_text).strip()
+                return rendered.strip()
+
+            world_by_pos: dict[int, list[dict]] = {i: [] for i in range(8)}
+            world_report_selected: list[dict] = []
+            world_outlets: list[dict] = []
+            for item in world_result.selected:
+                rendered = render_world_text(item.content)
+                record = {
+                    "key": item.key, "uid": item.uid, "title": item.title, "position": item.position,
+                    "positionName": item.position_name, "depth": item.depth, "role": item.role,
+                    "roleName": item.role_name, "order": item.order, "reasons": list(item.reasons),
+                    "via": item.via, "tokens": token_estimate(rendered),
+                }
+                world_report_selected.append(record)
+                if item.position == 7:
+                    world_outlets.append(dict(record, outletName=item.outlet_name))
+                    continue
+                if not rendered:
+                    continue
+                world_by_pos[item.position].append({
+                    "uid": item.uid, "title": item.title, "content": rendered,
+                    "tokens": token_estimate(rendered), "order": item.order, "depth": item.depth,
+                    "role": item.role, "reasons": list(item.reasons),
+                })
+
+            depth_items: list[dict] = []
+            for entry in world_by_pos[4]:
+                depth_items.append({
+                    "depth": max(0, _to_int(entry.get("depth"), 4)), "role_name": {1: "user", 2: "assistant"}.get(entry.get("role"), "system"),
+                    "content": entry["content"], "kind": "worldbook", "label": f"世界书 · {entry['title']}",
+                    "tokens": entry["tokens"],
+                })
+            depth_prompt = self._depth_prompt_config(char_row, char)
+            depth_prompt_injected = False
+            if depth_prompt is not None:
+                rendered_depth = render_world_text(depth_prompt["prompt"])
+                if rendered_depth:
+                    depth_items.append({
+                        "depth": depth_prompt["depth"], "role_name": depth_prompt["role"], "content": rendered_depth,
+                        "kind": "character", "label": f"角色深度提示 · {char_name}", "tokens": token_estimate(rendered_depth),
+                    })
+                    depth_prompt_injected = True
+            depth_extra_tokens = sum(item["tokens"] for item in depth_items)
+
+            def inject_world_depth(items: list[dict], *, block_insert_at: int | None = None) -> list[dict]:
+                if not depth_items:
+                    return items
+                base_len = len(items)
+                buckets: dict[int, list[dict]] = {}
+                for depth_item in depth_items:
+                    boundary = max(0, base_len - max(0, int(depth_item["depth"])))
+                    buckets.setdefault(boundary, []).append(depth_item)
+                injected: list[dict] = []
+                insert_at = block_insert_at
+                for boundary in range(base_len + 1):
+                    for depth_item in buckets.get(boundary, []):
+                        if insert_at is None:
+                            add_block(depth_item["kind"], depth_item["label"], depth_item["content"])
+                        else:
+                            blocks.insert(insert_at, {"id": new_id("blk"), "kind": depth_item["kind"], "label": depth_item["label"],
+                                                      "tokens": token_estimate(depth_item["content"]), "preview": str(depth_item["content"])[:600]})
+                            insert_at += 1
+                        injected.append({"role": depth_item["role_name"], "content": depth_item["content"], "_world_injected": True})
+                    if boundary < base_len:
+                        injected.append(items[boundary])
+                return injected
+
+            def world_parts(entries: list[dict]) -> list[tuple[str, str, str]]:
+                return [("worldbook", f"世界书 · {entry['title']}", entry["content"]) for entry in entries]
 
             compat_regex_report: dict = {
                 "trusted": bool(regex_state.get("trusted")),
@@ -2243,6 +2674,13 @@ class Repo:
                 if not regex_rules:
                     return items
                 rewritten, report = card_regex_engine.apply_prompt_rules(items, regex_rules)
+                # The engine reports first-seen order while walking messages oldest-first.
+                # Expose applied rules in trusted array/position order instead.
+                order = {str(rule.get("id")): index for index, rule in enumerate(regex_rules) if rule.get("id") is not None}
+                report["applied"] = [entry for _, entry in sorted(
+                    enumerate(report.get("applied") or []),
+                    key=lambda pair: (order.get(str(pair[1].get("id")), len(order) + pair[0]), pair[0]),
+                )]
                 compat_regex_report.update(report)
                 return rewritten
 
@@ -2256,29 +2694,40 @@ class Repo:
                 fallback_parts: list[tuple[str, str, str]] = []
                 base = content_of(char.get("systemPrompt")) or ("你是一个友善、可靠的通用 AI 助手。请直接、自然地回应用户；不要自称是某个角色，也不要编造角色设定。" if blank_session else f"你正在扮演{char_name}。")
                 fallback_parts.append(("system", "角色系统提示", base))
-                char_text = "\n".join(x for x in [content_of(char.get("description")), content_of(char.get("personality")), content_of(char.get("scenario")), content_of(char.get("mesExample"))] if x)
-                if char_text:
-                    fallback_parts.append(("character", f"角色定义 · {char_name}", char_text))
-                for e in triggered:
-                    t = content_of(e["content"])
-                    if t:
-                        fallback_parts.append(("worldbook", f"世界书 · {e['title']}", t))
+                fallback_parts.extend(world_parts(world_by_pos[0]))
+                if world_by_pos[5] or world_by_pos[6]:
+                    char_core = "\n".join(x for x in [content_of(char.get("description")), content_of(char.get("personality")), content_of(char.get("scenario"))] if x)
+                    if char_core:
+                        fallback_parts.append(("character", f"角色定义 · {char_name}", char_core))
+                    fallback_parts.extend(world_parts(world_by_pos[5]))
+                    examples = content_of(char.get("mesExample"))
+                    if examples:
+                        fallback_parts.append(("character", f"对话示例 · {char_name}", examples))
+                    fallback_parts.extend(world_parts(world_by_pos[6]))
+                else:
+                    char_text = "\n".join(x for x in [content_of(char.get("description")), content_of(char.get("personality")), content_of(char.get("scenario")), content_of(char.get("mesExample"))] if x)
+                    if char_text:
+                        fallback_parts.append(("character", f"角色定义 · {char_name}", char_text))
+                fallback_parts.extend(world_parts(world_by_pos[1]))
                 for h in injected_hits:
                     fallback_parts.append(("memory", f"记忆 · {h['sourceName']} #{h['no']}", h["content"]))
+                fallback_parts.extend(world_parts(world_by_pos[2]))
                 phi = content_of(char.get("postHistoryInstructions"))
                 if phi:
                     fallback_parts.append(("character", f"角色 Post-History 指令 · {char_name}", phi))
                 if author_note:
                     fallback_parts.append(("author", "作者注", author_note))
-                used = sum(token_estimate(t) for _, _, t in fallback_parts)
+                fallback_parts.extend(world_parts(world_by_pos[3]))
+                used = sum(token_estimate(t) for _, _, t in fallback_parts) + depth_extra_tokens
                 if continue_generation:
                     used += token_estimate(CONTINUE_NUDGE)
                 history, history_tokens = self._take_history(conn, sid, exclude, used, context_window)
                 history = apply_prompt_regex(history)
+                history = inject_world_depth(history)
                 for kind, label, text in fallback_parts:
                     add_block(kind, label, text)
                 hist_text = "\n\n".join(("[assistant] " if h["role"] == "assistant" else "[user] ") + h["content"] for h in history)
-                add_block("history", f"聊天历史 · {len(history)} 条", hist_text)
+                add_block("history", f"聊天历史 · {len([h for h in history if not h.get('_world_injected')])} 条", hist_text)
                 if continue_generation:
                     add_block("system", "继续生成", CONTINUE_NUDGE)
                 system_text = "\n\n".join(f"【{label}】\n{text}" for _, label, text in fallback_parts)
@@ -2288,7 +2737,7 @@ class Repo:
                     messages.append({"role": "system", "content": system_text})
                 for h in history:
                     last = messages[-1] if messages else None
-                    if last and last["role"] == h["role"]:
+                    if last and last["role"] == h["role"] and not last.get("_world_injected") and not h.get("_world_injected"):
                         last["content"] += "\n\n" + h["content"]
                     else:
                         messages.append({"role": h["role"], "content": h["content"]})
@@ -2301,16 +2750,24 @@ class Repo:
                     text = "\n\n".join(f"[{p.get('name') or '提示词'}]\n{t}" for p in sys_prompts for t in [content_of(p.get("content"))] if t)
                     if text:
                         pre_parts.append(("system", "系统提示词", text))
-                char_text = "\n".join(x for x in [content_of(char.get("description")), content_of(char.get("personality")), content_of(char.get("scenario")), content_of(char.get("mesExample"))] if x)
-                if char_text:
-                    pre_parts.append(("character", f"角色定义 · {char_name}", char_text))
+                pre_parts.extend(world_parts(world_by_pos[0]))
+                if world_by_pos[5] or world_by_pos[6]:
+                    char_core = "\n".join(x for x in [content_of(char.get("description")), content_of(char.get("personality")), content_of(char.get("scenario"))] if x)
+                    if char_core:
+                        pre_parts.append(("character", f"角色定义 · {char_name}", char_core))
+                    pre_parts.extend(world_parts(world_by_pos[5]))
+                    examples = content_of(char.get("mesExample"))
+                    if examples:
+                        pre_parts.append(("character", f"对话示例 · {char_name}", examples))
+                    pre_parts.extend(world_parts(world_by_pos[6]))
+                else:
+                    char_text = "\n".join(x for x in [content_of(char.get("description")), content_of(char.get("personality")), content_of(char.get("scenario")), content_of(char.get("mesExample"))] if x)
+                    if char_text:
+                        pre_parts.append(("character", f"角色定义 · {char_name}", char_text))
+                pre_parts.extend(world_parts(world_by_pos[1]))
                 csp = content_of(char.get("systemPrompt"))
                 if csp:
                     pre_parts.append(("character", f"角色系统提示词 · {char_name}", csp))
-                for e in triggered:
-                    t = content_of(e["content"])
-                    if t:
-                        pre_parts.append(("worldbook", f"世界书 · {e['title']}", t))
                 for p in enabled:
                     if p.get("marker") or p.get("special"):
                         continue
@@ -2321,20 +2778,23 @@ class Repo:
                         pre_parts.append(("preset", f"预设注入 · {p.get('name') or '提示词'}", t))
                 for h in injected_hits:
                     pre_parts.append(("memory", f"记忆 · {h['sourceName']} #{h['no']}", h["content"]))
+                post_parts.extend(world_parts(world_by_pos[2]))
                 phi = content_of(char.get("postHistoryInstructions"))
                 if phi:
                     post_parts.append(("character", f"角色 Post-History 指令 · {char_name}", phi))
                 if author_note:
                     post_parts.append(("author", "作者注", author_note))
-                used = sum(token_estimate(t) for _, _, t in pre_parts + post_parts)
+                post_parts.extend(world_parts(world_by_pos[3]))
+                used = sum(token_estimate(t) for _, _, t in pre_parts + post_parts) + depth_extra_tokens
                 if continue_generation:
                     used += token_estimate(CONTINUE_NUDGE_PLAIN)
                 history, history_tokens = self._take_history(conn, sid, exclude, used, context_window)
                 history = apply_prompt_regex(history)
+                history = inject_world_depth(history)
                 for kind, label, text in pre_parts:
                     add_block(kind, label, text)
-                hist_text = "\n".join(f"[{char_name if h['role'] == 'assistant' else '旅人'}] {h['content']}" for h in history)
-                blocks.append({"id": new_id("blk"), "kind": "history", "label": f"聊天历史 · {len(history)} 条", "tokens": history_tokens, "preview": hist_text[:600]})
+                hist_text = "\n".join(f"[{h['role']}] {h['content']}" if h.get('_world_injected') else f"[{char_name if h['role'] == 'assistant' else '旅人'}] {h['content']}" for h in history)
+                blocks.append({"id": new_id("blk"), "kind": "history", "label": f"聊天历史 · {len([h for h in history if not h.get('_world_injected')])} 条", "tokens": history_tokens, "preview": hist_text[:600]})
                 for kind, label, text in post_parts:
                     add_block(kind, label, text)
                 system_parts = pre_parts + post_parts
@@ -2346,7 +2806,7 @@ class Repo:
                     messages.append({"role": "system", "content": system_text})
                 for h in history:
                     last = messages[-1] if messages else None
-                    if last and last["role"] == h["role"]:
+                    if last and last["role"] == h["role"] and not last.get("_world_injected") and not h.get("_world_injected"):
                         last["content"] += "\n\n" + h["content"]
                     else:
                         messages.append({"role": h["role"], "content": h["content"]})
@@ -2354,19 +2814,27 @@ class Repo:
                 # structured SillyTavern-style route
                 has_before = any(p.get("identifier") == "worldInfoBefore" for p in enabled)
                 has_after = any(p.get("identifier") == "worldInfoAfter" for p in enabled)
+                has_examples_marker = any(p.get("identifier") == "dialogueExamples" for p in enabled)
+                example_before = world_by_pos[5] if has_examples_marker else []
+                example_after = world_by_pos[6] if has_examples_marker else []
                 before_entries: list[dict] = []
                 after_entries: list[dict] = []
-                for e in triggered:
-                    pos = str(e.get("position") or "")
-                    if has_before and has_after:
-                        if re.search(r"前|@深度|作者注前|示例", pos):
-                            before_entries.append(e)
-                        else:
-                            after_entries.append(e)
-                    elif has_before:
-                        before_entries.append(e)
-                    elif has_after:
-                        after_entries.append(e)
+                if has_before and has_after:
+                    before_entries = list(world_by_pos[0])
+                    after_entries = list(world_by_pos[1])
+                    if not has_examples_marker:
+                        before_entries.extend(world_by_pos[5])
+                        before_entries.extend(world_by_pos[6])
+                elif has_before:
+                    before_entries = list(world_by_pos[0]) + list(world_by_pos[1])
+                    if not has_examples_marker:
+                        before_entries.extend(world_by_pos[5])
+                        before_entries.extend(world_by_pos[6])
+                elif has_after:
+                    after_entries = list(world_by_pos[0]) + list(world_by_pos[1])
+                    if not has_examples_marker:
+                        after_entries.extend(world_by_pos[5])
+                        after_entries.extend(world_by_pos[6])
                 ops: list[tuple] = []
                 sys_buf: list[str] = []
                 history_inserted = False
@@ -2401,14 +2869,18 @@ class Repo:
                         ops.append(("flush",))
                         op_msg(r, kind, label, text, display)
 
-                def joined_content(role, entries, kind, label):
+                def joined_content(role, entries, label):
                     raw = "\n\n".join(str(e.get("content") or "") for e in entries)
-                    display = False
                     for e in entries:
-                        t = content_of(e.get("content"))
-                        if t:
-                            add_block(kind, f"世界书 · {e['title']}", t)
-                    add_content(role, raw, kind, label, display=display)
+                        add_block("worldbook", f"世界书 · {e['title']}", e["content"])
+                    if not raw:
+                        return
+                    r = role if role in ("user", "assistant") else "system"
+                    if r == "system":
+                        op_sys("worldbook", label, raw, display=False)
+                    else:
+                        ops.append(("flush",))
+                        op_msg(r, "worldbook", label, raw, display=False)
 
                 has_char_prompt_macro = any(re.search(r"\{\{\s*charPrompt\s*\}\}", str(p.get("content") or ""), re.I) for p in enabled)
                 cs = content_of(char.get("systemPrompt"))
@@ -2433,28 +2905,35 @@ class Repo:
                     if ident == "personaDescription":
                         add_content(raw_role, (settings.get("settings") or {}).get("personaDescription") or "", "character", "用户人设"); continue
                     if ident == "worldInfoBefore":
-                        joined_content(raw_role, before_entries, "worldbook", "世界书（前）"); continue
+                        joined_content(raw_role, before_entries, "世界书（前）"); continue
                     if ident == "worldInfoAfter":
-                        joined_content(raw_role, after_entries, "worldbook", "世界书（后）"); continue
+                        joined_content(raw_role, after_entries, "世界书（后）"); continue
                     if ident == "dialogueExamples":
-                        add_content(raw_role, char.get("mesExample"), "character", "对话示例"); continue
+                        joined_content(raw_role, example_before, "世界书（示例前）")
+                        add_content(raw_role, char.get("mesExample"), "character", "对话示例")
+                        joined_content(raw_role, example_after, "世界书（示例后）"); continue
                     if ident == "enhanceDefinitions":
                         add_content(raw_role, p.get("content") or char.get("description") or "", "prompt", p.get("name") or "增强定义"); continue
                     add_content(raw_role, p.get("content") or "", "prompt", p.get("name") or ident or "提示词")
                 if not history_inserted:
                     op_history()
                 ops.append(("flush",))
+                joined_content("system", world_by_pos[2], "世界书（作者注前）")
                 if author_note:
                     op_msg("system", "author", "作者注", author_note)
+                joined_content("system", world_by_pos[3], "世界书（作者注后）")
                 phi = content_of(char.get("postHistoryInstructions"))
                 if phi:
                     op_msg("system", "character", f"角色 Post-History 指令 · {char_name}", phi)
                 if continue_generation:
                     op_msg("user", "system", "继续生成", CONTINUE_NUDGE)
+                ops.append(("flush",))
                 # non-history tokens first, then stream the newest rows until the window is exceeded
-                used = sum(b["tokens"] for b in blocks if not b.get("_history"))
+                used = sum(b["tokens"] for b in blocks if not b.get("_history")) + depth_extra_tokens
                 history, history_tokens = self._take_history(conn, sid, exclude, used, context_window)
                 history = apply_prompt_regex(history)
+                history_block_at = next((i for i, b in enumerate(blocks) if b.get("_history")), len(blocks) - 1)
+                history = inject_world_depth(history, block_insert_at=history_block_at + 1)
                 for b in blocks:
                     if b.get("_history"):
                         b.pop("_history", None)
@@ -2477,9 +2956,18 @@ class Repo:
                     elif op[0] == "history":
                         if injected_hits:
                             messages.append({"role": "system", "content": "【长期记忆】\n" + "\n\n".join(x["content"] for x in injected_hits)})
-                        messages.extend(history)
+                        for h in history:
+                            messages.append({"role": h["role"], "content": h["content"]})
             total = sum(b["tokens"] for b in blocks)
-            used_history = len(history)
+            used_history = len([h for h in history if not h.get("_world_injected")])
+            macro_persisted = False
+            if macro_ops:
+                try:
+                    with transaction(conn):
+                        card_macro_state.apply_operations(conn, sid, macro_ops)
+                    macro_persisted = True
+                except (ValueError, sqlite3.Error) as exc:
+                    macro_persist_error = type(exc).__name__
             return {
                 "sessionId": sid,
                 "messages": messages,
@@ -2499,7 +2987,23 @@ class Repo:
                 "directProviderId": direct_provider_id if direct_requested else None,
                 "presetId": preset.get("id") if preset else None,
                 "resolvedConfig": mr.public_resolved(resolved_config["resolved"]) if resolved_config and resolved_config.get("resolved") else None,
-                "compat": {"regex": compat_regex_report},
+                "compat": {"regex": compat_regex_report, "macro": {
+                    "operations": len(macro_ops), "persisted": macro_persisted,
+                    "error": macro_persist_error or None,
+                }},
+                "worldbook": {
+                    "clock": world_clock, "scanDepth": world_scan_depth, "budget": world_budget,
+                    "selected": world_report_selected, "outlets": world_outlets,
+                    "skipped": dict(world_result.skipped), "stats": world_result.stats,
+                    "state": world_result.next_state, "stateRestored": world_state_restored,
+                    "historyCount": len(world_rows),
+                    "depthPrompt": {
+                        "configured": depth_prompt is not None, "injected": depth_prompt_injected,
+                        "depth": depth_prompt["depth"] if depth_prompt else None,
+                        "role": depth_prompt["role"] if depth_prompt else None,
+                    },
+                    "unsupported": ["generation_triggers", "character_persona_tag_filters", "activate_decorators", "world_info_regex_pipeline"],
+                },
             }
 
     # ---------------- redacted export / import ----------------
