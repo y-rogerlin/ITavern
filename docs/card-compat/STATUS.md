@@ -150,3 +150,9 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 - Frame-local safe textContent correctly blocked scripts, but card passes html-like ~97,889-char/1,426-line payload to DISPLAY. Structure: first nonempty line begins with HTML tag; keywords ACU200,更新24,设置21,数据库8,error2; markdown0. This is card markup rendered as literal text, not an error stack.
 - One trusted Escape closes dialog within10ms; at274/768/2519ms DOM stable62 elements/39 rendered; removed4 rendered nodes, no new panel/generation; returns to pre-click UI. Zero errors, helper51 success after click, no rejected calls. Missing reads8 only jQuery probes higher.
 - Next: support sanitized, style-scoped HTML rendering inside frame-local popup (no scripts/handlers/external URLs), then retry real menu click. Do not log/copy popup content.
+
+### 2026-12-29 real card HTML popup rendered as styled static UI in opaque stage (prototype only)
+
+- Added src/utils/cardStagePopupHtml.ts and frame-local rendering for html-like TEXT/DISPLAY. Closed Shadow DOM, sanitized allowed structure/CSS; scripts/iframes/SVG removed with content, handlers stripped, remote images/links blocked, dangerous CSS (@import,url(),expression,behavior,fixed/sticky) removed. Controls inert at this stage.
+- Synthetic popup suite13/13, existing facade7/7/update7/7 pass; typecheck/build pass.
+- Real local-card run: ACK1/1 errors0; trusted menu click succeeded (12ms). Visible dialog.popup.popup-html478x306 open; mode closed-shadow, htmlRendered true; host444x1888 scrollable with495 elements,1 style block,115 CSS rules,470 inline styles retained,8 declarations dropped,3 elements removed, text length23606, truncatedfalse. Facade attempts1/htmlRendered1/textFallbacks0/renderErrors0. No auto-Escape; DOM stable over2.5s; zero errors/unhandled rejections. No main ACU panel (#ACU*0); only styled popup UI visible. Next test actual button/control actions with controlled host RPC, not fake clickability.

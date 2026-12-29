@@ -11,6 +11,10 @@ import {
 } from './cardStageExecutionDocument';
 import type { CardStageSnapshot } from './cardStageDocument';
 import {
+  CARD_STAGE_POPUP_HTML_RUNTIME_SOURCE,
+  type CardStagePopupHtmlDiagnostics,
+} from './cardStagePopupHtml';
+import {
   CARD_STAGE_VENDOR_JQUERY_VERSION,
   getVendorJquerySource,
 } from './vendorJquery';
@@ -218,6 +222,7 @@ export interface CardStageFacadeResultAck {
   hostFacade: CardStageFacadeHostDiagnostics;
   hostEdits: CardStageFacadeHostEdits;
   chatUpdates: CardStageFacadeChatUpdateStats;
+  popupHtml: CardStagePopupHtmlDiagnostics;
 }
 
 export type CardStageFacadeTelemetryErrorCode =
@@ -373,6 +378,7 @@ export interface CardStageFacadeTelemetry {
   hostFacade: CardStageFacadeHostDiagnostics;
   hostEdits: CardStageFacadeHostEdits;
   chatUpdates: CardStageFacadeChatUpdateStats;
+  popupHtml: CardStagePopupHtmlDiagnostics;
 }
 
 function assertNonce(nonce: string): void {
@@ -1601,11 +1607,21 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   // Upstream this_chid is the selected character's string index, or undefined when none is selected.
   var currentCharacterId = snapshotCharacterName ? '0' : undefined;
   var popupStyleNode = null;
+  // Static, script-free HTML display for DISPLAY payloads: independent allowlist sanitizer rendered into
+  // a closed shadow root owned by .popup-content. Text/CONFIRM/INPUT keep the literal text path.
+  var popupHtmlRuntime = ${CARD_STAGE_POPUP_HTML_RUNTIME_SOURCE};
+  function popupHtmlDiagnostics() {
+    try { return popupHtmlRuntime.diagnostics(); }
+    catch (ignored) { return { attempts: 0, htmlRendered: 0, textFallbacks: 0, renderErrors: 1, mode: 'none', last: null }; }
+  }
   var POPUP_STYLE_TEXT = [
     '.popup{box-sizing:border-box;width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);margin:auto;padding:0;border:1px solid #4b5568;border-radius:10px;background:#1c2230;color:#eef2f8;font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;box-shadow:0 18px 48px rgba(0,0,0,.55);overflow:hidden;}',
     '.popup::backdrop{background:rgba(4,8,16,.62);}',
     '.popup-body{display:flex;flex-direction:column;gap:12px;padding:16px;max-height:calc(100vh - 34px);overflow:auto;}',
     '.popup-content{white-space:pre-wrap;overflow-wrap:anywhere;max-height:42vh;overflow:auto;}',
+    '.popup.popup-html{width:min(92vw,880px);max-height:85vh;}',
+    '.popup.popup-html .popup-body{max-height:calc(85vh - 2px);overflow:auto;}',
+    '.popup.popup-html .popup-content{white-space:normal;overflow-wrap:normal;max-height:none;overflow:visible;min-width:0;}',
     '.popup-input{box-sizing:border-box;display:block;width:100%;min-height:64px;resize:vertical;border:1px solid #566178;border-radius:6px;background:#111722;color:inherit;padding:8px 10px;font:inherit;}',
     '.popup-controls{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}',
     '.popup-button-ok,.popup-button-cancel,.popup-button-close{appearance:none;border:1px solid #5d6b84;border-radius:6px;background:#2a3446;color:inherit;padding:7px 14px;font:inherit;cursor:pointer;}',
@@ -1669,7 +1685,26 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       body.className = 'popup-body';
       var contentNode = doc.createElement('div');
       contentNode.className = 'popup-content';
-      contentNode.textContent = popupText(content);
+      var htmlRender = null;
+      if (type === POPUP_TYPE.DISPLAY) {
+        if (typeof content === 'string') htmlRender = popupHtmlRuntime.renderDisplay(contentNode, content, doc);
+        if (htmlRender === null || typeof htmlRender !== 'object') htmlRender = { rendered: false, mode: 'text' };
+        dialog.setAttribute('data-stage-popup-render', htmlRender.rendered === true ? 'closed-shadow' : 'text');
+        dialog.setAttribute('data-stage-popup-html-rendered', htmlRender.rendered === true ? 'true' : 'false');
+        if (htmlRender.rendered === true) {
+          dialog.classList.add('popup-html');
+          var renderCounts = htmlRender.counts || {};
+          dialog.setAttribute('data-stage-popup-elements', String(renderCounts.elements || 0));
+          dialog.setAttribute('data-stage-popup-styles', String(renderCounts.styles || 0));
+          dialog.setAttribute('data-stage-popup-style-tags', String(renderCounts.styleTags || 0));
+          dialog.setAttribute('data-stage-popup-removed', String(renderCounts.removedElements || 0));
+          dialog.setAttribute('data-stage-popup-attrs-removed', String(renderCounts.removedAttributes || 0));
+          dialog.setAttribute('data-stage-popup-css-rules', String(renderCounts.cssRules || 0));
+          dialog.setAttribute('data-stage-popup-text-chars', String(renderCounts.textChars || 0));
+          dialog.setAttribute('data-stage-popup-truncated', renderCounts.truncated === true ? 'true' : 'false');
+        }
+      }
+      if (htmlRender === null || htmlRender.rendered !== true) contentNode.textContent = popupText(content);
       if (type !== POPUP_TYPE.INPUT && typeof options.tooltip === 'string') contentNode.title = options.tooltip;
       body.appendChild(contentNode);
 
@@ -2613,7 +2648,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       propertyReadStats: propertyReads.stats,
       hostFacade: hostFacadeDiagnostics(),
       hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived },
-      chatUpdates: chatUpdateDiagnostics()
+      chatUpdates: chatUpdateDiagnostics(),
+      popupHtml: popupHtmlDiagnostics()
     };
   }
   function scheduleTelemetry() {
@@ -2709,7 +2745,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         },
         hostFacade: hostFacadeDiagnostics(),
         hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived },
-        chatUpdates: chatUpdateDiagnostics()
+        chatUpdates: chatUpdateDiagnostics(),
+        popupHtml: popupHtmlDiagnostics()
       });
       scheduleTelemetry();
     }

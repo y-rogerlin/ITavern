@@ -45,6 +45,31 @@ const SECRET_INPUT = 'SYNTHETIC_POPUP_INPUT_VALUE_4d2e';
 const SECRET_TYPED = 'SYNTHETIC_POPUP_TYPED_REPLACEMENT_5c81';
 const SECRET_MARKUP = '<b>' + SECRET_TITLE + '</b><img src="x" onerror="window.__popupProbe.xss=1"><script>window.__popupProbe.xss=2<\/script>';
 const FORBIDDEN = [SOURCE_MARKER, SECRET_TITLE, SECRET_INPUT, SECRET_TYPED, '__popupProbe', 'Synthetic initialization confirmation.', 'Synthetic editable input.'];
+const PIXEL_PNG = 'data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAFgwJ/lK3m5wAAAABJRU5ErkJggg==';
+const HTML_FIXTURE = [
+  '<!doctype html><html><head><style>',
+  'body{background:#0f172a;color:#e2e8f0;font-family:sans-serif;}',
+  '@import url("https://example.invalid/x.css");',
+  '.panel{position:relative;padding:12px;border:1px solid #334155;border-radius:8px;background:linear-gradient(180deg,#1e293b,#0f172a);}',
+  '.fixed{position:fixed;top:0;left:0;width:9999px;height:9999px;}',
+  '.evil{background-image:url("https://example.invalid/bg.png");behavior:url(x.axd);width:expression(alert(1));}',
+  '@media (max-width: 700px){.panel{padding:8px;}}',
+  '@keyframes glow{from{opacity:.5}to{opacity:1}}',
+  '</style></head><body><div class="panel fixed" id="card-panel" onclick="window.__popupProbe.pwned=1">',
+  '<h2 class="title">Synthetic static card heading</h2>',
+  '<p id="card-copy">Synthetic readable static content with <strong>emphasis</strong>.</p>',
+  '<img id="remote-img" src="https://example.invalid/tracker.png" onerror="window.__popupProbe.pwned=2" alt="remote">',
+  '<img id="data-img" src="' + PIXEL_PNG + '" alt="pixel">',
+  '<script>window.__popupProbe.pwned=3<\/script>',
+  '<button id="card-button" type="button" onclick="window.__popupProbe.pwned=4" style="color:#f97316;position:fixed;">Synthetic Button</button>',
+  '<a id="card-link" href="https://example.invalid/escape">Synthetic Link</a>',
+  '<svg><script>window.__popupProbe.pwned=5<\/script></svg>',
+  '<iframe srcdoc="<script>parent.__popupProbe.pwned=6<\/script>"></iframe>',
+  '<form id="card-form" action="https://example.invalid/post"><input type="text" name="x" value="y"><input type="file" name="f"></form>',
+  '<style>@import "https://example.invalid/late.css"; .late{background-image:url(https://example.invalid/late.png);position:sticky;}</style>',
+  '</div></body></html>',
+].join('\n');
+const HTML_FIXTURE_MARKERS = ['Synthetic static card heading', 'Synthetic readable static content', 'card-panel', 'https://example.invalid/tracker.png', 'https://example.invalid/x.css', 'window.__popupProbe.pwned=3'];
 const EXPECTED_TYPES = { TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4, CROP: 5 };
 const EXPECTED_RESULTS = { AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null, CUSTOM1: 1001, CUSTOM2: 1002, CUSTOM3: 1003, CUSTOM4: 1004, CUSTOM5: 1005, CUSTOM6: 1006, CUSTOM7: 1007, CUSTOM8: 1008, CUSTOM9: 1009 };
 const results = [];
@@ -74,6 +99,20 @@ const POPUP_PROBE = [
   `  p.textCancel = function () { record('textCancel', ST.callGenericPopup('Synthetic text with optional cancel.', T.TEXT, '', { okButton: 'Acknowledge', cancelButton: 'Decline' })); };`,
   `  p.displayClose = function () { record('displayClose', ST.callGenericPopup('Synthetic display only.', T.DISPLAY)); };`,
   `  p.displayEscape = function () { record('displayEscape', ST.callGenericPopup('Synthetic display escape.', T.DISPLAY)); };`,
+  `  var HTML_FIXTURE = ${JSON.stringify(HTML_FIXTURE)};`,
+  `  p.captureShadows = function () {`,
+  `    if (p.shadowCapture) return;`,
+  `    p.shadowCapture = true; p.shadows = [];`,
+  `    var original = Element.prototype.attachShadow;`,
+  `    Element.prototype.attachShadow = function (init) {`,
+  `      var root = original.call(this, init);`,
+  `      p.lastShadowRequest = { mode: init && init.mode, hostClass: typeof this.className === 'string' ? this.className : '' };`,
+  `      p.shadows.push(root);`,
+  `      return root;`,
+  `    };`,
+  `  };`,
+  `  p.displayHtml = function () { record('displayHtml', ST.callGenericPopup(HTML_FIXTURE, T.DISPLAY)); };`,
+  `  p.displayHtmlEscape = function () { record('displayHtmlEscape', ST.callGenericPopup(HTML_FIXTURE, T.DISPLAY)); };`,
   `  p.confirmOk = function () { record('confirmOk', ST.callGenericPopup('Synthetic initialization confirmation.', T.CONFIRM, '', { okButton: 'Proceed now', cancelButton: 'Stay here' })); };`,
   `  p.confirmCancel = function () { record('confirmCancel', ST.callGenericPopup('Synthetic default confirmation.', T.CONFIRM)); };`,
   `  p.confirmEscape = function () { record('confirmEscape', ST.callGenericPopup('Synthetic escape confirmation.', T.CONFIRM)); };`,
@@ -184,7 +223,8 @@ async function describePopup(frame) {
       count: nodes.length, tag: dialog.tagName, className: dialog.className, role: dialog.getAttribute('role'), ariaModal: dialog.getAttribute('aria-modal'),
       facadeType: dialog.getAttribute('data-stage-facade-popup'), open: dialog.open === true, connected: dialog.isConnected === true,
       parentIsFrameBody: dialog.parentNode === document.body, display: style.display, rectWidth: Math.round(rect.width), rectHeight: Math.round(rect.height),
-      content: content ? { childElementCount: content.children.length, textLength: content.textContent.length, activeMediaCount: content.querySelectorAll('img,script,iframe,object,embed,svg').length } : null,
+      content: content ? { childElementCount: content.children.length, textLength: content.textContent.length, activeMediaCount: content.querySelectorAll('img,script,iframe,object,embed,svg').length, shadowRootFromOutside: content.shadowRoot === null ? 'closed-or-absent' : 'open', renderWidth: Math.round(content.getBoundingClientRect().width), renderHeight: Math.round(content.getBoundingClientRect().height) } : null,
+      renderMode: dialog.getAttribute('data-stage-popup-render'), htmlRendered: dialog.getAttribute('data-stage-popup-html-rendered'), htmlTelemetry: { elements: dialog.getAttribute('data-stage-popup-elements'), styles: dialog.getAttribute('data-stage-popup-styles'), styleTags: dialog.getAttribute('data-stage-popup-style-tags'), removed: dialog.getAttribute('data-stage-popup-removed'), attrsRemoved: dialog.getAttribute('data-stage-popup-attrs-removed'), cssRules: dialog.getAttribute('data-stage-popup-css-rules'), textChars: dialog.getAttribute('data-stage-popup-text-chars'), truncated: dialog.getAttribute('data-stage-popup-truncated') },
       buttons: Array.from(dialog.querySelectorAll('button')).map((button) => ({ className: button.className, label: button.textContent, result: button.getAttribute('data-result'), type: button.type })),
       controlsCount: dialog.querySelectorAll('.popup-controls').length,
       input: input ? { tag: input.tagName, className: input.className, value: input.value, rows: input.rows, placeholder: input.placeholder, result: input.getAttribute('data-result') } : null,
@@ -231,9 +271,12 @@ async function main() {
     srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, scripts);
     packet = buildCardStageFacadePacket(nonce, scripts);
     assert.ok(srcdoc.includes('data-stage-facade-popup-style'));
-    assert.ok(srcdoc.includes("textContent = popupText(content)"));
+    assert.ok(srcdoc.includes('popupHtmlRuntime.renderDisplay(contentNode, content, doc)'));
+    assert.ok(srcdoc.includes('data-stage-popup-render'));
+    assert.ok(srcdoc.includes('attachShadow({ mode: \'closed\' })'));
     for (const directive of ["default-src 'none'", "script-src 'unsafe-inline'", "connect-src 'none'", "object-src 'none'"]) assert.ok(srcdoc.includes(directive), 'missing CSP ' + directive);
     for (const forbidden of FORBIDDEN) assert.ok(!srcdoc.includes(forbidden), 'srcdoc leaked fixture');
+    for (const marker of HTML_FIXTURE_MARKERS) assert.equal(srcdoc.includes(marker), false, 'srcdoc leaked HTML fixture marker');
     assert.deepEqual(packet.scripts, scripts);
     assert.equal(srcdoc, buildCardStageFacadeSrcdoc(nonce, snapshot, scripts), 'srcdoc deterministic');
   });
@@ -319,6 +362,8 @@ async function main() {
       const popup = await openPopup('displayClose', 'display');
       const info = await describePopup(frame);
       assert.equal(info.controlsCount, 0); assert.equal(info.input, null);
+      assert.equal(info.renderMode, 'text'); assert.equal(info.htmlRendered, 'false'); assert.equal(info.content.shadowRootFromOutside, 'closed-or-absent');
+      assert.equal(await frame.evaluate(() => document.querySelector('.popup-content').textContent === 'Synthetic display only.'), true);
       assert.deepEqual(info.buttons.map((b) => [b.className.split(' ')[0], b.label, b.result]), [['popup-button-close', '×', '0']]);
       assert.equal(info.active.className.includes('popup-button-close'), true);
       await popup.locator('.popup-button-close').click();
@@ -326,6 +371,107 @@ async function main() {
       await openPopup('displayEscape', 'display');
       await page.keyboard.press('Escape');
       assert.deepEqual(await popupResult(frame, 'displayEscape'), { kind: 'null' });
+      assert.equal(await frame.evaluate(() => document.querySelectorAll('.popup').length), 0);
+    });
+
+    await step('DISPLAY HTML: safe static markup/CSS renders in a closed shadow root; handlers, scripts, remote images, links and active CSS are removed', async () => {
+      await invoke(frame, 'captureShadows');
+      const popup = await openPopup('displayHtml', 'display');
+      const info = await describePopup(frame);
+      assert.equal(info.tag, 'DIALOG'); assert.equal(info.open, true); assert.equal(info.role, 'dialog'); assert.equal(info.ariaModal, 'true');
+      assert.equal(info.className, 'popup popup-html'); assert.equal(info.renderMode, 'closed-shadow'); assert.equal(info.htmlRendered, 'true');
+      assert.ok(info.rectWidth > 440, 'HTML dialog widens beyond the 440px text dialog: ' + info.rectWidth);
+      assert.ok(info.rectHeight > 0 && info.rectHeight <= 400, 'HTML dialog fits the 360px frame height: ' + info.rectHeight);
+      assert.equal(info.content.shadowRootFromOutside, 'closed-or-absent');
+      assert.equal(info.content.childElementCount, 0, 'no light-DOM markup is injected into the frame');
+      assert.ok(info.content.renderWidth > 0 && info.content.renderHeight > 40, 'shadow host has rendered size: ' + info.content.renderWidth + 'x' + info.content.renderHeight);
+      assert.deepEqual(info.buttons.map((b) => [b.className.split(' ')[0], b.label, b.result]), [['popup-button-close', '×', '0']]);
+      assert.equal(info.active.className.includes('popup-button-close'), true);
+      const shadowInfo = await frame.evaluate(() => {
+        const p = window.__popupProbe;
+        const root = p.shadows[p.shadows.length - 1];
+        const content = document.querySelector('.popup-content');
+        const boundary = root.querySelector('[data-stage-popup-boundary]');
+        const rootDiv = root.querySelector('.lts-card-root');
+        const styles = Array.from(root.querySelectorAll('style')).map((node) => node.textContent);
+        const panel = root.querySelector('#card-panel');
+        const button = root.querySelector('#card-button');
+        const link = root.querySelector('#card-link');
+        const form = root.querySelector('#card-form');
+        const dataImg = root.querySelector('#data-img');
+        return {
+          shadowMode: p.lastShadowRequest.mode, hostClass: p.lastShadowRequest.hostClass, shadowCount: p.shadows.length,
+          boundaryInert: boundary.inert === true && boundary.hasAttribute('inert'),
+          rootClass: rootDiv.className, styleCount: root.querySelectorAll('style').length,
+          elements: root.querySelectorAll('.lts-card-root *').length,
+          cssText: styles.join('\n'),
+          panelPosition: getComputedStyle(panel).position, panelPadding: getComputedStyle(panel).padding, panelBackground: getComputedStyle(panel).backgroundImage,
+          buttonPosition: getComputedStyle(button).position, buttonColor: getComputedStyle(button).color,
+          buttonDisabled: button.disabled, buttonOnclick: button.getAttribute('onclick'),
+          scriptElements: root.querySelectorAll('script,iframe,svg,object,embed,link,meta,base').length,
+          eventAttributes: Array.from(root.querySelectorAll('*')).filter((el) => Array.from(el.attributes).some((a) => a.name.toLowerCase().startsWith('on'))).length,
+          remoteImg: root.querySelector('#remote-img') !== null, dataImgSrc: dataImg ? dataImg.getAttribute('src') : null,
+          linkElement: link !== null, linkHref: link ? link.getAttribute('href') : null,
+          formTag: form ? form.tagName : null, formAction: form ? form.getAttribute('action') : null,
+          fileInputs: root.querySelectorAll('input[type=file]').length,
+          text: root.textContent, textChars: root.textContent.length,
+          shadowRootFromOuter: content.shadowRoot === null,
+        };
+      });
+      assert.equal(shadowInfo.shadowMode, 'closed'); assert.equal(shadowInfo.hostClass, 'popup-content'); assert.equal(shadowInfo.boundaryInert, true);
+      assert.equal(shadowInfo.shadowRootFromOuter, true); assert.equal(shadowInfo.rootClass, 'lts-card-root');
+      assert.equal(shadowInfo.styleCount, 3, 'baseline + sanitized author CSS + hidden guard');
+      assert.ok(shadowInfo.elements >= 7, 'static card content rendered: ' + shadowInfo.elements + ' elements');
+      assert.equal(shadowInfo.panelPosition, 'relative'); assert.ok(shadowInfo.panelPadding === '8px' || shadowInfo.panelPadding === '12px');
+      assert.match(shadowInfo.panelBackground, /linear-gradient/);
+      assert.equal(shadowInfo.buttonPosition, 'static', 'inline position:fixed is dropped'); assert.equal(shadowInfo.buttonColor, 'rgb(249, 115, 22)', 'safe inline color is kept');
+      assert.equal(shadowInfo.scriptElements, 0); assert.equal(shadowInfo.eventAttributes, 0);
+      assert.equal(shadowInfo.remoteImg, false); assert.equal(shadowInfo.dataImgSrc, PIXEL_PNG);
+      assert.equal(shadowInfo.linkElement, false, 'external links are unwrapped'); assert.equal(shadowInfo.linkHref, null);
+      assert.equal(shadowInfo.formTag, 'DIV'); assert.equal(shadowInfo.formAction, null); assert.equal(shadowInfo.fileInputs, 0);
+      assert.equal(shadowInfo.text.includes('Synthetic static card heading'), true);
+      assert.equal(shadowInfo.text.includes('Synthetic readable static content'), true);
+      assert.equal(shadowInfo.text.includes('Synthetic Link'), true, 'link label survives as inert text');
+      assert.equal(shadowInfo.text.includes('__popupProbe'), false, 'script source was dropped with its element');
+      for (const pattern of [/@import/i, /url\s*\(/i, /expression\s*\(/i, /\bbehavior\s*:/i, /position\s*:\s*(?:fixed|sticky)\b/i, /example\.invalid/i, /<\/?script/i, /<\/?iframe/i]) {
+        assert.equal(pattern.test(shadowInfo.cssText), false, 'sanitized CSS must not contain ' + pattern);
+      }
+      assert.ok(shadowInfo.cssText.includes('linear-gradient'), 'allowed CSS function retained');
+      assert.ok(shadowInfo.cssText.includes('@keyframes glow'), 'allowed keyframes retained');
+      assert.ok(/@media \(max-width: 700px\)/.test(shadowInfo.cssText), 'allowed media query retained');
+      // A programmatic click on the sanitized card button must neither run a removed handler nor disturb the dialog.
+      const beforeClick = await parentState(page);
+      const inertClick = await frame.evaluate(() => {
+        const p = window.__popupProbe;
+        const root = p.shadows[p.shadows.length - 1];
+        p.clickedBefore = document.querySelectorAll('.popup').length;
+        root.getElementById('card-button').click();
+        return { pwned: p.pwned === undefined ? 'absent' : 'present', popupCount: document.querySelectorAll('.popup').length, stillOpen: document.querySelector('.popup').open === true, activeTag: document.activeElement ? document.activeElement.className : '' };
+      });
+      assert.equal(inertClick.pwned, 'absent'); assert.equal(inertClick.popupCount, 1); assert.equal(inertClick.stillOpen, true);
+      const afterClick = await parentState(page);
+      assert.equal(afterClick.html, beforeClick.html, 'host document unchanged by inert card button');
+      assert.equal(await frame.evaluate(() => window.__popupProbe.xss), 0);
+      assert.equal(await frame.evaluate(() => window.__popupProbe.pwned === undefined), true);
+      // Dialog telemetry attributes carry only aggregate counts matching the sanitizer result.
+      assert.equal(info.htmlTelemetry.elements, String(shadowInfo.elements));
+      assert.equal(info.htmlTelemetry.styles, '1'); assert.equal(info.htmlTelemetry.styleTags, '2');
+      assert.ok(Number(info.htmlTelemetry.removed) >= 6, 'removed script/iframe/svg/remote img/link/file input counted: ' + info.htmlTelemetry.removed);
+      assert.ok(Number(info.htmlTelemetry.attrsRemoved) >= 3, 'stripped handler/URL/style attributes counted: ' + info.htmlTelemetry.attrsRemoved);
+      assert.ok(Number(info.htmlTelemetry.cssRules) >= 4); assert.equal(info.htmlTelemetry.truncated, 'false');
+      assert.ok(Number(info.htmlTelemetry.textChars) > 0);
+      await popup.locator('.popup-button-close').click();
+      numberResult(await popupResult(frame, 'displayHtml'), 0);
+      assert.equal(await frame.evaluate(() => document.querySelectorAll('.popup').length), 0);
+    });
+
+    await step('DISPLAY HTML: trusted Escape still closes the rendered card dialog and a fresh popup gets a fresh closed root', async () => {
+      const popup = await openPopup('displayHtmlEscape', 'display');
+      const info = await describePopup(frame);
+      assert.equal(info.renderMode, 'closed-shadow'); assert.equal(info.open, true); assert.equal(info.className, 'popup popup-html');
+      assert.equal(await frame.evaluate(() => window.__popupProbe.shadows.length), 2);
+      await page.keyboard.press('Escape');
+      assert.deepEqual(await popupResult(frame, 'displayHtmlEscape'), { kind: 'null' });
       assert.equal(await frame.evaluate(() => document.querySelectorAll('.popup').length), 0);
     });
 
@@ -391,24 +537,35 @@ async function main() {
     const rawResult = await hostRun;
     armed = false;
 
-    await step('telemetry: 12 popup completions succeeded + 2 rejected; only types/counts recorded; no fixture content, source marker or raw errors leaked', async () => {
+    await step('telemetry: 14 popup completions succeeded + 2 rejected; only types/counts recorded; popupHtml aggregates only, no fixture content or raw errors leaked', async () => {
       assert.equal(rawResult.state, 'complete'); assert.ok(rawResult.ack, 'ACK observed');
       assert.deepEqual(rawResult.ack.counts, { received: 1, executed: 1, failed: 0 }); assert.deepEqual(rawResult.ack.errors, []);
       assert.ok(rawResult.telemetry.length >= 2, 'async telemetry received'); assert.equal(rawResult.telemetry.at(-1).final, true);
       const diagnosticProjection = { ack: rawResult.ack, telemetry: rawResult.telemetry.map(({ windowGlobals, ...rest }) => rest), events: rawResult.events };
       const serialized = JSON.stringify(diagnosticProjection);
       for (const forbidden of FORBIDDEN) assert.equal(serialized.includes(forbidden), false, 'diagnostics leaked fixture');
+      for (const marker of HTML_FIXTURE_MARKERS) assert.equal(serialized.includes(marker), false, 'diagnostics leaked HTML fixture marker');
       assert.equal(serialized.includes('window.__popupProbe'), false, 'source/global details not leaked');
       for (const sample of rawResult.telemetry) {
         assert.equal(sample.errors.windowErrors, 0); assert.equal(sample.errors.unhandledRejections, 0); assert.equal(sample.errors.entries.length, 0);
       }
       const final = rawResult.telemetry.at(-1);
-      assert.equal(final.hostFacade.apiCalls.total, 14); assert.equal(final.hostFacade.apiCalls.succeeded, 12); assert.equal(final.hostFacade.apiCalls.rejected, 2); assert.equal(final.hostFacade.apiCalls.threw, 0);
+      assert.equal(final.hostFacade.apiCalls.total, 16); assert.equal(final.hostFacade.apiCalls.succeeded, 14); assert.equal(final.hostFacade.apiCalls.rejected, 2); assert.equal(final.hostFacade.apiCalls.threw, 0);
       const popupCall = final.hostFacade.apiCalls.calls.find((entry) => entry.name === 'SillyTavern.callGenericPopup');
-      assert.ok(popupCall, 'popup helper call recorded'); assert.equal(popupCall.count, 14); assert.equal(popupCall.succeeded, 12); assert.equal(popupCall.rejected, 2);
+      assert.ok(popupCall, 'popup helper call recorded'); assert.equal(popupCall.count, 16); assert.equal(popupCall.succeeded, 14); assert.equal(popupCall.rejected, 2);
       assert.ok(popupCall.signatures.length >= 1); assert.ok(popupCall.signatures.every((sig) => sig.types.every((type) => ['string', 'number', 'object', 'undefined'].includes(type))));
       assert.ok(final.dom.structure !== null); assert.ok(final.dom.mutations > 0 && final.dom.removedElements > 0, 'frame-local popup DOM activity observed');
       assert.equal(final.final, true); assert.equal(final.sequence, 4);
+      assert.deepEqual(rawResult.ack.popupHtml, { attempts: 0, htmlRendered: 0, textFallbacks: 0, renderErrors: 0, mode: 'none', last: null }, 'ACK precedes all post-ACK popup calls');
+      const expectedPopupHtml = { attempts: 4, htmlRendered: 2, textFallbacks: 2, renderErrors: 0, mode: 'closed-shadow' };
+      const laterPopupHtml = final.popupHtml;
+      assert.ok(laterPopupHtml && typeof laterPopupHtml === 'object', 'telemetry popupHtml aggregate present');
+      for (const [key, expected] of Object.entries(expectedPopupHtml)) assert.equal(laterPopupHtml[key], expected, 'telemetry popupHtml.' + key);
+      assert.equal(laterPopupHtml.last.styles, 1); assert.equal(laterPopupHtml.last.styleTags, 2);
+      assert.ok(laterPopupHtml.last.elements >= 7); assert.ok(laterPopupHtml.last.removedElements >= 6); assert.ok(laterPopupHtml.last.removedAttributes >= 3);
+      assert.ok(laterPopupHtml.last.cssRules >= 4); assert.ok(laterPopupHtml.last.cssRulesDropped >= 2); assert.ok(laterPopupHtml.last.declarationsDropped >= 4);
+      assert.ok(laterPopupHtml.last.textChars > 0); assert.equal(laterPopupHtml.last.truncated, false);
+      assert.deepEqual(Object.keys(laterPopupHtml.last).sort(), ['cssRules', 'cssRulesDropped', 'declarationsDropped', 'elements', 'inlineStyles', 'removedAttributes', 'removedElements', 'styles', 'styleTags', 'textChars', 'truncated'].sort());
     });
 
     await step('isolation: host DOM/storage/canary untouched, no parent popup or probe global, no network requests, no native dialogs', async () => {
@@ -416,6 +573,7 @@ async function main() {
       assert.equal(host.bodyChildren, 2); assert.equal(host.popupNodes, 0); assert.equal(host.frameCount, 1); assert.equal(host.probeType, 'undefined');
       assert.equal(host.canary, 'host-popup-canary-original'); assert.equal(host.local, 'host-original'); assert.equal(host.hostRootText, 'Synthetic host only.');
       for (const forbidden of FORBIDDEN) assert.equal(host.html.includes(forbidden), false, 'host DOM leaked fixture');
+      for (const marker of HTML_FIXTURE_MARKERS) assert.equal(host.html.includes(marker), false, 'host DOM leaked HTML fixture marker');
       assert.equal(await page.evaluate(() => sessionStorage.getItem('__popupHostSession')), 'host-session-original');
       assert.equal(await page.evaluate(() => localStorage.length), 1); assert.equal(await page.evaluate(() => sessionStorage.length), 1);
       assert.deepEqual(requests, []); assert.deepEqual(dialogs, []);

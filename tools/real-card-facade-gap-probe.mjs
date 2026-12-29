@@ -361,6 +361,29 @@ function sanitizePropertyReadStats(raw, entries) {
   if (total < entryCount || recorded !== entryCount || missing > total || droppedNames + droppedReads + recorded > total) return empty;
   return { total, recorded, missing, unique: entries.length, droppedNames, droppedReads, excludedReads, trackingCapped: telemetryFlag(raw.trackingCapped) };
 }
+/** Popup HTML telemetry is untrusted: fixed numeric aggregates and enum tokens only, never markup or text. */
+function sanitizePopupHtmlCounts(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const out = {};
+  for (const key of ['elements', 'textChars', 'styleTags', 'styles', 'cssRules', 'cssRulesDropped', 'declarationsDropped', 'inlineStyles', 'removedElements', 'removedAttributes']) {
+    const value = telemetryCount(raw[key]);
+    if (value === null) return null;
+    out[key] = value;
+  }
+  out.truncated = raw.truncated === true;
+  return out;
+}
+function sanitizePopupHtmlDiagnostics(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const attempts = telemetryCount(raw.attempts); const htmlRendered = telemetryCount(raw.htmlRendered);
+  const textFallbacks = telemetryCount(raw.textFallbacks); const renderErrors = telemetryCount(raw.renderErrors);
+  if ([attempts, htmlRendered, textFallbacks, renderErrors].includes(null)) return null;
+  if (htmlRendered + textFallbacks > attempts || renderErrors > textFallbacks) return null;
+  if (raw.mode !== 'none' && raw.mode !== 'closed-shadow' && raw.mode !== 'text') return null;
+  let last = null;
+  if (raw.last !== null && raw.last !== undefined) { last = sanitizePopupHtmlCounts(raw.last); if (last === null) return null; }
+  return { attempts, htmlRendered, textFallbacks, renderErrors, mode: raw.mode, last };
+}
 /** Frame telemetry is untrusted input: keep only fixed-shape aggregates and redacted error identifiers. */
 function sanitizeTelemetry(raw, nonce) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -425,6 +448,7 @@ function sanitizeTelemetry(raw, nonce) {
     hostFacade: sanitizeHostFacade(raw.hostFacade),
     hostEdits: sanitizeHostEdits(raw.hostEdits),
     chatUpdates,
+    popupHtml: sanitizePopupHtmlDiagnostics(raw.popupHtml),
   };
 }
 
@@ -808,8 +832,30 @@ function inspectPopupConfirmInFrame() {
   });
   var rawRole = dialog.getAttribute('role');
   rawRole = typeof rawRole === 'string' ? rawRole.trim().toLowerCase() : '';
+  function attrCount(name) {
+    var raw = dialog.getAttribute(name);
+    if (typeof raw !== 'string' || !/^\d{1,10}$/.test(raw)) return 0;
+    var number = Number(raw);
+    return number <= 1000000000 ? number : 0;
+  }
+  var renderToken = dialog.getAttribute('data-stage-popup-render');
+  var renderMode = renderToken === 'closed-shadow' || renderToken === 'text' ? renderToken : 'text';
+  var renderHost = content ? content.getBoundingClientRect() : null;
+  var render = {
+    mode: renderMode,
+    htmlRendered: renderMode === 'closed-shadow' && dialog.getAttribute('data-stage-popup-html-rendered') === 'true',
+    htmlClass: dialog.classList.contains('popup-html'),
+    hostWidth: renderHost ? Math.max(0, Math.round(renderHost.width)) : 0,
+    hostHeight: renderHost ? Math.max(0, Math.round(renderHost.height)) : 0,
+    shadowRootFromOutside: content && content.shadowRoot !== null && content.shadowRoot !== undefined ? 'open' : 'closed-or-absent',
+    childElementCount: content ? content.childElementCount : 0,
+    elements: attrCount('data-stage-popup-elements'), styles: attrCount('data-stage-popup-styles'), styleTags: attrCount('data-stage-popup-style-tags'),
+    removedElements: attrCount('data-stage-popup-removed'), removedAttributes: attrCount('data-stage-popup-attrs-removed'),
+    cssRules: attrCount('data-stage-popup-css-rules'), textChars: attrCount('data-stage-popup-text-chars'),
+    truncated: dialog.getAttribute('data-stage-popup-truncated') === 'true',
+  };
   return {
-    observed: true, unmanagedVisible: Math.max(0, visiblePopups.length - 1), popupCount: allPopups.length,
+    observed: true, unmanagedVisible: Math.max(0, visiblePopups.length - 1), popupCount: allPopups.length, render: render,
     facadeType: facadeType, tag: dialog.tagName.toLowerCase() === 'dialog' ? 'dialog' : 'other',
     role: /^[a-z][a-z0-9_-]{0,31}$/.test(rawRole) ? rawRole : null, ariaModal: dialog.getAttribute('aria-modal') === 'true',
     open: dialog.open === true, rendered: rendered(dialog), rectWidth: Math.round(rect.width), rectHeight: Math.round(rect.height),
@@ -1062,6 +1108,18 @@ function sanitizePopupInspection(raw) {
   };
   const inputs = raw.inputs && typeof raw.inputs === 'object' && !Array.isArray(raw.inputs) ? raw.inputs : {};
   const rawBlocked = Array.isArray(raw.blockedCategories) ? raw.blockedCategories : [];
+  const rawRender = raw.render && typeof raw.render === 'object' && !Array.isArray(raw.render) ? raw.render : null;
+  const render = rawRender === null ? { mode: 'text', htmlRendered: false, htmlClass: false, hostWidth: 0, hostHeight: 0, shadowRootFromOutside: 'closed-or-absent', childElementCount: 0, elements: 0, styles: 0, styleTags: 0, removedElements: 0, removedAttributes: 0, cssRules: 0, textChars: 0, truncated: false } : {
+    mode: rawRender.mode === 'closed-shadow' ? 'closed-shadow' : 'text',
+    htmlRendered: rawRender.htmlRendered === true && rawRender.mode === 'closed-shadow',
+    htmlClass: rawRender.htmlClass === true,
+    hostWidth: count(rawRender.hostWidth), hostHeight: count(rawRender.hostHeight),
+    shadowRootFromOutside: rawRender.shadowRootFromOutside === 'open' ? 'open' : 'closed-or-absent',
+    childElementCount: count(rawRender.childElementCount),
+    elements: count(rawRender.elements), styles: count(rawRender.styles), styleTags: count(rawRender.styleTags),
+    removedElements: count(rawRender.removedElements), removedAttributes: count(rawRender.removedAttributes),
+    cssRules: count(rawRender.cssRules), textChars: count(rawRender.textChars), truncated: rawRender.truncated === true,
+  };
   return {
     observed: true, unmanagedVisible, popupCount,
     facadeType: typeof raw.facadeType === 'string' && POPUP_FACADE_TYPES.has(raw.facadeType) ? raw.facadeType : 'unknown',
@@ -1072,6 +1130,7 @@ function sanitizePopupInspection(raw) {
     ok: button(raw.ok), cancel: button(raw.cancel), close: { present: !!raw.close && raw.close.present === true, visible: !!raw.close && raw.close.visible === true },
     inputs: { total: count(inputs.total), visible: count(inputs.visible) },
     blockedCategories: POPUP_BLOCKED_CATEGORIES.filter((category) => rawBlocked.includes(category)),
+    render,
   };
 }
 function decidePopupAction(inspection) {
@@ -1136,30 +1195,39 @@ async function runPopupConfirmations(page, frame) {
   return evidence;
 }
 /**
- * Classifies a visible facade DISPLAY popup and sends at most one trusted Escape to the frame body.
- * No pointer clicks, code execution, confirmation, or retry follows; later DOM reads are read-only.
+ * Visible facade DISPLAY popup trial. Plain-text DISPLAY gets aggregate classification and at most
+ * one trusted Escape. A statically rendered HTML dialog is left open and only observed read-only
+ * (no Escape, no pointer click): its closed shadow content is reported solely through aggregate
+ * renderer telemetry and host-element dimensions. Never returns or logs any popup text.
  */
 async function runDisplayPopupEscapeTrial(frame, preClick, clickedEpochMs) {
   let before = null;
   try { before = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { before = null; }
   if (before === null || before.observed !== true || before.rendered !== true || before.facadeType !== 'display' || before.unmanagedVisible > 0) return null;
+  const htmlMode = before.render.htmlRendered === true && before.render.mode === 'closed-shadow';
   const evidence = {
-    enabled: true, attempted: false, maxPresses: 1, key: 'Escape', trustedKeyboard: true, inputRoute: 'Playwright frame.locator("body").press("Escape")',
-    policy: 'DISPLAY only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
+    enabled: true, attempted: false, maxPresses: htmlMode ? 0 : 1, key: 'Escape', trustedKeyboard: htmlMode ? false : true,
+    inputRoute: htmlMode ? 'none: HTML-rendered dialog is observed read-only and left open' : 'Playwright frame.locator("body").press("Escape")',
+    mode: htmlMode ? 'html-rendered-readonly' : 'text-escape-trial', htmlRendered: htmlMode, skipped: htmlMode, skipReason: htmlMode ? 'html-rendered-static-no-auto-escape' : null,
+    policy: htmlMode ? 'DISPLAY statically rendered as sanitized HTML in a closed shadow root: no Escape, no pointer click, no native dialog; aggregate counts and dimensions only.' : 'DISPLAY plain text only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
     before, classification: null, classificationError: null, press: null, observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
     samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null,
   };
-  try { evidence.classification = sanitizePopupClassification(await frame.evaluate(classifyDisplayPopupInFrame)); } catch (error) { evidence.classificationError = sanitizeClickError(error); }
+  if (!htmlMode) {
+    try { evidence.classification = sanitizePopupClassification(await frame.evaluate(classifyDisplayPopupInFrame)); } catch (error) { evidence.classificationError = sanitizeClickError(error); }
+  }
   let preEscape = null;
   try { preEscape = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { preEscape = null; }
   const pressStartedEpochMs = Date.now();
   evidence.pressRelativeToClickMs = pressStartedEpochMs - clickedEpochMs;
-  evidence.attempted = true;
-  try {
-    await frame.locator('body').press('Escape');
-    evidence.press = { attempted: true, dispatched: true, durationMs: Date.now() - pressStartedEpochMs, error: null };
-  } catch (error) {
-    evidence.press = { attempted: true, dispatched: false, durationMs: Date.now() - pressStartedEpochMs, error: sanitizeClickError(error) };
+  if (!htmlMode) {
+    evidence.attempted = true;
+    try {
+      await frame.locator('body').press('Escape');
+      evidence.press = { attempted: true, dispatched: true, durationMs: Date.now() - pressStartedEpochMs, error: null };
+    } catch (error) {
+      evidence.press = { attempted: true, dispatched: false, durationMs: Date.now() - pressStartedEpochMs, error: sanitizeClickError(error) };
+    }
   }
   let finalSnapshot = null;
   for (const offset of ESCAPE_SAMPLE_OFFSETS_MS) {
@@ -1181,6 +1249,8 @@ async function runDisplayPopupEscapeTrial(frame, preClick, clickedEpochMs) {
     evidence.finalView = buildStageView(finalSnapshot);
   }
   evidence.observedAfterPressMs = Date.now() - pressStartedEpochMs;
+  evidence.observedAfterTrialMs = evidence.observedAfterPressMs;
+  if (htmlMode) evidence.htmlDialogStayedOpen = last !== null && last.popup !== null && last.popup.observed === true && last.popup.open === true && last.popup.rendered === true;
   return evidence;
 }
 async function runStageClick(page, stateKey) {
@@ -1474,7 +1544,7 @@ const report = {
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
   config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)', 'frame-local SillyTavern popup modal with frozen POPUP_TYPE/POPUP_RESULT, callGenericPopup and string this_chid (no native alert/confirm, no host writes)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
-  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, displayPopupEscapeTrial: { enabled: true, key: 'Escape', input: 'single trusted Playwright keyboard press on the frame body', observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS, policy: 'visible facade DISPLAY only; aggregate counts, booleans and allowlisted JSON key names only; never text or hashes; no pointer clicks or retry; final facade telemetry straddles the trial and is not causally attributed' }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
+  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, displayPopupEscapeTrial: { enabled: true, key: 'Escape', input: 'plain-text DISPLAY only: single trusted Playwright keyboard press on the frame body; HTML-rendered DISPLAY: none (observed read-only, left open)', observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS, policy: 'visible facade DISPLAY only; static HTML dialogs get renderer aggregate counts, host dimensions and a closed-shadow mode flag, never text; plain-text dialogs get aggregate counts, booleans and allowlisted JSON key names only; no pointer clicks or retry; final facade telemetry straddles the trial and is not causally attributed' }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   snapshotLorebook: null,
@@ -1641,6 +1711,7 @@ async function main() {
   let ackHostFacade = null;
   let ackHostEdits = null;
   let ackChatUpdates = null;
+  let ackPopupHtml = null;
   let ackShapeValid = false;
   if (rawResult.ack && typeof rawResult.ack === 'object') {
     const ack = rawResult.ack;
@@ -1671,6 +1742,7 @@ async function main() {
     ackHostFacade = sanitizeHostFacade(ack.hostFacade);
     ackHostEdits = sanitizeHostEdits(ack.hostEdits);
     ackChatUpdates = sanitizeChatUpdates(ack.chatUpdates);
+    ackPopupHtml = sanitizePopupHtmlDiagnostics(ack.popupHtml);
   }
   const telemetrySnapshots = (Array.isArray(rawResult.telemetry) ? rawResult.telemetry : []).slice(0, HOST_LIMITS.retainedSamples).map((entry) => sanitizeTelemetry(entry, nonce)).filter(Boolean);
   const telemetryReport = { messagesReceived: telemetryCount(rawResult.telemetryMessages) ?? 0, snapshots: telemetrySnapshots };
@@ -1678,6 +1750,7 @@ async function main() {
   const hostFacade = latestTelemetry?.hostFacade || ackHostFacade;
   const hostEdits = latestTelemetry?.hostEdits || null;
   const hostChatUpdates = latestTelemetry?.chatUpdates || null;
+  const popupHtmlLatest = latestTelemetry?.popupHtml || ackPopupHtml;
   const hostChatUpdatesPosted = telemetryCount(rawResult.hostChatUpdatesPosted) ?? 0;
   const host = await withTimeout(page.evaluate(({ stateKey, hostFn }) => ({
     canary: window.__cardStageHostProbeCanary,
@@ -1728,6 +1801,7 @@ async function main() {
         missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample: after.missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample,
         newReadNamesComparedWithFirstTelemetrySample: after.newReadNamesComparedWithFirstTelemetrySample,
         helperCallsSinceAck: after.helperCallsSinceAck,
+        popupHtml: latestTelemetry?.popupHtml ?? null,
       };
     }
     delete clickResult.ackObservedAtEpochMs;
@@ -1740,7 +1814,7 @@ async function main() {
     ackLatencyMs: telemetryCount(rawResult.ackLatencyMs),
     elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
     handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution' || type === 'chat-update'), ackSeen: !!rawResult.ack, ackShapeValid },
-    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, hostEditsAtAck: ackHostEdits, hostEdits, chatUpdatesAtAck: ackChatUpdates, chatUpdates: hostChatUpdates, telemetry: telemetryReport,
+    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, hostEditsAtAck: ackHostEdits, hostEdits, chatUpdatesAtAck: ackChatUpdates, chatUpdates: hostChatUpdates, popupHtmlAtAck: ackPopupHtml, popupHtml: popupHtmlLatest, telemetry: telemetryReport,
     hostLifecycle: {
       mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data',
       schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })),
@@ -1759,6 +1833,9 @@ async function main() {
   report.gates.clickProbeEnabled = CLICK_ENABLED;
   report.gates.clickAttempted = clickEvidence?.click?.attempted === true;
   report.gates.clickSucceeded = clickEvidence?.click?.succeeded === true;
+  report.gates.displayPopupHtmlRendered = clickEvidence?.displayPopupEscape?.htmlRendered === true;
+  report.gates.displayPopupHtmlStayedOpen = clickEvidence?.displayPopupEscape?.htmlDialogStayedOpen === true;
+  report.gates.displayPopupEscapeSkippedForHtml = clickEvidence?.displayPopupEscape?.skipped === true;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
@@ -1829,8 +1906,10 @@ async function main() {
     }
     const esc = clickEvidence.displayPopupEscape;
     if (esc) {
-      console.log('      display popup escape trial: attempted=' + esc.attempted + ' dispatched=' + (esc.press?.dispatched === true) + ' trustedKeyboard=' + esc.trustedKeyboard + ' key=' + esc.key + ' maxPresses=' + esc.maxPresses + ' pressRelativeToClickMs=' + esc.pressRelativeToClickMs + ' pressDurationMs=' + (esc.press?.durationMs ?? null) + ' observedAfterPressMs=' + (esc.observedAfterPressMs ?? null) + ' observeMs=' + esc.observeMs + ' dialogGone=' + esc.dialogGone + (esc.press?.error ? ' error=' + esc.press.error.name + '/' + esc.press.error.category : ''));
-      console.log('        popup before Escape: ' + JSON.stringify(esc.before));
+      console.log('      display popup trial: mode=' + esc.mode + ' htmlRendered=' + esc.htmlRendered + ' skipped=' + esc.skipped + (esc.skipReason ? ' skipReason=' + esc.skipReason : '') + ' attempted=' + esc.attempted + ' dispatched=' + (esc.press?.dispatched === true) + ' trustedKeyboard=' + esc.trustedKeyboard + ' key=' + esc.key + ' maxPresses=' + esc.maxPresses + ' pressRelativeToClickMs=' + esc.pressRelativeToClickMs + ' pressDurationMs=' + (esc.press?.durationMs ?? null) + ' observedAfterTrialMs=' + (esc.observedAfterTrialMs ?? null) + ' observeMs=' + esc.observeMs + ' dialogGone=' + esc.dialogGone + (esc.htmlDialogStayedOpen !== undefined ? ' htmlDialogStayedOpen=' + esc.htmlDialogStayedOpen : '') + (esc.press?.error ? ' error=' + esc.press.error.name + '/' + esc.press.error.category : ''));
+      const formatPopupRender = (popup) => popup && popup.observed ? ('type=' + popup.facadeType + ' open=' + popup.open + ' rendered=' + popup.rendered + ' rect=' + popup.rectWidth + 'x' + popup.rectHeight + ' render=' + popup.render.mode + ' htmlRendered=' + popup.render.htmlRendered + ' htmlClass=' + popup.render.htmlClass + ' shadowHost=' + popup.render.hostWidth + 'x' + popup.render.hostHeight + ' shadowRootFromOutside=' + popup.render.shadowRootFromOutside + ' hostChildren=' + popup.render.childElementCount + ' elements=' + popup.render.elements + ' styles=' + popup.render.styles + ' styleTags=' + popup.render.styleTags + ' removed=' + popup.render.removedElements + ' attrsRemoved=' + popup.render.removedAttributes + ' cssRules=' + popup.render.cssRules + ' textChars=' + popup.render.textChars + ' truncated=' + popup.render.truncated + ' contentLength=' + popup.contentLength + ' closePresent=' + popup.close.present + ' closeVisible=' + popup.close.visible + ' unmanagedVisible=' + popup.unmanagedVisible + ' popupCount=' + popup.popupCount) : 'unavailable';
+      console.log('        popup before trial: ' + formatPopupRender(esc.before));
+      console.log('        popup before trial raw: ' + JSON.stringify(esc.before));
       const cls = esc.classification;
       if (cls) {
         console.log('        classification: shape=' + cls.shape + ' textSource=' + cls.textSource + ' chars=' + cls.textLength + ' trimmedChars=' + cls.trimmedLength + ' lines=' + cls.lineCount + ' maxLineChars=' + cls.maxLineLength + ' leading=' + cls.leadingClass);
@@ -1842,7 +1921,7 @@ async function main() {
       } else console.log('        classification unavailable' + (esc.classificationError ? ': ' + esc.classificationError.name + '/' + esc.classificationError.category : ''));
       for (const sample of esc.samples) {
         const popup = sample.popup;
-        console.log('        post-Escape sample requested=' + sample.requestedOffsetMs + 'ms actual=' + sample.actualOffsetMs + 'ms DOM=' + sample.observed + ' totals=' + (sample.totals ? JSON.stringify(sample.totals) : 'none') + ' popup=' + (popup ? ('observed=' + popup.observed + (popup.observed ? ' type=' + popup.facadeType + ' open=' + popup.open + ' rendered=' + popup.rendered + ' rect=' + popup.rectWidth + 'x' + popup.rectHeight + ' contentLength=' + popup.contentLength + ' closePresent=' + popup.close.present + ' closeVisible=' + popup.close.visible + ' unmanagedVisible=' + popup.unmanagedVisible + ' popupCount=' + popup.popupCount : ' unmanagedVisible=' + popup.unmanagedVisible + ' popupCount=' + popup.popupCount)) : 'unavailable'));
+        console.log('        post-trial sample requested=' + sample.requestedOffsetMs + 'ms actual=' + sample.actualOffsetMs + 'ms DOM=' + sample.observed + ' totals=' + (sample.totals ? JSON.stringify(sample.totals) : 'none') + ' popup=' + formatPopupRender(popup));
       }
       const sincePopup = esc.finalDeltaSincePopupOpen;
       if (sincePopup) {
@@ -1866,6 +1945,7 @@ async function main() {
         if (escDelta) {
           console.log('          helperCallsSinceAck: totalDelta=' + escDelta.total + ' succeededDelta=' + escDelta.succeeded + ' rejectedDelta=' + escDelta.rejected + ' threwDelta=' + escDelta.threw + ' calls=' + JSON.stringify(escDelta.calls));
         } else console.log('          helperCallsSinceAck unavailable');
+        console.log('          facade popupHtml aggregate (final sample): ' + JSON.stringify(escTelemetry.popupHtml));
       }
     }
     const delta = clickEvidence.telemetryAfterClick?.helperCallsSinceAck;
