@@ -816,5 +816,38 @@ class CardStageApiTests(unittest.TestCase):
         self.assertEqual(status, 200, issued)
 
 
+    def test_api_23_explicit_revoke_requires_auth_and_revokes_only_its_lease(self):
+        cid = self.create_card()
+        sid = self.create_session(cid)
+        self.enable_and_grant(cid)
+        status, issued = self.issue(cid, sid)
+        self.assertEqual(status, 200, issued)
+        token = issued["leaseToken"]
+        hdrs = {gateway.LEASE_HEADER: token, "Content-Type": "application/json"}
+        # Possession of a lease header is never enough without the signed-in host.
+        status, obj = self.json_request("POST", "/api/card-stage/leases/revoke", {}, hdrs)
+        self.assertEqual(status, 401, obj)
+        self.assertNotIn(token, json.dumps(obj))
+        # Authenticated close revokes only the presented token and is idempotent.
+        status, obj = self.json_request("POST", "/api/card-stage/leases/revoke", {}, {**self.auth_headers(), **hdrs})
+        self.assertEqual(status, 200, obj)
+        self.assertIs(obj["revoked"], True)
+        self.assertNotIn(token, json.dumps(obj))
+        status, obj = self.snapshot(token)
+        self.assertEqual(status, 403, obj)
+        self.assertEqual(obj["code"], "lease_revoked")
+        status, obj = self.json_request("POST", "/api/card-stage/leases/revoke", {}, {**self.auth_headers(), **hdrs})
+        self.assertEqual(status, 200, obj)
+        self.assertIs(obj["revoked"], False)
+        # Unknown or absent tokens do not become an oracle for other leases.
+        for value in (None, "not-a-real-token"):
+            rh = self.auth_headers()
+            if value is not None:
+                rh[gateway.LEASE_HEADER] = value
+            status, obj = self.json_request("POST", "/api/card-stage/leases/revoke", {}, rh)
+            self.assertEqual(status, 200, obj)
+            self.assertIs(obj["revoked"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

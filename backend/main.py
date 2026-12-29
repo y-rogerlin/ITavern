@@ -52,7 +52,7 @@ AUTH = legacy_auth.AuthGate(
     session_ttl=int(os.environ.get("LIN_TAVERN_SESSION_TTL", str(7 * 24 * 3600)) or 7 * 24 * 3600),
 )
 PING = "\u4e00"
-APP_VERSION = "1.15.0"
+APP_VERSION = "1.15.1"
 
 
 def _character_regex_payload(character_id: str) -> dict:
@@ -463,9 +463,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.15.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.15.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.15.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.15.1", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -842,6 +842,12 @@ class Handler(BaseHTTPRequestHandler):
             self._handle_card_script_action(m.group(1), m.group(2)); return
         if path == "/api/card-stage/leases":
             self._handle_card_stage_issue(); return
+        if path == "/api/card-stage/leases/revoke":
+            token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
+            with REPO.db() as conn:
+                changed = card_stage_gateway.revoke_lease(conn, token)
+            self._json(200, {"ok": True, "revoked": bool(changed)}, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
+            return
         if path == "/api/auth/change-password":
             AUTH.handle_change_password(self); return
         if path == "/api/import":

@@ -508,6 +508,13 @@ export async function issueCardStageLease(characterId: string, sessionId: string
   }
   return raw as unknown as CardStageLeaseGrant;
 }
+/** Best-effort explicit release when the host closes the read-only stage. */
+export async function revokeCardStageLease(leaseToken: string): Promise<boolean> {
+  if (!leaseToken) return false;
+  const raw = asRecord(await api<unknown>('POST', '/api/card-stage/leases/revoke', undefined, { [CARD_STAGE_LEASE_HEADER]: leaseToken }));
+  return raw.revoked === true;
+}
+
 /** Reads one snapshot; the lease travels only in the dedicated header, never in the query string. */
 export async function fetchCardStageSnapshot(leaseToken: string): Promise<CardStageSnapshot> {
   if (!leaseToken) throw new ApiError('缺少只读舞台租约', 400, null, 'invalid_lease');

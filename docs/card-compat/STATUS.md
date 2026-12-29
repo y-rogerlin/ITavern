@@ -50,3 +50,7 @@ This matrix records what is wired into the running product. A passing pure modul
 ## v1.15.0 addendum
 
 - A real read-only isolated Card Stage probe consumes leases/snapshots under explicit global+card consent. Still no third-party or card JavaScript executed. Closing does not server-revoke; leases use short TTL.
+
+### v1.15.1 correction
+
+Closing the preview now explicitly best-effort revokes the lease through authenticated host API; TTL stays as fallback on network failure.

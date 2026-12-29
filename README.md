@@ -327,5 +327,11 @@ node tools/mobile-layout-e2e.mjs       # 360px 安卓视口 + 760px 平板响应
 - 「卡片脚本 · 高权限」中，全局开关与单卡授权有效后出现「只读预览」；显示当前卡会话的租赁快照，**不运行卡片或第三方脚本**。
 - iframe 严格 sandbox="allow-scripts"，不授予同源；父页面生成随机 nonce，固定首方运行时只按 textContent 渲染消息，不执行正则输出的 HTML/脚本。
 - 快照通过需认证的 POST 租约与请求头 GET 获取，令牌不写 DOM、URL、存储、frame 源码或日志；CSP connect-src none 阻止外部请求；模拟父 DOM/Storage 访问抛 SecurityError。
-- 撤销/过期后取快照 403；关闭卸载 iframe。当前关闭只丢弃本地令牌，租约依 TTL 到期（上限 300 秒）；未提供单次手动回收 API。
+- 撤销/过期后取快照 403；关闭卸载 iframe 并尽力调用认证撤销接口；网络失败时仍由最长 300 秒的短 TTL 自动过期。
 - 真实登录 Edge E2E 13/13；授权回归 11/11。
+
+## v1.15.1 — 只读舞台关闭时显式回收租约
+
+- 关闭只读预览先尽力调用认证接口 `POST /api/card-stage/leases/revoke`，请求头携带当前租约；失败才由短 TTL 自动过期。
+- 撤销要求宿主已登录，仅有令牌不够；未知/重复令牌幂等返回 revoked=false，不提供探测信息；原接口继续只读且脚本不执行。
+- 网关测试 25/25；真实登录 Edge 只读舞台回归 13/13。

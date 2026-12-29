@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue';
-import { ApiError, fetchCardStageSnapshot, get, issueCardStageLease } from '../../services/api';
+import { ApiError, fetchCardStageSnapshot, get, issueCardStageLease, revokeCardStageLease } from '../../services/api';
 import {
   buildCardStageSrcdoc, CARD_STAGE_NONCE_PATTERN, CARD_STAGE_PROTOCOL_VERSION, generateCardStageNonce,
   type CardStageMetrics, type CardStageNetworkProbe, type CardStageRenderedAck, type CardStageSnapshot,
@@ -202,7 +202,13 @@ function reloadStage() {
   void startStage(!sessionsLoaded.value || phase.value === 'empty');
 }
 function onSessionChange() { void startStage(false); }
-function requestClose() { emit('close'); }
+async function releaseServerLease() {
+  const token = leaseToken;
+  leaseToken = '';
+  if (!token) return;
+  try { await revokeCardStageLease(token); } catch { /* short TTL remains the fallback */ }
+}
+async function requestClose() { await releaseServerLease(); emit('close'); }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
@@ -270,6 +276,7 @@ onMounted(() => {
   void nextTick(() => closeBtn.value?.focus());
 });
 onBeforeUnmount(() => {
+  void releaseServerLease();
   disposed = true;
   attempt += 1;
   window.removeEventListener('message', onWindowMessage);
