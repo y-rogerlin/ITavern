@@ -460,9 +460,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.8.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.8.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.8.1", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.8.2", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -495,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.8.1"
+                data["version"] = "1.8.2"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return

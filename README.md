@@ -267,3 +267,9 @@ node tools/mobile-layout-e2e.mjs       # 360px 安卓视口 + 760px 平板响应
 - 导入审阅不再把角色正则写成“暂不执行”：标明默认未受信，并提示可在「设置 → 功能开关 → 角色卡兼容」确认来源后授权。
 - 识别内嵌 TavernHelper 脚本数量、启用数、体积，并明确警告当前不会执行，依赖脚本的按钮、表单、状态更新、章节选择不可用。原始脚本仍只存于原卡数据，不在审阅中回显。
 - 回归：新增 3 项导入审阅测试，backend 25/25、legacy server 4/4。
+
+## v1.8.2 — V3 字段只读暴露与原生卡交互边界
+
+- 角色 API 暴露 `nickname`、`talkativeness`（钳制到 0–1，异常回退 0.5）、`groupOnlyGreetings`；群聊专用开场白不会混入单人开场/备选 swipes。
+- 新增 [原生卡运行时边界](docs/card-compat/NATIVE-CARD-RUNTIME.md)：区分声明式受控动作与高权限 JavaScript；后者仍需单独同意、作用域 RPC、限流撤销与真实 AutoCardUpdater 试点，当前不执行。
+- 验证：V3 字段、导入审阅、后端、世界书与宏变量回归 48 项通过。

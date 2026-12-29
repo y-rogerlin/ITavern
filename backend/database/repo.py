@@ -997,16 +997,33 @@ class Repo:
     # ---------------- characters ----------------
     def _char_from_row(self, conn, row) -> dict:
         book_ids = [r["book_id"] for r in conn.execute("SELECT book_id FROM character_books WHERE character_id=? ORDER BY book_id", (row["id"],))]
+        extensions = _loads(row["extensions_json"], {})
+        raw_card = _loads(row["raw_json"], {}) if "raw_json" in row.keys() else {}
+        raw_inner = raw_card.get("data") if isinstance(raw_card.get("data"), dict) else raw_card
+        raw_inner = raw_inner if isinstance(raw_inner, dict) else {}
+        raw_ext = raw_inner.get("extensions") if isinstance(raw_inner.get("extensions"), dict) else {}
+        group_only = raw_inner.get("group_only_greetings") if "group_only_greetings" in raw_inner else raw_card.get("group_only_greetings")
+        group_only = [str(item) for item in group_only if isinstance(item, str) and item.strip()] if isinstance(group_only, list) else []
+        nickname = raw_inner.get("nickname") if isinstance(raw_inner.get("nickname"), str) else raw_card.get("nickname")
+        talk_raw = raw_ext.get("talkativeness", raw_inner.get("talkativeness", raw_card.get("talkativeness", extensions.get("talkativeness", 0.5))))
+        try:
+            talkativeness = float(talk_raw)
+        except (TypeError, ValueError):
+            talkativeness = 0.5
+        if not math.isfinite(talkativeness):
+            talkativeness = 0.5
+        talkativeness = min(1.0, max(0.0, talkativeness))
         return {
             "id": row["id"], "name": row["name"], "author": row["author"], "version": row["version"],
             "description": row["description"], "personality": row["personality"], "scenario": row["scenario"],
             "firstMes": row["first_mes"], "alternateGreetings": _loads(row["alternate_greetings"], []),
+            "groupOnlyGreetings": group_only, "talkativeness": talkativeness, "nickname": nickname if isinstance(nickname, str) else "",
             "mesExample": row["mes_example"], "systemPrompt": row["system_prompt"],
             "postHistoryInstructions": row["post_history_instructions"], "creatorNotes": row["creator_notes"],
             "tags": _loads(row["tags"], []), "favorite": bool(row["favorite"]), "avatar": row["avatar"],
             "previewText": row["preview_text"], "glyph": row["glyph"], "tone": row["tone"],
             "replies": _loads(row["replies_json"], []), "bookIds": book_ids, "stageActor": bool(row["stage_actor"]),
-            "source": _loads(row["source_json"], {}), "extensions": _loads(row["extensions_json"], {}),
+            "source": _loads(row["source_json"], {}), "extensions": extensions,
             "createdAt": row["created_at"], "updatedAt": row["updated_at"],
         }
 
