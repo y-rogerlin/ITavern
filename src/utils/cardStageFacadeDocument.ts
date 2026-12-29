@@ -24,6 +24,9 @@ export const CARD_STAGE_FACADE_MARKER = 'facade-experiment';
 export const CARD_STAGE_FACADE_PACKET_TYPE = 'itavern-stage-facade-execution';
 export const CARD_STAGE_FACADE_ACK_TYPE = 'itavern-stage-facade-result';
 export const CARD_STAGE_FACADE_TELEMETRY_TYPE = 'itavern-stage-telemetry';
+export const CARD_STAGE_FACADE_TELEMETRY_REQUEST_TYPE = 'itavern-stage-telemetry-request';
+export const CARD_STAGE_FACADE_TELEMETRY_MAX_REQUESTS = 32;
+export const CARD_STAGE_FACADE_TELEMETRY_MAX_SEQUENCE = 4 + CARD_STAGE_FACADE_TELEMETRY_MAX_REQUESTS;
 export const CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE = 'itavern-stage-lifecycle-event';
 export const CARD_STAGE_FACADE_CHAT_UPDATE_TYPE = 'itavern-stage-chat-update';
 /** Host-to-frame lifecycle delivery is deliberately narrower than the in-frame event bus. */
@@ -695,6 +698,9 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var STORAGE_QUOTA_BYTES = 1024 * 1024;
   var STORAGE_KEY_MAX_BYTES = 512;
   var TELEMETRY_DELAYS = [100, 500, 1500, 3000];
+  var TELEMETRY_REQUEST_TYPE = 'itavern-stage-telemetry-request';
+  var MAX_TELEMETRY_REQUESTS = ${CARD_STAGE_FACADE_TELEMETRY_MAX_REQUESTS};
+  var MAX_TELEMETRY_SEQUENCE = ${CARD_STAGE_FACADE_TELEMETRY_MAX_SEQUENCE};
   var MAX_TELEMETRY_ERRORS = 24;
   var MAX_TRACKED_TIMERS = 2048;
   var MAX_COUNTER = 1000000000;
@@ -2130,6 +2136,9 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var telemetryCaptureInstalled = false;
   var telemetryStartedAt = 0;
   var telemetryFinishedAt = 0;
+  var telemetrySequence = 0;
+  var telemetryRequestsServed = 0;
+  var telemetryFinalDelivered = false;
   var timersInstrumented = false;
   var TIMER_BUCKET_KEYS = ['zero', 'le16', 'le100', 'le500', 'le2000', 'gt2000'];
   function emptyDelayBuckets() { return { zero: 0, le16: 0, le100: 0, le500: 0, le2000: 0, gt2000: 0 }; }
@@ -2676,7 +2685,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     }
     return result;
   }
-  function telemetrySnapshot(sequence) {
+  function telemetrySnapshot(sequence, final) {
     var now = nativeNow ? nativeNow() : Date.now();
     var size = readDocumentSize();
     var baseline = domBaseline || size;
@@ -2688,7 +2697,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       nonce: expectedNonce,
       marker: 'facade-experiment',
       sequence: sequence,
-      final: sequence === TELEMETRY_DELAYS.length,
+      final: final === true,
       elapsedMs: Math.max(0, Math.round(now - telemetryStartedAt)),
       sinceFinishMs: Math.max(0, Math.round(now - telemetryFinishedAt)),
       errors: {
@@ -2737,7 +2746,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         removedTextNodes: domMutations.removedTextNodes,
         attributeChanges: domMutations.attributeChanges,
         characterDataChanges: domMutations.characterDataChanges,
-        structure: sequence === TELEMETRY_DELAYS.length ? collectDomStructure() : null
+        structure: final === true ? collectDomStructure() : null
       },
       globals: presentGlobalApis(),
       windowGlobals: collectWindowGlobals(),
@@ -2754,14 +2763,24 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       popupHtml: popupHtmlDiagnostics()
     };
   }
+  // Scheduled and on-demand snapshots share one bounded monotonic sequence. Only the scheduled
+  // final sample (or a request served after it) may expose the final structure projection.
+  function emitTelemetry(scheduledFinal) {
+    if (telemetrySequence >= MAX_TELEMETRY_SEQUENCE) return false;
+    telemetrySequence += 1;
+    if (scheduledFinal === true) telemetryFinalDelivered = true;
+    var snapshot = telemetrySnapshot(telemetrySequence, telemetryFinalDelivered === true);
+    post(snapshot);
+    return true;
+  }
   function scheduleTelemetry() {
     if (!nativeTimers.setTimeout) return;
     for (var i = 0; i < TELEMETRY_DELAYS.length; i += 1) {
-      (function (sequence, delay) {
+      (function (isFinal, delay) {
         nativeTimers.setTimeout(function () {
-          try { post(telemetrySnapshot(sequence)); } catch (ignored) {}
+          try { emitTelemetry(isFinal); } catch (ignored) {}
         }, delay);
-      })(i + 1, TELEMETRY_DELAYS[i]);
+      })(i === TELEMETRY_DELAYS.length - 1, TELEMETRY_DELAYS[i]);
     }
   }
 
@@ -2941,8 +2960,25 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     return true;
   }
 
+  // The parent may only ask for another read-only aggregate snapshot. The request is a fixed
+  // two-field shape: no callbacks, code, selectors or other strings are read or retained.
+  function acceptTelemetryRequest(data) {
+    if (!isRecord(data) || data.type !== TELEMETRY_REQUEST_TYPE) return false;
+    if (data.nonce !== expectedNonce) return false;
+    var keys = Object.keys(data);
+    if (keys.length !== 2) return false;
+    for (var k = 0; k < keys.length; k += 1) {
+      if (keys[k] !== 'type' && keys[k] !== 'nonce') return false;
+    }
+    if (!started || telemetryRequestsServed >= MAX_TELEMETRY_REQUESTS) return true;
+    telemetryRequestsServed += 1;
+    try { emitTelemetry(false); } catch (ignored) {}
+    return true;
+  }
+
   nativeWindow.addEventListener('message', function (event) {
     if (event.source !== nativeParent) return;
+    if (acceptTelemetryRequest(event.data)) return;
     if (acceptHostChatUpdate(event.data)) return;
     if (acceptHostLifecycleEvent(event.data)) return;
     accept(event.data);

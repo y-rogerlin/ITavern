@@ -48,6 +48,7 @@ registerHooks({
 });
 const {
   CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER, CARD_STAGE_FACADE_TELEMETRY_TYPE,
+  CARD_STAGE_FACADE_TELEMETRY_REQUEST_TYPE, CARD_STAGE_FACADE_TELEMETRY_MAX_REQUESTS, CARD_STAGE_FACADE_TELEMETRY_MAX_SEQUENCE,
   CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, CARD_STAGE_FACADE_LIFECYCLE_EVENTS,
   CARD_STAGE_FACADE_CHAT_UPDATE_TYPE,
   CARD_STAGE_FACADE_STRUCTURE_SELECTORS, CARD_STAGE_FACADE_STRUCTURE_LIMITS,
@@ -171,7 +172,9 @@ function sanitizeError(rawName, rawMessage) {
 const TELEMETRY_ERROR_CODES = new Set(['error', 'type-error', 'reference-error', 'reference-missing', 'not-callable', 'not-iterable', 'null-property-read', 'null-property-write', 'null-destructure', 'syntax-error', 'security-error', 'dom-exception', 'range-error', 'uri-error', 'eval-error', 'aggregate-error', 'quota-exceeded', 'host-api-unavailable', 'host-api-invalid-arguments', 'non-error', 'non-error-rejection', 'resource-error']);
 const TELEMETRY_ERROR_NAMES = new Set(['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'URIError', 'EvalError', 'AggregateError', 'DOMException', 'SecurityError', 'QuotaExceededError', 'NotAllowedError', 'InvalidStateError', 'DataCloneError', 'AbortError', 'NonError', 'TavernHelperUnavailableError', 'TavernHelperInvalidArgumentsError']);
 const HOST_RANGE_LABEL_RE = /^(?:number:(?:-?\d{1,16}|invalid)|string:(?:-?\d{1,16}|latest)|string-range:(?:-?\d{1,16}|latest)-(?:-?\d{1,16}|latest|open)|invalid-string:length=\d{1,10}(?::hex=[0-9a-f.]{1,191})?|invalid:[a-z]+|unreadable)$/;
-const HOST_LIMITS = { apiNames: 96, eventNames: 128, signatures: 8, argTypes: 16, unknownConstants: 32, retainedSamples: 8 };
+const HOST_LIMITS = { apiNames: 96, eventNames: 128, signatures: 8, argTypes: 16, unknownConstants: 32, retainedSamples: 48 };
+const ONDEMAND_TELEMETRY_DELAY_MS = Number.isFinite(Number(process.env.FACADE_TELEMETRY_REQUEST_DELAY_MS)) ? Math.max(0, Math.min(2000, Math.floor(Number(process.env.FACADE_TELEMETRY_REQUEST_DELAY_MS)))) : 500;
+const ONDEMAND_TELEMETRY_RESPONSE_TIMEOUT_MS = 1500;
 const HOST_ARG_TYPES = new Set(['undefined', 'null', 'boolean', 'number', 'string', 'function', 'object', 'array', 'bigint', 'symbol', 'unknown']);
 const HOST_API_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}$/;
 const HOST_EVENT_NAME_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
@@ -441,7 +444,7 @@ function sanitizeTelemetry(raw, nonce) {
   const globals = {};
   for (const name of TELEMETRY_GLOBALS) globals[name] = typeof g[name] === 'boolean' ? g[name] : null;
   const j = raw.jquery && typeof raw.jquery === 'object' && !Array.isArray(raw.jquery) ? raw.jquery : {};
-  const sequence = integerInRange(raw.sequence, 1, 4);
+  const sequence = integerInRange(raw.sequence, 1, CARD_STAGE_FACADE_TELEMETRY_MAX_SEQUENCE);
   if (sequence === null) return null;
   const chatUpdates = sanitizeChatUpdates(raw.chatUpdates);
   if (chatUpdates === null) return null;
@@ -1717,6 +1720,59 @@ async function readLiveFacadeSummary(page) {
 async function readHostTelemetryCount(page) {
   try { const value = await page.evaluate((key) => { const state = window[key]; return state && typeof state === 'object' && typeof state.telemetryCount === 'number' ? state.telemetryCount : null; }, HOST_STATE); return telemetryCount(value); } catch { return null; }
 }
+async function readObservedTelemetryCursor(page) {
+  try {
+    return await page.evaluate((key) => {
+      const state = window[key];
+      if (!state || typeof state !== 'object') return null;
+      const receipt = state.lastTelemetryReceipt;
+      return {
+        count: typeof state.telemetryCount === 'number' ? state.telemetryCount : null,
+        receiptSequence: receipt && typeof receipt.sequence === 'number' ? receipt.sequence : null,
+        receivedAtEpochMs: receipt && typeof receipt.receivedAt === 'number' ? receipt.receivedAt : null,
+        phase: typeof state.phase === 'string' ? state.phase : null,
+      };
+    }, HOST_STATE);
+  } catch { return null; }
+}
+/** Parent-side read-only request: fixed type + random nonce from the mount; no payload, callback or card data. */
+async function requestObservedTelemetry(page) {
+  const requestedAtEpochMs = Date.now();
+  const before = await page.evaluate(({ key, selector, requestType }) => {
+    const state = window[key];
+    if (!state || typeof state !== 'object' || typeof state.nonce !== 'string') return null;
+    const iframe = document.querySelector(selector);
+    if (!iframe || !iframe.contentWindow) return null;
+    const receipt = state.lastTelemetryReceipt;
+    const count = typeof state.telemetryCount === 'number' ? state.telemetryCount : null;
+    iframe.contentWindow.postMessage({ type: requestType, nonce: state.nonce }, '*');
+    return { count: count, receiptSequence: receipt && typeof receipt.sequence === 'number' ? receipt.sequence : null };
+  }, { key: HOST_STATE, selector: CLICK_FRAME_SELECTOR, requestType: CARD_STAGE_FACADE_TELEMETRY_REQUEST_TYPE }).catch(() => null);
+  if (before === null || typeof before.count !== 'number') return { dispatched: false, requestedAtEpochMs, countBefore: null, countAfter: null, responseObserved: false, sequence: null, receivedAtEpochMs: null };
+  const deadline = Date.now() + ONDEMAND_TELEMETRY_RESPONSE_TIMEOUT_MS;
+  let latest = null;
+  while (Date.now() < deadline) {
+    await sleep(10);
+    latest = await readObservedTelemetryCursor(page);
+    if (latest !== null && typeof latest.count === 'number' && latest.count > before.count) {
+      await sleep(35);
+      latest = await readObservedTelemetryCursor(page);
+      if (latest !== null && typeof latest.count === 'number' && latest.count > before.count) break;
+    }
+  }
+  const observed = latest !== null && typeof latest.count === 'number' && latest.count > before.count;
+  return {
+    dispatched: true, requestedAtEpochMs, countBefore: before.count, countAfter: observed ? latest.count : before.count,
+    responseObserved: observed, messagesAdded: observed ? latest.count - before.count : 0,
+    sequence: observed && typeof latest.receiptSequence === 'number' && latest.receiptSequence !== before.receiptSequence ? latest.receiptSequence : null,
+    receivedAtEpochMs: observed && typeof latest.receivedAtEpochMs === 'number' ? latest.receivedAtEpochMs : null,
+  };
+}
+async function requestObservedTelemetryAfterDelay(page, clickedAtEpochMs, delayMs) {
+  const remaining = clickedAtEpochMs + delayMs - Date.now();
+  if (remaining > 0) await sleep(remaining);
+  return requestObservedTelemetry(page);
+}
 async function collectLiveSamples(page, clickedAtEpochMs, baseline) {
   const samples = [];
   for (const offset of LIVE_SAMPLE_OFFSETS_MS) {
@@ -1767,6 +1823,7 @@ async function runExtraLiveInactiveTab(page, label, clickedRawIndexes, afterRawI
     policy: 'visible facade DISPLAY dialog only; never auto-confirm or click any nested popup/dialog; at most one inactive .acu-tab-button per extra click; no retries; safe tokens/counts/lengths/booleans only',
     selection: null, tabCountsBefore: null, selectedTabOrdinal: null, selectedRawIndex: null, target: null,
     telemetryMessagesBeforeClick: null, telemetryBaseline: null, telemetryBeforeErrorSummary: null,
+    onDemandTelemetry: { enabled: true, requestType: CARD_STAGE_FACADE_TELEMETRY_REQUEST_TYPE, delayAfterClickMs: ONDEMAND_TELEMETRY_DELAY_MS, baselineRequest: null, postClickRequest: null },
     preClickRoot: null, preClickTabs: null, samples: [], sampleOffsetsMs: LIVE_SAMPLE_OFFSETS_MS, observeMs: LIVE_SAMPLE_OFFSETS_MS.at(-1),
     dialogStillOpen: null, dialogClosedObserved: null, nestedPopupSuspected: null, rootGrew: false, consistentSuccess: false, targetBecameActive: null,
     rootBefore: null, rootAtEnd: null, rootDeltaAtEnd: null, addedVisibleKinds: [], addedVisibleKindCount: 0, addedVisiblePeak: 0,
@@ -1801,6 +1858,7 @@ async function runExtraLiveInactiveTab(page, label, clickedRawIndexes, afterRawI
   evidence.telemetryMessagesBeforeClick = await readHostTelemetryCount(page);
   evidence.telemetryBaseline = { targetMessages: 0, observedMessages: evidence.telemetryMessagesBeforeClick, waitedMs: 0, policy: 'dispatched immediately after fresh inspection so the fixed facade telemetry schedule can still observe post-click helper calls when its final snapshot is pending' };
   evidence.telemetryBeforeErrorSummary = await readLiveFacadeSummary(page);
+  evidence.onDemandTelemetry.baselineRequest = await requestObservedTelemetry(page);
   evidence.preClickTabs = { activeClassOrdinal: liveTabStates(before).activeClassOrdinals[0] ?? null, activeOrSelectedOrdinal: liveTabStates(before).activeOrdinals[0] ?? null, states: before.tabs.items.map((tab, i) => ({ ordinal: i + 1, rawIndex: tab.rawIndex, classes: tab.classes, activeClass: tab.activeClass, selectedClass: tab.selectedClass, ariaSelected: tab.ariaSelected, disabled: tab.disabled, rectWidth: tab.rectWidth, rectHeight: tab.rectHeight })) };
   evidence.attempted = true; evidence.trustedPointer = true;
   const started = Date.now();
@@ -1816,7 +1874,9 @@ async function runExtraLiveInactiveTab(page, label, clickedRawIndexes, afterRawI
     evidence.click = { dispatched: false, durationMs: Date.now() - started, trustedPointer: true, method: 'fresh-frame Playwright locator.click', error: sanitizeClickError(error) };
     return { evidence, clickedAtEpochMs: null };
   }
+  const onDemandAfterClick = requestObservedTelemetryAfterDelay(page, clickedAtEpochMs, ONDEMAND_TELEMETRY_DELAY_MS);
   evidence.samples = await collectLiveSamples(page, clickedAtEpochMs, baseline);
+  evidence.onDemandTelemetry.postClickRequest = await onDemandAfterClick;
   finalizeLiveTrialEvidence(evidence, baseline);
   const observed = evidence.samples.filter((sample) => sample.domObserved === true);
   const targetActive = observed.map((sample) => { const state = sample.tabs.states.find((tab) => tab.rawIndex === picked.tab.rawIndex); return state ? tabIsActive(state) : null; });
@@ -1842,7 +1902,9 @@ async function runLivePopupTabTrial(page) {
     policy: 'visible facade HTML DISPLAY light DOM only: first visible active .acu-tab-button; then at most one inactive among first two visible tabs; optionally one next unclicked inactive tab only if the previous extra click was consistently successful without errors; never click non-tab buttons, links, inputs, outer controls or close; never auto-confirm nested/unknown popups; safe tokens/counts/lengths/booleans only, never text',
     selection: null, selectionAtClick: null, selectedTabOrdinal: null, selectedRawIndex: null, target: null, clickGeometry: null,
     sampleOffsetsMs: LIVE_SAMPLE_OFFSETS_MS, observeMs: LIVE_SAMPLE_OFFSETS_MS.at(-1),
-    telemetryMessagesBeforeClick: null, telemetryBaseline: null, preClickRoot: null, preClickTabs: null, preClickNestingReasons: [],
+    telemetryMessagesBeforeClick: null, telemetryBaseline: null,
+    onDemandTelemetry: { enabled: true, requestType: CARD_STAGE_FACADE_TELEMETRY_REQUEST_TYPE, delayAfterClickMs: ONDEMAND_TELEMETRY_DELAY_MS, baselineRequest: null, postClickRequest: null },
+    preClickRoot: null, preClickTabs: null, preClickNestingReasons: [],
     click: null, samples: [], samplesObserved: 0, samplesRequested: LIVE_SAMPLE_OFFSETS_MS.length,
     dialogStillOpen: null, dialogClosedObserved: null, dialogVisibleInEveryObservedSample: null, nestedPopupSuspected: null, nestedReasons: [],
     rootGrew: false, rootBefore: null, rootAtEnd: null, rootDeltaAtEnd: null, addedVisibleKinds: [], addedVisibleKindCount: 0, addedVisiblePeak: 0,
@@ -1871,6 +1933,7 @@ async function runLivePopupTabTrial(page) {
   evidence.clickGeometry = { rectWidth: picked.tab.rectWidth, rectHeight: picked.tab.rectHeight, ordinal: picked.ordinal, rawIndex: picked.tab.rawIndex };
   evidence.telemetryMessagesBeforeClick = await readHostTelemetryCount(page);
   evidence.telemetryBaseline = { targetMessages: 0, observedMessages: evidence.telemetryMessagesBeforeClick, waitedMs: 0, policy: 'first active tab is clicked immediately after fresh light-DOM inspection; facade helper deltas use the last telemetry message received before this click, otherwise the ACK snapshot' };
+  evidence.onDemandTelemetry.baselineRequest = await requestObservedTelemetry(page);
   evidence.attempted = true; evidence.trustedPointer = true;
   const started = Date.now();
   let clickedAtEpochMs = null;
@@ -1885,7 +1948,9 @@ async function runLivePopupTabTrial(page) {
     evidence.click = { dispatched: false, durationMs: Date.now() - started, trustedPointer: true, method: 'fresh-frame Playwright locator.click', error: sanitizeClickError(error) };
     return { evidence, clickedAtEpochMs: null, secondClickedAtEpochMs: null, thirdClickedAtEpochMs: null };
   }
+  const onDemandAfterClick = requestObservedTelemetryAfterDelay(page, clickedAtEpochMs, ONDEMAND_TELEMETRY_DELAY_MS);
   evidence.samples = await collectLiveSamples(page, clickedAtEpochMs, baseline);
+  evidence.onDemandTelemetry.postClickRequest = await onDemandAfterClick;
   finalizeLiveTrialEvidence(evidence, baseline);
   const observed = evidence.samples.filter((sample) => sample.domObserved === true);
   evidence.targetBecameActive = observed.length > 0 ? observed.at(-1).tabs.states.some((tab) => tab.rawIndex === picked.tab.rawIndex && tabIsActive(tab)) : null;
@@ -2553,6 +2618,55 @@ function buildLiveIntervalTelemetry(label, clickedAtEpochMs, nextClickedAtEpochM
     popupHtmlFinal: last.popupHtml ?? null,
   };
 }
+/**
+ * Attributes one on-demand telemetry pair to one trusted tab click. Both snapshots are requested
+ * by the parent with only the fixed request type and the mount nonce; only named aggregates leave.
+ */
+function buildOnDemandClickReport(label, trial, clickEpochMs, telemetrySnapshots, receivedAtBySequence) {
+  const od = trial?.onDemandTelemetry;
+  if (!od || typeof od !== 'object') return null;
+  const baselineRequest = od.baselineRequest && typeof od.baselineRequest === 'object' ? od.baselineRequest : null;
+  const postClickRequest = od.postClickRequest && typeof od.postClickRequest === 'object' ? od.postClickRequest : null;
+  const reportBase = { label, requestType: od.requestType, delayAfterClickMs: od.delayAfterClickMs, clickEpochMs: typeof clickEpochMs === 'number' ? clickEpochMs : null, baselineRequest, postClickRequest };
+  if (baselineRequest === null || postClickRequest === null) return { ...reportBase, available: false, reason: 'on-demand-request-not-attempted' };
+  if (postClickRequest.dispatched !== true || postClickRequest.responseObserved !== true || typeof postClickRequest.sequence !== 'number') return { ...reportBase, available: false, reason: baselineRequest.dispatched !== true ? 'baseline-request-not-dispatched' : 'post-click-request-no-response' };
+  const baseline = typeof baselineRequest.sequence === 'number' ? telemetrySnapshots.find((sample) => sample.sequence === baselineRequest.sequence) || null : null;
+  const post = telemetrySnapshots.find((sample) => sample.sequence === postClickRequest.sequence) || null;
+  if (baseline === null || post === null) return { ...reportBase, available: false, reason: 'on-demand-snapshot-not-retained-or-sanitized' };
+  const baselineApi = baseline.hostFacade?.apiCalls || null; const postApi = post.hostFacade?.apiCalls || null;
+  if (baselineApi === null || postApi === null) return { ...reportBase, available: false, reason: 'host-facade-counters-missing' };
+  const prior = new Map((baselineApi.calls || []).map((call) => [call.name, call]));
+  const deltas = []; let monotonic = true;
+  for (const call of postApi.calls || []) {
+    const before = prior.get(call.name) || { count: 0, succeeded: 0, rejected: 0, threw: 0, returnedMessageCount: 0 };
+    const delta = { name: call.name, count: call.count - before.count, succeeded: call.succeeded - before.succeeded, rejected: call.rejected - before.rejected, threw: call.threw - before.threw };
+    if (delta.count < 0 || delta.succeeded < 0 || delta.rejected < 0 || delta.threw < 0) { monotonic = false; continue; }
+    if (delta.count !== 0 || delta.succeeded !== 0 || delta.rejected !== 0 || delta.threw !== 0) deltas.push(delta);
+  }
+  const errorDelta = (key) => (post.errors?.[key] ?? 0) - (baseline.errors?.[key] ?? 0);
+  const errors = { windowErrors: errorDelta('windowErrors'), unhandledRejections: errorDelta('unhandledRejections'), unrecorded: errorDelta('unrecorded') };
+  const timerSnapshot = (sample) => ({ pending: sample.timers.pending, pendingTimeouts: sample.timers.pendingTimeouts, pendingIntervals: sample.timers.pendingIntervals, scheduled: sample.timers.scheduled, fired: sample.timers.fired, cleared: sample.timers.cleared, maxDelayMs: sample.timers.maxDelayMs, delaysAtLeast1s: sample.timers.delaysAtLeast1s, delaysAtLeast5s: sample.timers.delaysAtLeast5s });
+  const timersBefore = timerSnapshot(baseline); const timersAfter = timerSnapshot(post);
+  const timersDelta = { pending: timersAfter.pending - timersBefore.pending, pendingTimeouts: timersAfter.pendingTimeouts - timersBefore.pendingTimeouts, pendingIntervals: timersAfter.pendingIntervals - timersBefore.pendingIntervals, scheduled: timersAfter.scheduled - timersBefore.scheduled, fired: timersAfter.fired - timersBefore.fired, cleared: timersAfter.cleared - timersBefore.cleared };
+  const baselineReceivedAt = receivedAtBySequence.get(baseline.sequence) ?? baselineRequest.receivedAtEpochMs ?? null;
+  const postReceivedAt = receivedAtBySequence.get(post.sequence) ?? postClickRequest.receivedAtEpochMs ?? null;
+  return {
+    ...reportBase, available: monotonic, reason: monotonic ? null : 'non-monotonic-helper-counters',
+    baseline: { sequence: baseline.sequence, final: baseline.final, elapsedMs: baseline.elapsedMs, receivedAtEpochMs: baselineReceivedAt, requestedBeforeClickMs: typeof clickEpochMs === 'number' && typeof baselineRequest.requestedAtEpochMs === 'number' ? clickEpochMs - baselineRequest.requestedAtEpochMs : null, receivedBeforeClickMs: typeof clickEpochMs === 'number' && typeof baselineReceivedAt === 'number' ? clickEpochMs - baselineReceivedAt : null },
+    postClick: { sequence: post.sequence, final: post.final, elapsedMs: post.elapsedMs, sinceFinishMs: post.sinceFinishMs, receivedAtEpochMs: postReceivedAt, requestedAfterClickMs: typeof clickEpochMs === 'number' && typeof postClickRequest.requestedAtEpochMs === 'number' ? postClickRequest.requestedAtEpochMs - clickEpochMs : null, receivedAfterClickMs: typeof clickEpochMs === 'number' && typeof postReceivedAt === 'number' ? postReceivedAt - clickEpochMs : null },
+    helperCallDeltas: deltas,
+    newHelperNames: deltas.filter((call) => !prior.has(call.name)).map((call) => ({ name: call.name, count: call.count, succeeded: call.succeeded, rejected: call.rejected, threw: call.threw })),
+    variableHelperCallDeltas: deltas.filter((call) => VARIABLE_HELPER_NAME_RE.test(call.name)),
+    rejectedOrThrewHelperDeltas: deltas.filter((call) => call.rejected > 0 || call.threw > 0),
+    helperTotalsDelta: { total: postApi.total - baselineApi.total, succeeded: postApi.succeeded - baselineApi.succeeded, rejected: postApi.rejected - baselineApi.rejected, threw: postApi.threw - baselineApi.threw, returnedMessageCount: postApi.returnedMessageCount - baselineApi.returnedMessageCount },
+    helperTotalsAfter: { total: postApi.total, succeeded: postApi.succeeded, rejected: postApi.rejected, threw: postApi.threw, names: postApi.calls.length, droppedNames: postApi.droppedNames, droppedCalls: postApi.droppedCalls },
+    unhandledErrorsDelta: errors,
+    unhandledErrorsAfter: { windowErrors: post.errors.windowErrors, unhandledRejections: post.errors.unhandledRejections, unrecorded: post.errors.unrecorded, entries: post.errors.entries.map((entry) => ({ kind: entry.kind, code: entry.code, name: entry.name, symbol: entry.symbol ?? null, api: entry.api ?? null, count: entry.count })) },
+    timersBefore, timersAfter, timersDelta,
+    domSummary: { observed: post.dom.observed, elementsBefore: baseline.dom.elementCount, elementsAfter: post.dom.elementCount, elementsDelta: post.dom.elementCount - baseline.dom.elementCount, textLengthBefore: baseline.dom.textLength, textLengthAfter: post.dom.textLength, textLengthDelta: post.dom.textLength - baseline.dom.textLength, addedElementsDelta: post.dom.addedElements - baseline.dom.addedElements, removedElementsDelta: post.dom.removedElements - baseline.dom.removedElements, mutationsDelta: post.dom.mutations - baseline.dom.mutations, attributeChangesAfter: post.dom.attributeChanges, characterDataChangesAfter: post.dom.characterDataChanges },
+    propertyReadStatsAfter: post.propertyReadStats ? { total: post.propertyReadStats.total, unique: post.propertyReadStats.unique, missing: post.propertyReadStats.missing, trackingCapped: post.propertyReadStats.trackingCapped } : null,
+  };
+}
 function formatStructureRef(ref) {
   const id = ref.id === null ? '' : '#' + ref.id;
   const classes = ref.classes.length ? '.' + ref.classes.join('.') : '';
@@ -2619,7 +2733,7 @@ function installHost({ fnKey, stateKey }) {
           post(config.packet);
         } else if (type === 'itavern-stage-telemetry') {
           if (telemetryMessages < 1000000000) telemetryMessages += 1;
-          if (telemetry.length < 8) telemetry.push(data);
+          if (telemetry.length < 48) telemetry.push(data);
           if (telemetryReceived.length < 64) telemetryReceived.push({ sequence: typeof data.sequence === 'number' && isFinite(data.sequence) ? data.sequence : null, receivedAt: Date.now() });
         } else if (type === 'itavern-stage-facade-result' && ack === null && !settled) {
           ack = data; ackAt = performance.now(); state = 'observing';
@@ -2658,10 +2772,13 @@ function installHost({ fnKey, stateKey }) {
       window.addEventListener('message', onMessage);
       window[stateKey] = {
         destroy: destroy,
+        nonce: config.nonce,
         get ackReceived() { return ack !== null; },
         get phase() { return state; },
         get elapsedMs() { return Math.round(performance.now() - mountedAt); },
         get telemetryCount() { return telemetryMessages; },
+        get lastTelemetryReceipt() { return telemetryReceived.length ? telemetryReceived[telemetryReceived.length - 1] : null; },
+        get resultNow() { return result(); },
         get liveSummary() {
           var last = telemetry.length ? telemetry[telemetry.length - 1] : null;
           if (!last || typeof last !== 'object') return null;
@@ -2903,11 +3020,17 @@ async function main() {
   let clickResult = null;
   const hostRun = page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycles: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: entry.event, args: entry.args.slice(), delayMs: entry.delayMs })), hostChatUpdate: { delayMs: HOST_CHAT_UPDATE.delayMs, message: hostChatUpdateMessage } } });
   const clickRun = CLICK_ENABLED ? runStageClick(page, HOST_STATE) : Promise.resolve(null);
-  const rawResult = await withTimeout(
+  let rawResult = await withTimeout(
     Promise.all([hostRun, clickRun]).then(([hostValue, clickValue]) => { clickResult = clickValue; return hostValue; }),
     TIMEOUT_MS + OBSERVE_MS + (CLICK_ENABLED ? CLICK_WAIT_MS + CLICK_OBSERVE_MS + ESCAPE_OBSERVE_MS + 8000 : 0) + 2500,
     () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], hostEventsPosted: 0, hostEventsSent: [], hostChatUpdatesPosted: 0, elapsedMs: Date.now() - started }; },
   );
+  // The host observation timer can resolve before the slower trusted pointer trials and their
+  // on-demand requests finish. The frame stays mounted, so read the host's latest retained state.
+  if (!hostUnresponsive) {
+    const lateResult = await page.evaluate((key) => { const state = window[key]; return state && typeof state.resultNow === 'object' ? state.resultNow : null; }, HOST_STATE).catch(() => null);
+    if (lateResult && typeof lateResult === 'object' && Array.isArray(lateResult.telemetry) && lateResult.telemetry.length >= (Array.isArray(rawResult.telemetry) ? rawResult.telemetry.length : 0)) rawResult = lateResult;
+  }
   const wallMs = Date.now() - started;
   let errors = [];
   let ackCounts = null;
@@ -3161,6 +3284,23 @@ async function main() {
         };
       }
     }
+    // On-demand attribution: each tab click has a parent-requested baseline snapshot and a second
+    // parent-requested snapshot ~500ms after that click. Only cumulative named aggregates are subtracted.
+    const onDemandWindows = [];
+    for (const [label, trial, clickEpoch] of [
+      ['active-tab click', buttonTrial, popupButtonAtEpochMs],
+      ['second-tab click', secondTabTrial, popupSecondTabAtEpochMs],
+      ['third-tab click', thirdTabTrial, popupThirdTabAtEpochMs],
+    ]) {
+      const entry = buildOnDemandClickReport(label, trial, clickEpoch, telemetrySnapshots, receivedAtBySequence);
+      if (entry !== null) onDemandWindows.push(entry);
+    }
+    clickResult.onDemandTelemetry = {
+      requestType: CARD_STAGE_FACADE_TELEMETRY_REQUEST_TYPE, maxRequests: CARD_STAGE_FACADE_TELEMETRY_MAX_REQUESTS, maxSequence: CARD_STAGE_FACADE_TELEMETRY_MAX_SEQUENCE,
+      delayAfterClickMs: ONDEMAND_TELEMETRY_DELAY_MS,
+      policy: 'parent page posts only {type: fixed request type, nonce: random mount nonce} to the observed iframe; baseline snapshot requested before each trusted tab click, second snapshot requested ~500ms after it; helper deltas are cumulative named counters from those two responses; no card text, helper arguments or values are read or logged',
+      windows: onDemandWindows,
+    };
     if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupButtonClickedAtEpochMs;
     if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupSecondTabClickedAtEpochMs;
     if (clickResult.displayPopupEscape) delete clickResult.displayPopupEscape.popupThirdTabClickedAtEpochMs;
@@ -3188,6 +3328,7 @@ async function main() {
       hostUnrelatedNodes: typeof host.hostUnrelatedNodes === 'number' ? host.hostUnrelatedNodes : null, diagnosticsUnavailable: host.unavailable === true,
     },
   };
+  report.scenario.onDemandTelemetry = clickEvidence?.onDemandTelemetry || null;
   report.gates.externalRequestsBlocked = externalHosts.length;
   report.gates.dialogsDismissed = dialogs.length;
   report.gates.clickProbeEnabled = CLICK_ENABLED;
@@ -3362,6 +3503,23 @@ async function main() {
             console.log('              errorsSinceSecondClick=' + JSON.stringify(stm.errorsSinceSecondClick) + ' finalWindowErrors=' + stm.finalWindowErrors + ' finalUnhandledRejections=' + stm.finalUnhandledRejections + ' finalErrorEntries=' + JSON.stringify(stm.finalErrorEntries) + ' eventDelta=' + JSON.stringify(stm.facadeEventsSinceSecondClick));
           }
         }
+      }
+    }
+    const onDemand = clickEvidence.onDemandTelemetry;
+    if (onDemand) {
+      console.log('      on-demand telemetry: requestType=' + onDemand.requestType + ' maxRequests=' + onDemand.maxRequests + ' maxSequence=' + onDemand.maxSequence + ' delayAfterClickMs=' + onDemand.delayAfterClickMs + ' windows=' + onDemand.windows.length);
+      for (const windowReport of onDemand.windows) {
+        if (!windowReport.available) {
+          console.log('        [' + windowReport.label + '] unavailable reason=' + windowReport.reason + ' baseline=' + JSON.stringify(windowReport.baselineRequest) + ' postClick=' + JSON.stringify(windowReport.postClickRequest));
+          continue;
+        }
+        console.log('        [' + windowReport.label + '] baselineSeq=' + windowReport.baseline.sequence + ' postSeq=' + windowReport.postClick.sequence + ' postFinal=' + windowReport.postClick.final + ' baselineRequested ' + windowReport.baseline.requestedBeforeClickMs + 'ms before click, received ' + windowReport.baseline.receivedBeforeClickMs + 'ms before click; post requested ' + windowReport.postClick.requestedAfterClickMs + 'ms after click, received ' + windowReport.postClick.receivedAfterClickMs + 'ms after click');
+        console.log('          helperTotalsDelta=' + JSON.stringify(windowReport.helperTotalsDelta) + ' helperTotalsAfter=' + JSON.stringify(windowReport.helperTotalsAfter));
+        console.log('          errorsDelta=' + JSON.stringify(windowReport.unhandledErrorsDelta) + ' errorsAfter=' + JSON.stringify({ windowErrors: windowReport.unhandledErrorsAfter.windowErrors, unhandledRejections: windowReport.unhandledErrorsAfter.unhandledRejections, unrecorded: windowReport.unhandledErrorsAfter.unrecorded }) + ' errorEntriesAfter=' + JSON.stringify(windowReport.unhandledErrorsAfter.entries));
+        console.log('          pendingTimers before=' + windowReport.timersBefore.pending + ' after=' + windowReport.timersAfter.pending + ' delta=' + windowReport.timersDelta.pending + ' pendingTimeoutsAfter=' + windowReport.timersAfter.pendingTimeouts + ' pendingIntervalsAfter=' + windowReport.timersAfter.pendingIntervals + ' timersDelta=' + JSON.stringify(windowReport.timersDelta));
+        console.log('          helperCallDeltas=' + JSON.stringify(windowReport.helperCallDeltas));
+        console.log('          newHelperNames=' + JSON.stringify(windowReport.newHelperNames) + ' variableHelperCallDeltas=' + JSON.stringify(windowReport.variableHelperCallDeltas) + ' rejectedOrThrewHelperDeltas=' + JSON.stringify(windowReport.rejectedOrThrewHelperDeltas));
+        console.log('          DOM summary: elements ' + windowReport.domSummary.elementsBefore + '->' + windowReport.domSummary.elementsAfter + ' delta=' + windowReport.domSummary.elementsDelta + ' textLengthDelta=' + windowReport.domSummary.textLengthDelta + ' addedElementsDelta=' + windowReport.domSummary.addedElementsDelta + ' removedElementsDelta=' + windowReport.domSummary.removedElementsDelta + ' mutationsDelta=' + windowReport.domSummary.mutationsDelta + ' observed=' + windowReport.domSummary.observed);
       }
     }
     const delta = clickEvidence.telemetryAfterClick?.helperCallsSinceAck;
