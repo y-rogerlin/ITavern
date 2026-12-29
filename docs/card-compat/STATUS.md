@@ -58,3 +58,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 ### v1.16.0
 
 - Host-only lease-gated runtime bundle reader exists for enabled helper scripts; no execution/loading into stage yet, inline scripts excluded pending separate permission.
+
+### v1.16.0 follow-up: isolated execution transport proof (not shipped UI)
+
+- New `cardStageExecutionDocument.ts` transports authorized synthetic scripts only inside opaque-origin iframe via nonce-checked postMessage and `script.textContent`; strict CSP remains. Real Edge proof 8/8: two probes execute, disabled source absent, errors isolated, wrong nonce ignored, parent/global/storage/cookie blocked, no external requests, host removes unacknowledged iframe.
+- **Not mounted in production UI and not TavernHelper compatible.** No ST/TavernHelper API, event bus, DOM adapter, host write commands or generation bridge exist yet. Frame ack probes are self-reported; host-side assertions supplement them.
