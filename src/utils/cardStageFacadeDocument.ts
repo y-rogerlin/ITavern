@@ -19,6 +19,8 @@ export const CARD_STAGE_FACADE_PROTOCOL_VERSION = '1';
 export const CARD_STAGE_FACADE_MARKER = 'facade-experiment';
 export const CARD_STAGE_FACADE_PACKET_TYPE = 'itavern-stage-facade-execution';
 export const CARD_STAGE_FACADE_ACK_TYPE = 'itavern-stage-facade-result';
+export const CARD_STAGE_FACADE_TELEMETRY_TYPE = 'itavern-stage-telemetry';
+export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 
 export interface CardStageFacadeExecutionPacket {
   type: typeof CARD_STAGE_FACADE_PACKET_TYPE;
@@ -63,6 +65,77 @@ export interface CardStageFacadeResultAck {
   probes: CardStageExecutionFrameProbes;
   facade: CardStageFacadeMemoryStats;
   vendor: CardStageFacadeVendorStats;
+}
+
+export type CardStageFacadeTelemetryErrorCode =
+  | 'error' | 'type-error' | 'reference-error' | 'reference-missing' | 'not-callable' | 'not-iterable'
+  | 'null-property-read' | 'null-property-write' | 'null-destructure' | 'syntax-error' | 'security-error'
+  | 'dom-exception' | 'range-error' | 'uri-error' | 'eval-error' | 'aggregate-error' | 'quota-exceeded'
+  | 'non-error' | 'non-error-rejection' | 'resource-error';
+
+export interface CardStageFacadeTelemetryErrorEntry {
+  kind: 'error' | 'unhandledrejection';
+  code: CardStageFacadeTelemetryErrorCode;
+  name: string;
+  symbol?: string;
+  value?: 'undefined' | 'null';
+  line: number | null;
+  column: number | null;
+  count: number;
+}
+
+export interface CardStageFacadeTelemetryTimers {
+  scheduled: number;
+  fired: number;
+  cleared: number;
+  pending: number;
+  intervalsScheduled: number;
+  intervalTicks: number;
+  maxDelayMs: number;
+  delaysAtLeast1s: number;
+  delaysAtLeast5s: number;
+  trackingCapped: boolean;
+}
+
+export interface CardStageFacadeTelemetryDom {
+  observed: boolean;
+  elementCount: number;
+  baselineElementCount: number;
+  elementDelta: number;
+  textLength: number;
+  baselineTextLength: number;
+  textDelta: number;
+  sinceCompleteElementDelta: number;
+  sinceCompleteTextDelta: number;
+  mutations: number;
+  addedElements: number;
+  removedElements: number;
+  addedTextNodes: number;
+  removedTextNodes: number;
+  attributeChanges: number;
+  characterDataChanges: number;
+}
+
+/** Post-ack observation only: aggregates and redacted error classes, never source, stacks or raw messages. */
+export interface CardStageFacadeTelemetry {
+  type: typeof CARD_STAGE_FACADE_TELEMETRY_TYPE;
+  protocolVersion: typeof CARD_STAGE_FACADE_PROTOCOL_VERSION;
+  nonce: string;
+  marker: typeof CARD_STAGE_FACADE_MARKER;
+  sequence: number;
+  final: boolean;
+  elapsedMs: number;
+  sinceFinishMs: number;
+  errors: {
+    windowErrors: number;
+    unhandledRejections: number;
+    unrecorded: number;
+    entries: CardStageFacadeTelemetryErrorEntry[];
+  };
+  timers: CardStageFacadeTelemetryTimers;
+  dom: CardStageFacadeTelemetryDom;
+  globals: Record<string, boolean>;
+  jquery: { active: boolean; version: string | null; ready: boolean };
 }
 
 function assertNonce(nonce: string): void {
@@ -128,10 +201,23 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var nativeParent = nativeWindow.parent;
   var nativePost = nativeParent && typeof nativeParent.postMessage === 'function' ? nativeParent.postMessage.bind(nativeParent) : null;
   var nativeNow = typeof performance !== 'undefined' && typeof performance.now === 'function' ? performance.now.bind(performance) : null;
+  // Saved before instrumentation so telemetry polling never counts itself or depends on card-modified globals.
+  var nativeTimers = {
+    setTimeout: typeof nativeWindow.setTimeout === 'function' ? nativeWindow.setTimeout.bind(nativeWindow) : null,
+    setInterval: typeof nativeWindow.setInterval === 'function' ? nativeWindow.setInterval.bind(nativeWindow) : null,
+    clearTimeout: typeof nativeWindow.clearTimeout === 'function' ? nativeWindow.clearTimeout.bind(nativeWindow) : null,
+    clearInterval: typeof nativeWindow.clearInterval === 'function' ? nativeWindow.clearInterval.bind(nativeWindow) : null
+  };
   var MAX_SCRIPTS = 32;
   var MAX_ERROR_TEXT = 2000;
   var STORAGE_QUOTA_BYTES = 1024 * 1024;
   var STORAGE_KEY_MAX_BYTES = 512;
+  var TELEMETRY_DELAYS = [100, 500, 1500, 3000];
+  var MAX_TELEMETRY_ERRORS = 24;
+  var MAX_TRACKED_TIMERS = 2048;
+  var MAX_COUNTER = 1000000000;
+  var MAX_TIMER_DELAY = 2147483647;
+  var GLOBAL_API_NAMES = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getLorebookEntries', 'toastr', 'Mvu'];
   // Pinned vendor text is fixed at build time, never accepted from a packet or card.
   var JQUERY_VERSION = '${CARD_STAGE_VENDOR_JQUERY_VERSION}';
   var JQUERY_SOURCE = ${JSON.stringify(getVendorJquerySource())};
@@ -399,6 +485,333 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       column: detailNumber(event && event.colno)
     };
   }
+  // Bounded post-ack observation state. Nothing here reads or retains raw script text or raw error messages.
+  var telemetryErrors = [];
+  var telemetryErrorIndex = new Map();
+  var telemetryTotals = { windowErrors: 0, unhandledRejections: 0, unrecorded: 0 };
+  var telemetryCaptureInstalled = false;
+  var telemetryStartedAt = 0;
+  var telemetryFinishedAt = 0;
+  var timersInstrumented = false;
+  var timerStats = { scheduled: 0, fired: 0, cleared: 0, intervalsScheduled: 0, intervalTicks: 0, maxDelayMs: 0, delaysAtLeast1s: 0, delaysAtLeast5s: 0, trackingCapped: false };
+  var trackedTimers = new Map();
+  var domBaseline = null;
+  var domCompleteBaseline = null;
+  var domObserver = null;
+  var domMutations = { mutations: 0, addedElements: 0, removedElements: 0, addedTextNodes: 0, removedTextNodes: 0, attributeChanges: 0, characterDataChanges: 0 };
+  var IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+  var KNOWN_ERROR_NAME_RE = /^(Error|EvalError|RangeError|ReferenceError|SyntaxError|TypeError|URIError|AggregateError|DOMException|SecurityError|QuotaExceededError|NotAllowedError|InvalidStateError|DataCloneError|AbortError)$/;
+
+  function bump(target, key) {
+    if (target[key] < MAX_COUNTER) target[key] += 1;
+  }
+  function boundedInteger(value, minimum, maximum) {
+    return typeof value === 'number' && isFinite(value) && Math.floor(value) === value && value >= minimum && value <= maximum ? value : null;
+  }
+  function telemetryDetail(value) {
+    var number = detailNumber(value);
+    return number !== null && number <= MAX_COUNTER ? number : null;
+  }
+  function safeSymbol(text) {
+    if (typeof text !== 'string' || text.length > 128) return null;
+    var parts = text.split('.');
+    if (parts.length < 1 || parts.length > 5) return null;
+    for (var i = 0; i < parts.length; i += 1) if (!IDENTIFIER_RE.test(parts[i])) return null;
+    return text;
+  }
+  /** Maps any thrown value to a fixed code plus, only for canonical engine messages, a safe API identifier. */
+  function classifyThrown(raw, rejection) {
+    if (raw === null || typeof raw !== 'object') return { code: rejection ? 'non-error-rejection' : 'non-error', name: 'NonError' };
+    var rawName = null;
+    var rawMessage = null;
+    try { if (typeof raw.name === 'string') rawName = raw.name; } catch (ignored) {}
+    try { if (typeof raw.message === 'string') rawMessage = raw.message; } catch (ignored) {}
+    if (rawName === null && rawMessage === null) return { code: rejection ? 'non-error-rejection' : 'non-error', name: 'NonError' };
+    var name = rawName !== null && rawName.length <= 80 && KNOWN_ERROR_NAME_RE.test(rawName) ? rawName : 'Error';
+    var message = rawMessage === null ? '' : rawMessage;
+    if (message.indexOf('Uncaught ') === 0) message = message.slice(9);
+    if (message.length > 400) message = message.slice(0, 400);
+    var colon = message.indexOf(': ');
+    if (colon > 0) {
+      var prefix = message.slice(0, colon);
+      if (prefix.length <= 32 && KNOWN_ERROR_NAME_RE.test(prefix)) { name = prefix; message = message.slice(colon + 2); }
+    }
+    var match;
+    if (name === 'ReferenceError') {
+      match = /^([A-Za-z_$][A-Za-z0-9_$]{0,63}) is not defined$/.exec(message);
+      if (match) return { code: 'reference-missing', name: 'ReferenceError', symbol: match[1] };
+      return { code: 'reference-error', name: 'ReferenceError' };
+    }
+    if (name === 'TypeError') {
+      match = /^([A-Za-z_$][A-Za-z0-9_$.]{0,199}) is not a (function|constructor)$/.exec(message);
+      if (match) { var callable = safeSymbol(match[1]); if (callable) return { code: 'not-callable', name: 'TypeError', symbol: callable }; }
+      match = /^([A-Za-z_$][A-Za-z0-9_$.]{0,199}) is not iterable$/.exec(message);
+      if (match) { var iterable = safeSymbol(match[1]); if (iterable) return { code: 'not-iterable', name: 'TypeError', symbol: iterable }; }
+      match = /^Cannot read propert(y|ies) of (undefined|null)/.exec(message);
+      if (match) return { code: 'null-property-read', name: 'TypeError', value: match[2] };
+      match = /^Cannot set propert(y|ies) of (undefined|null)/.exec(message);
+      if (match) return { code: 'null-property-write', name: 'TypeError', value: match[2] };
+      match = /^Cannot destructure property '[^']*' of '?[^']*'? as it is (undefined|null)/.exec(message);
+      if (match) return { code: 'null-destructure', name: 'TypeError', value: match[1] };
+      return { code: 'type-error', name: 'TypeError' };
+    }
+    if (name === 'SyntaxError') return { code: 'syntax-error', name: 'SyntaxError' };
+    if (name === 'SecurityError') return { code: 'security-error', name: 'SecurityError' };
+    if (name === 'DOMException') return { code: 'dom-exception', name: 'DOMException' };
+    var simple = { RangeError: 'range-error', URIError: 'uri-error', EvalError: 'eval-error', AggregateError: 'aggregate-error', QuotaExceededError: 'quota-exceeded' };
+    if (typeof simple[name] === 'string') return { code: simple[name], name: name };
+    return { code: 'error', name: name };
+  }
+  function recordTelemetryError(kind, classified, line, column) {
+    if (kind === 'error') bump(telemetryTotals, 'windowErrors'); else bump(telemetryTotals, 'unhandledRejections');
+    var safeLine = kind === 'error' ? telemetryDetail(line) : null;
+    var safeColumn = kind === 'error' ? telemetryDetail(column) : null;
+    var key = kind + '|' + classified.code + '|' + classified.name + '|' + (classified.symbol || '') + '|' + (classified.value || '') + '|' + String(safeLine) + '|' + String(safeColumn);
+    var existing = telemetryErrorIndex.get(key);
+    if (existing) { if (existing.count < MAX_COUNTER) existing.count += 1; return; }
+    if (telemetryErrors.length >= MAX_TELEMETRY_ERRORS) { bump(telemetryTotals, 'unrecorded'); return; }
+    var entry = { kind: kind, code: classified.code, name: classified.name, line: safeLine, column: safeColumn, count: 1 };
+    if (classified.symbol) entry.symbol = classified.symbol;
+    if (classified.value) entry.value = classified.value;
+    telemetryErrors.push(entry);
+    telemetryErrorIndex.set(key, entry);
+  }
+  // Registered only when synchronous top-level execution has finished, so ack.errors and async telemetry do not double count.
+  function installAsyncErrorCapture() {
+    if (telemetryCaptureInstalled) return;
+    telemetryCaptureInstalled = true;
+    try {
+      nativeWindow.addEventListener('error', function (event) {
+        try {
+          var raw = undefined;
+          var message = '';
+          var line = null;
+          var column = null;
+          try { raw = event ? event.error : undefined; } catch (ignored) {}
+          try { message = event && typeof event.message === 'string' ? event.message : ''; } catch (ignored) {}
+          try { line = event ? event.lineno : null; } catch (ignored) {}
+          try { column = event ? event.colno : null; } catch (ignored) {}
+          if (raw !== undefined && raw !== null) recordTelemetryError('error', classifyThrown(raw, false), line, column);
+          else if (message) recordTelemetryError('error', classifyThrown({ name: 'Error', message: message }, false), line, column);
+          else recordTelemetryError('error', { code: 'resource-error', name: 'Error' }, line, column);
+        } catch (ignored) {}
+      }, true);
+      nativeWindow.addEventListener('unhandledrejection', function (event) {
+        try {
+          var reason = undefined;
+          try { reason = event ? event.reason : undefined; } catch (ignored) {}
+          recordTelemetryError('unhandledrejection', classifyThrown(reason, true), null, null);
+        } catch (ignored) {}
+      });
+    } catch (ignored) {}
+  }
+
+  function readDocumentSize() {
+    var elements = 0;
+    var textLength = 0;
+    try { elements = nativeWindow.document.getElementsByTagName('*').length; } catch (ignored) {}
+    try {
+      var root = nativeWindow.document.documentElement;
+      var text = root ? root.textContent : '';
+      textLength = typeof text === 'string' ? text.length : 0;
+    } catch (ignored) {}
+    if (!(elements >= 0) || elements > MAX_COUNTER) elements = 0;
+    if (!(textLength >= 0) || textLength > MAX_COUNTER) textLength = MAX_COUNTER;
+    return { elements: elements, textLength: textLength };
+  }
+  function isInternalScriptNode(node) {
+    try {
+      if (!node || node.nodeType !== 1 || node.tagName !== 'SCRIPT') return false;
+      return node.hasAttribute('data-stage-facade-index') || node.hasAttribute('data-stage-vendor');
+    } catch (ignored) { return false; }
+  }
+  function isInternalMutation(record) {
+    try {
+      if (record.type === 'attributes') return record.target === nativeWindow.document.documentElement && record.attributeName === 'data-stage-facade-phase';
+      var target = record.target;
+      var element = target && target.nodeType === 1 ? target : target && target.parentNode;
+      return !!element && (element.id === 'stage-status' || element.id === 'stage-badge');
+    } catch (ignored) { return false; }
+  }
+  function startDomObservation() {
+    domBaseline = readDocumentSize();
+    domCompleteBaseline = null;
+    domMutations = { mutations: 0, addedElements: 0, removedElements: 0, addedTextNodes: 0, removedTextNodes: 0, attributeChanges: 0, characterDataChanges: 0 };
+    if (typeof MutationObserver !== 'function') { domObserver = null; return; }
+    try {
+      domObserver = new MutationObserver(function (records) {
+        try {
+          for (var i = 0; i < records.length; i += 1) {
+            var record = records[i];
+            if (isInternalMutation(record)) continue;
+            if (record.type === 'childList') {
+              var counted = false;
+              for (var a = 0; a < record.addedNodes.length; a += 1) {
+                var added = record.addedNodes[a];
+                if (isInternalScriptNode(added)) continue;
+                if (added.nodeType === 1) { bump(domMutations, 'addedElements'); counted = true; }
+                else if (added.nodeType === 3) { bump(domMutations, 'addedTextNodes'); counted = true; }
+              }
+              for (var r = 0; r < record.removedNodes.length; r += 1) {
+                var removed = record.removedNodes[r];
+                if (isInternalScriptNode(removed)) continue;
+                if (removed.nodeType === 1) { bump(domMutations, 'removedElements'); counted = true; }
+                else if (removed.nodeType === 3) { bump(domMutations, 'removedTextNodes'); counted = true; }
+              }
+              if (counted) bump(domMutations, 'mutations');
+            } else if (record.type === 'attributes') { bump(domMutations, 'attributeChanges'); bump(domMutations, 'mutations'); }
+            else if (record.type === 'characterData') { bump(domMutations, 'characterDataChanges'); bump(domMutations, 'mutations'); }
+          }
+        } catch (ignored) {}
+      });
+      domObserver.observe(nativeWindow.document.documentElement, { subtree: true, childList: true, attributes: true, characterData: true });
+    } catch (ignored) { domObserver = null; }
+  }
+
+  // Wraps the frame's native timer globals after pinned jQuery loads and before any card script runs.
+  function installTimerInstrumentation() {
+    if (timersInstrumented) return;
+    function noteDelay(rawDelay) {
+      try {
+        var delay = Number(rawDelay);
+        if (!isFinite(delay) || delay < 0) delay = 0;
+        if (delay > MAX_TIMER_DELAY) delay = MAX_TIMER_DELAY;
+        delay = Math.floor(delay);
+        if (delay > timerStats.maxDelayMs) timerStats.maxDelayMs = delay;
+        if (delay >= 1000) bump(timerStats, 'delaysAtLeast1s');
+        if (delay >= 5000) bump(timerStats, 'delaysAtLeast5s');
+      } catch (ignored) {}
+    }
+    function wrapScheduler(kind, nativeFn) {
+      if (typeof nativeFn !== 'function') return null;
+      return function (callback, delay) {
+        if (trackedTimers.size >= MAX_TRACKED_TIMERS) {
+          timerStats.trackingCapped = true;
+          return nativeFn.apply(nativeWindow, arguments);
+        }
+        var args = Array.prototype.slice.call(arguments);
+        var repeat = kind === 'interval';
+        noteDelay(delay);
+        bump(timerStats, 'scheduled');
+        if (repeat) bump(timerStats, 'intervalsScheduled');
+        var functionCallback = typeof callback === 'function';
+        var id;
+        if (functionCallback) {
+          args[0] = function () {
+            if (repeat) { bump(timerStats, 'intervalTicks'); bump(timerStats, 'fired'); }
+            else { trackedTimers.delete(id); bump(timerStats, 'fired'); }
+            return callback.apply(this, arguments);
+          };
+        }
+        id = nativeFn.apply(nativeWindow, args);
+        trackedTimers.set(id, { repeat: repeat });
+        return id;
+      };
+    }
+    function wrapClear(nativeFn) {
+      if (typeof nativeFn !== 'function') return null;
+      return function (id) {
+        if (trackedTimers.delete(id)) bump(timerStats, 'cleared');
+        return nativeFn.apply(nativeWindow, arguments);
+      };
+    }
+    try {
+      var timeout = wrapScheduler('timeout', nativeTimers.setTimeout);
+      var interval = wrapScheduler('interval', nativeTimers.setInterval);
+      var clearTimeoutFn = wrapClear(nativeTimers.clearTimeout);
+      var clearIntervalFn = wrapClear(nativeTimers.clearInterval);
+      if (!timeout || !interval || !clearTimeoutFn || !clearIntervalFn) return;
+      nativeWindow.setTimeout = timeout;
+      nativeWindow.setInterval = interval;
+      nativeWindow.clearTimeout = clearTimeoutFn;
+      nativeWindow.clearInterval = clearIntervalFn;
+      timersInstrumented = true;
+    } catch (ignored) { timersInstrumented = false; }
+  }
+  function presentGlobalApis() {
+    var result = {};
+    for (var i = 0; i < GLOBAL_API_NAMES.length; i += 1) {
+      var name = GLOBAL_API_NAMES[i];
+      var present = false;
+      try { present = typeof nativeWindow[name] !== 'undefined'; } catch (ignored) { present = false; }
+      result[name] = present;
+    }
+    return result;
+  }
+  function telemetrySnapshot(sequence) {
+    var now = nativeNow ? nativeNow() : Date.now();
+    var size = readDocumentSize();
+    var baseline = domBaseline || size;
+    var complete = domCompleteBaseline || baseline;
+    return {
+      type: 'itavern-stage-telemetry',
+      protocolVersion: '1',
+      nonce: expectedNonce,
+      marker: 'facade-experiment',
+      sequence: sequence,
+      final: sequence === TELEMETRY_DELAYS.length,
+      elapsedMs: Math.max(0, Math.round(now - telemetryStartedAt)),
+      sinceFinishMs: Math.max(0, Math.round(now - telemetryFinishedAt)),
+      errors: {
+        windowErrors: telemetryTotals.windowErrors,
+        unhandledRejections: telemetryTotals.unhandledRejections,
+        unrecorded: telemetryTotals.unrecorded,
+        entries: telemetryErrors.map(function (entry) {
+          var copy = { kind: entry.kind, code: entry.code, name: entry.name, line: entry.line, column: entry.column, count: entry.count };
+          if (entry.symbol) copy.symbol = entry.symbol;
+          if (entry.value) copy.value = entry.value;
+          return copy;
+        })
+      },
+      timers: {
+        scheduled: timerStats.scheduled,
+        fired: timerStats.fired,
+        cleared: timerStats.cleared,
+        pending: trackedTimers.size,
+        intervalsScheduled: timerStats.intervalsScheduled,
+        intervalTicks: timerStats.intervalTicks,
+        maxDelayMs: timerStats.maxDelayMs,
+        delaysAtLeast1s: timerStats.delaysAtLeast1s,
+        delaysAtLeast5s: timerStats.delaysAtLeast5s,
+        trackingCapped: timerStats.trackingCapped === true
+      },
+      dom: {
+        observed: domObserver !== null,
+        elementCount: size.elements,
+        baselineElementCount: baseline.elements,
+        elementDelta: size.elements - baseline.elements,
+        textLength: size.textLength,
+        baselineTextLength: baseline.textLength,
+        textDelta: size.textLength - baseline.textLength,
+        sinceCompleteElementDelta: size.elements - complete.elements,
+        sinceCompleteTextDelta: size.textLength - complete.textLength,
+        mutations: domMutations.mutations,
+        addedElements: domMutations.addedElements,
+        removedElements: domMutations.removedElements,
+        addedTextNodes: domMutations.addedTextNodes,
+        removedTextNodes: domMutations.removedTextNodes,
+        attributeChanges: domMutations.attributeChanges,
+        characterDataChanges: domMutations.characterDataChanges
+      },
+      globals: presentGlobalApis(),
+      jquery: {
+        active: jqueryRuntime !== null && jqueryLoadedVersion === JQUERY_VERSION,
+        version: jqueryLoadedVersion,
+        ready: jqueryRuntime !== null && jqueryRuntime.isReady === true
+      }
+    };
+  }
+  function scheduleTelemetry() {
+    if (!nativeTimers.setTimeout) return;
+    for (var i = 0; i < TELEMETRY_DELAYS.length; i += 1) {
+      (function (sequence, delay) {
+        nativeTimers.setTimeout(function () {
+          try { post(telemetrySnapshot(sequence)); } catch (ignored) {}
+        }, delay);
+      })(i + 1, TELEMETRY_DELAYS[i]);
+    }
+  }
+
   function markComplete(received, executed, failed) {
     try {
       var status = nativeWindow.document.getElementById('stage-status');
@@ -415,8 +828,11 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var errors = [];
     var index = 0;
     var startedAt = nativeNow ? nativeNow() : Date.now();
+    telemetryStartedAt = startedAt;
     try { nativeWindow.document.documentElement.setAttribute('data-stage-facade-phase', 'running'); } catch (ignored) {}
     loadVendorJquery();
+    installTimerInstrumentation();
+    startDomObservation();
     function next() {
       if (index >= received) { finish(); return; }
       var item = scripts[index];
@@ -449,6 +865,9 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       var frameProbes = probes();
       var elapsedMs = Math.max(0, Math.round((nativeNow ? nativeNow() : Date.now()) - startedAt));
       markComplete(received, executed, errors.length);
+      domCompleteBaseline = readDocumentSize();
+      telemetryFinishedAt = nativeNow ? nativeNow() : Date.now();
+      installAsyncErrorCapture();
       post({
         type: 'itavern-stage-facade-result',
         protocolVersion: '1',
@@ -473,6 +892,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
           }
         }
       });
+      scheduleTelemetry();
     }
     next();
   }

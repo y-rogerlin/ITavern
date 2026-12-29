@@ -73,3 +73,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - Pinned MIT jquery@3.7.1 raw vendor loaded once frame-locally before wrapped scripts; `$`/`jQuery` selectors, events and ready callback work inside opaque stage. Synthetic Edge proof 7/7; production bundle contains no facade bootstrap or vendor markers.
 - One local real-card run: top-level synchronous script completed (`1/1 executed, 0 failed, 93ms`), original hash unchanged. This does NOT prove async timer/event behavior, TavernHelper APIs, UI updates or playability; no runtime execution is mounted.
+
+### v1.16.0 follow-up: bounded async telemetry (prototype only)
+
+- Facade emits four cumulative telemetry samples after immediate ACK; synthetic async proof 5/5 and original facade proof 7/7. Reports sanitized error/rejection categories, timer counts, DOM deltas/mutations and global-presence names; never raw messages/stacks/card text/source.
+- Real local card one run: ACK 92ms, 1/1 scripts executed, jQuery ready, four samples to ~3s. Errors/rejections 0; two timers scheduled and fired; DOM stayed 42 elements and mutations 0 (text delta only bootstrap labels); TavernHelper and helper globals absent, script referenced none. Interpretation: script exits quietly without host integration; this is NOT a functioning card runtime or playable UI.

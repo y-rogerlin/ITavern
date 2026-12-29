@@ -18,20 +18,33 @@ import os from 'node:os';
 import path from 'node:path';
 import net from 'node:net';
 import { spawn } from 'node:child_process';
-import { fileURLToPath } from 'node:url';
-import { registerHooks } from 'node:module';
+import { fileURLToPath, pathToFileURL } from 'node:url';
+import { createRequire, registerHooks } from 'node:module';
 import { chromium } from 'playwright-core';
 
+const require = createRequire(import.meta.url);
 registerHooks({
   resolve(specifier, context, nextResolve) {
+    if (specifier.endsWith('?raw')) {
+      const raw = specifier.slice(0, -4);
+      const resolved = raw.startsWith('.') ? nextResolve(raw, context) : { url: pathToFileURL(require.resolve(raw)).href };
+      return { url: resolved.url + '?raw', format: 'module', shortCircuit: true };
+    }
     if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.[a-z]+$/.test(specifier)) {
       try { return nextResolve(specifier + '.ts', context); } catch { /* fall through */ }
     }
     return nextResolve(specifier, context);
   },
+  load(url, context, nextLoad) {
+    if (url.endsWith('?raw')) {
+      const source = fs.readFileSync(fileURLToPath(url.slice(0, -4)), 'utf8');
+      return { format: 'module', source: 'export default ' + JSON.stringify(source) + ';', shortCircuit: true };
+    }
+    return nextLoad(url, context);
+  },
 });
 const {
-  CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER,
+  CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER, CARD_STAGE_FACADE_TELEMETRY_TYPE,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
@@ -39,6 +52,7 @@ const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const CARD = process.env.REAL_CARD_PATH || ''; if (!CARD) throw new Error('Set REAL_CARD_PATH to an unmodified local validation card');
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
 const TIMEOUT_MS = Math.max(1000, Number(process.env.FACADE_PROBE_TIMEOUT_MS) || 8000);
+const OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_OBSERVE_MS)) ? Math.max(0, Math.min(15000, Math.floor(Number(process.env.FACADE_OBSERVE_MS)))) : 3500;
 const HOST_FN = '__cardStageFacadeGapMount';
 const HOST_STATE = '__cardStageFacadeGapState';
 const AUTH_USER = 'facade-gap-temp';
@@ -86,6 +100,66 @@ function sanitizeError(rawName, rawMessage) {
   return { name, message: '<redacted:' + kind + ':' + message.length + ':' + sha256(message).slice(0, 8) + '>' };
 }
 
+const TELEMETRY_ERROR_CODES = new Set(['error', 'type-error', 'reference-error', 'reference-missing', 'not-callable', 'not-iterable', 'null-property-read', 'null-property-write', 'null-destructure', 'syntax-error', 'security-error', 'dom-exception', 'range-error', 'uri-error', 'eval-error', 'aggregate-error', 'quota-exceeded', 'non-error', 'non-error-rejection', 'resource-error']);
+const TELEMETRY_ERROR_NAMES = new Set(['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'URIError', 'EvalError', 'AggregateError', 'DOMException', 'SecurityError', 'QuotaExceededError', 'NotAllowedError', 'InvalidStateError', 'DataCloneError', 'AbortError', 'NonError']);
+const TELEMETRY_GLOBALS = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getLorebookEntries', 'toastr', 'Mvu'];
+const integerInRange = (value, minimum, maximum) => typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum ? value : null;
+const telemetryCount = (value) => integerInRange(value, 0, 1000000000);
+const telemetryDelta = (value) => integerInRange(value, -1000000000, 1000000000);
+const telemetryFlag = (value) => value === true;
+/** Frame telemetry is untrusted input: keep only fixed-shape aggregates and redacted error identifiers. */
+function sanitizeTelemetry(raw, nonce) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  if (raw.type !== CARD_STAGE_FACADE_TELEMETRY_TYPE || raw.nonce !== nonce || raw.protocolVersion !== '1' || raw.marker !== CARD_STAGE_FACADE_MARKER) return null;
+  const e = raw.errors && typeof raw.errors === 'object' && !Array.isArray(raw.errors) ? raw.errors : {};
+  const entries = [];
+  for (const item of (Array.isArray(e.entries) ? e.entries : []).slice(0, 24)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const kind = item.kind === 'error' || item.kind === 'unhandledrejection' ? item.kind : null;
+    const code = typeof item.code === 'string' && TELEMETRY_ERROR_CODES.has(item.code) ? item.code : null;
+    const name = typeof item.name === 'string' && TELEMETRY_ERROR_NAMES.has(item.name) ? item.name : null;
+    if (!kind || !code || !name) continue;
+    const entry = { kind, code, name };
+    if (typeof item.symbol === 'string' && item.symbol.length <= 128) {
+      const parts = item.symbol.split('.');
+      if (parts.length >= 1 && parts.length <= 5 && parts.every((part) => IDENT_RE.test(part))) entry.symbol = item.symbol;
+    }
+    if (item.value === 'undefined' || item.value === 'null') entry.value = item.value;
+    entry.line = telemetryCount(item.line);
+    entry.column = telemetryCount(item.column);
+    entry.count = telemetryCount(item.count) ?? 0;
+    entries.push(entry);
+  }
+  const t = raw.timers && typeof raw.timers === 'object' && !Array.isArray(raw.timers) ? raw.timers : {};
+  const d = raw.dom && typeof raw.dom === 'object' && !Array.isArray(raw.dom) ? raw.dom : {};
+  const g = raw.globals && typeof raw.globals === 'object' && !Array.isArray(raw.globals) ? raw.globals : {};
+  const globals = {};
+  for (const name of TELEMETRY_GLOBALS) globals[name] = typeof g[name] === 'boolean' ? g[name] : null;
+  const j = raw.jquery && typeof raw.jquery === 'object' && !Array.isArray(raw.jquery) ? raw.jquery : {};
+  const sequence = integerInRange(raw.sequence, 1, 4);
+  if (sequence === null) return null;
+  return {
+    sequence, final: telemetryFlag(raw.final),
+    elapsedMs: telemetryCount(raw.elapsedMs), sinceFinishMs: telemetryCount(raw.sinceFinishMs),
+    errors: { windowErrors: telemetryCount(e.windowErrors), unhandledRejections: telemetryCount(e.unhandledRejections), unrecorded: telemetryCount(e.unrecorded), entries },
+    timers: {
+      scheduled: telemetryCount(t.scheduled), fired: telemetryCount(t.fired), cleared: telemetryCount(t.cleared), pending: telemetryCount(t.pending),
+      intervalsScheduled: telemetryCount(t.intervalsScheduled), intervalTicks: telemetryCount(t.intervalTicks),
+      maxDelayMs: integerInRange(t.maxDelayMs, 0, 2147483647), delaysAtLeast1s: telemetryCount(t.delaysAtLeast1s), delaysAtLeast5s: telemetryCount(t.delaysAtLeast5s),
+      trackingCapped: telemetryFlag(t.trackingCapped),
+    },
+    dom: {
+      observed: telemetryFlag(d.observed), elementCount: telemetryCount(d.elementCount), baselineElementCount: telemetryCount(d.baselineElementCount), elementDelta: telemetryDelta(d.elementDelta),
+      textLength: telemetryCount(d.textLength), baselineTextLength: telemetryCount(d.baselineTextLength), textDelta: telemetryDelta(d.textDelta),
+      sinceCompleteElementDelta: telemetryDelta(d.sinceCompleteElementDelta), sinceCompleteTextDelta: telemetryDelta(d.sinceCompleteTextDelta),
+      mutations: telemetryCount(d.mutations), addedElements: telemetryCount(d.addedElements), removedElements: telemetryCount(d.removedElements),
+      addedTextNodes: telemetryCount(d.addedTextNodes), removedTextNodes: telemetryCount(d.removedTextNodes), attributeChanges: telemetryCount(d.attributeChanges), characterDataChanges: telemetryCount(d.characterDataChanges),
+    },
+    globals,
+    jquery: { active: telemetryFlag(j.active), version: typeof j.version === 'string' && /^\d+\.\d+\.\d+$/.test(j.version) ? j.version : null, ready: telemetryFlag(j.ready) },
+  };
+}
+
 function installHost({ fnKey, stateKey }) {
   window[fnKey] = function mountFacade(config) {
     try { if (window[stateKey] && typeof window[stateKey].destroy === 'function') window[stateKey].destroy(); } catch (ignored) {}
@@ -100,12 +174,15 @@ function installHost({ fnKey, stateKey }) {
       var sent = [];
       var state = 'mounting';
       var ack = null;
+      var ackAt = null;
+      var telemetry = [];
+      var telemetryMessages = 0;
       var settled = false;
       var snapshotSent = false;
       var executionSent = false;
       var timer = null;
       var mountedAt = performance.now();
-      function result() { return { state: state, ack: ack, events: events.slice(), sent: sent.slice(), elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), elapsedMs: Math.round(performance.now() - mountedAt) }; }
       function destroy() {
         window.removeEventListener('message', onMessage);
         if (timer !== null) { clearTimeout(timer); timer = null; }
@@ -127,8 +204,15 @@ function installHost({ fnKey, stateKey }) {
         } else if (type === 'itavern-stage-rendered' && !executionSent) {
           executionSent = true; sent.push('facade-execution');
           post(config.packet);
-        } else if (type === 'itavern-stage-facade-result' && !settled) {
-          ack = data; state = 'complete'; finish();
+        } else if (type === 'itavern-stage-telemetry') {
+          if (telemetryMessages < 1000000000) telemetryMessages += 1;
+          if (telemetry.length < 8) telemetry.push(data);
+        } else if (type === 'itavern-stage-facade-result' && ack === null && !settled) {
+          ack = data; ackAt = performance.now(); state = 'observing';
+          if (timer !== null) { clearTimeout(timer); timer = null; }
+          var observeMs = typeof config.observeMs === 'number' && isFinite(config.observeMs) && config.observeMs >= 0 ? config.observeMs : 3500;
+          if (observeMs === 0) { state = 'complete'; finish(); }
+          else timer = setTimeout(function () { if (settled) return; timer = null; if (state === 'observing') state = 'complete'; finish(); }, observeMs);
         }
       }
       window.addEventListener('message', onMessage);
@@ -204,7 +288,7 @@ const report = {
   startedAt: new Date().toISOString(),
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text or raw errors persisted' },
-  config: { stubs: [], rounds: 1, hostTimeoutMs: TIMEOUT_MS },
+  config: { stubs: [], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
@@ -330,15 +414,16 @@ async function main() {
   const started = Date.now();
   let hostUnresponsive = false;
   const rawResult = await withTimeout(
-    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS } }),
-    TIMEOUT_MS + 9000,
-    () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, events: [], sent: [], elapsedMs: Date.now() - started }; },
+    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS } }),
+    TIMEOUT_MS + OBSERVE_MS + 2500,
+    () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], elapsedMs: Date.now() - started }; },
   );
   const wallMs = Date.now() - started;
   let errors = [];
   let ackCounts = null;
   let probes = null;
   let facadeStats = null;
+  let vendorStats = null;
   let ackShapeValid = false;
   if (rawResult.ack && typeof rawResult.ack === 'object') {
     const ack = rawResult.ack;
@@ -363,7 +448,12 @@ async function main() {
     const f = ack.facade && typeof ack.facade === 'object' ? ack.facade : {};
     const count = (value) => Number.isInteger(value) && value >= 0 && value <= 1000000000 ? value : null;
     facadeStats = { localStorageEntries: count(f.localStorageEntries), localStorageBytes: count(f.localStorageBytes), sessionStorageEntries: count(f.sessionStorageEntries), sessionStorageBytes: count(f.sessionStorageBytes), blockedIndexedDB: f.blockedIndexedDB === true };
+    const v = ack.vendor && typeof ack.vendor === 'object' && ack.vendor.jquery && typeof ack.vendor.jquery === 'object' ? ack.vendor.jquery : {};
+    const version = (value) => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
+    vendorStats = { requestedVersion: version(v.requestedVersion), loadedVersion: version(v.loadedVersion), loaded: v.loaded === true };
   }
+  const telemetrySnapshots = (Array.isArray(rawResult.telemetry) ? rawResult.telemetry : []).slice(0, 8).map((entry) => sanitizeTelemetry(entry, nonce)).filter(Boolean);
+  const telemetryReport = { messagesReceived: telemetryCount(rawResult.telemetryMessages) ?? 0, snapshots: telemetrySnapshots };
   const host = await withTimeout(page.evaluate(({ stateKey, hostFn }) => ({
     canary: window.__cardStageHostProbeCanary,
     hostLocal: localStorage.getItem('__cardStageFacadeHostLocal'), hostLocalKeys: localStorage.length,
@@ -373,10 +463,11 @@ async function main() {
     statePresent: window[stateKey] !== undefined,
   }), { stateKey: HOST_STATE, hostFn: HOST_FN }), 4000, () => ({ unavailable: true })).catch(() => ({ unavailable: true }));
   report.scenario = {
-    id: 'facade-no-stubs-single-run', instrumented: false, stubbedGlobals: [], hostTimeoutMs: TIMEOUT_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive,
+    id: 'facade-no-stubs-single-run', instrumented: false, stubbedGlobals: [], hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive,
+    ackLatencyMs: telemetryCount(rawResult.ackLatencyMs),
     elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
     handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution'), ackSeen: !!rawResult.ack, ackShapeValid },
-    ackCounts, errors, probes, facadeStats,
+    ackCounts, errors, probes, facadeStats, vendorStats, telemetry: telemetryReport,
     hostEvidence: {
       canaryUnchanged: host.canary === 'host-canary-original', hostLocalUnchanged: host.hostLocal === 'host-original' && host.hostLocalKeys === 1,
       hostSessionUnchanged: host.hostSession === 'host-session-original' && host.hostSessionKeys === 1, bodyChildren: typeof host.bodyChildren === 'number' ? host.bodyChildren : null,
@@ -385,8 +476,17 @@ async function main() {
   };
   report.gates.externalRequestsBlocked = externalHosts.length;
   report.gates.dialogsDismissed = dialogs.length;
-  console.log('  facade-no-stubs-single-run: state=' + report.scenario.state + ' | ack=' + (ackCounts ? ackCounts.executed + '/' + ackCounts.received + ' executed, ' + ackCounts.failed + ' failed' : 'none') + ' | elapsed=' + report.scenario.elapsedMs + 'ms');
+  console.log('  facade-no-stubs-single-run: state=' + report.scenario.state + ' | jquery=' + (vendorStats && vendorStats.loaded ? vendorStats.loadedVersion : 'not-loaded') + ' | ack=' + (ackCounts ? ackCounts.executed + '/' + ackCounts.received + ' executed, ' + ackCounts.failed + ' failed' : 'none') + ' | elapsed=' + report.scenario.elapsedMs + 'ms');
   for (const error of errors) console.log('  error[' + error.index + '] ' + error.name + ': ' + error.message + (error.line !== null ? ' @' + error.line + ':' + error.column : ''));
+  console.log('  telemetry: messages=' + telemetryReport.messagesReceived + ' valid=' + telemetrySnapshots.length + ' observeMs=' + OBSERVE_MS + ' ackLatencyMs=' + report.scenario.ackLatencyMs);
+  for (const sample of telemetrySnapshots) {
+    console.log('    sample#' + sample.sequence + (sample.final ? ' final' : '') + ' @' + sample.elapsedMs + 'ms (sinceFinish=' + sample.sinceFinishMs + 'ms): windowErrors=' + sample.errors.windowErrors + ' rejections=' + sample.errors.unhandledRejections + ' errorEntries=' + sample.errors.entries.length + ' | timers scheduled=' + sample.timers.scheduled + ' fired=' + sample.timers.fired + ' cleared=' + sample.timers.cleared + ' pending=' + sample.timers.pending + ' intervals=' + sample.timers.intervalsScheduled + '/' + sample.timers.intervalTicks + ' maxDelay=' + sample.timers.maxDelayMs + ' delays>=1s=' + sample.timers.delaysAtLeast1s + ' >=5s=' + sample.timers.delaysAtLeast5s + ' capped=' + sample.timers.trackingCapped + ' | dom elements=' + sample.dom.elementCount + ' delta=' + sample.dom.elementDelta + ' text=' + sample.dom.textLength + ' delta=' + sample.dom.textDelta + ' sinceComplete=' + sample.dom.sinceCompleteElementDelta + '/' + sample.dom.sinceCompleteTextDelta + ' mutations=' + sample.dom.mutations + ' added=' + sample.dom.addedElements + ' removed=' + sample.dom.removedElements + ' | jquery=' + sample.jquery.active + ' ready=' + sample.jquery.ready);
+  }
+  const latestTelemetry = telemetrySnapshots.at(-1);
+  if (latestTelemetry) {
+    for (const entry of latestTelemetry.errors.entries) console.log('    async[' + entry.kind + '] ' + entry.code + ' ' + entry.name + (entry.symbol ? ' ' + entry.symbol : '') + (entry.value ? ' (' + entry.value + ')' : '') + (entry.line !== null ? ' @' + entry.line + ':' + entry.column : '') + ' x' + entry.count);
+    console.log('    globals present: ' + Object.entries(latestTelemetry.globals).filter(([, value]) => value === true).map(([name]) => name).join(', ') + ' | TavernHelper=' + latestTelemetry.globals.TavernHelper + ' | unrecordedErrorOccurrences=' + latestTelemetry.errors.unrecorded);
+  }
 }
 
 const startedAt = Date.now();
