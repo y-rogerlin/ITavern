@@ -61,6 +61,21 @@ const CARD = process.env.REAL_CARD_PATH || '';
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
 const TIMEOUT_MS = Math.max(1000, Number(process.env.FACADE_PROBE_TIMEOUT_MS) || 8000);
 const OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_OBSERVE_MS)) ? Math.max(0, Math.min(15000, Math.floor(Number(process.env.FACADE_OBSERVE_MS)))) : 3500;
+// Opt-out diagnostic stage: after acknowledgement, click the first visible card extension entry
+// with real Playwright pointer input, then keep the frame mounted for structural observations.
+const CLICK_ENABLED = process.env.FACADE_PROBE_CLICK !== '0';
+const CLICK_OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_CLICK_OBSERVE_MS)) ? Math.max(0, Math.min(15000, Math.floor(Number(process.env.FACADE_CLICK_OBSERVE_MS)))) : 2500;
+const CLICK_WAIT_MS = Number.isFinite(Number(process.env.FACADE_CLICK_WAIT_MS)) ? Math.max(250, Math.min(15000, Math.floor(Number(process.env.FACADE_CLICK_WAIT_MS)))) : 7000;
+const CLICK_SAMPLE_OFFSETS_MS = [0, 250, 750, CLICK_OBSERVE_MS].filter((value, index, list) => list.indexOf(value) === index).sort((a, b) => a - b);
+const CLICK_PRIMARY_SELECTOR = '#guzhenren_v90-menu-item';
+const CLICK_FALLBACK_SELECTOR = '#extensionsMenu .extension_container.interactable';
+const CLICK_FRAME_SELECTOR = 'iframe[data-testid="card-stage-facade-gap-probe"]';
+const CLICK_KNOWN_SELECTORS = {
+  '.popup': '.popup', '.drawer': '.drawer', '#guzhenren*': '[id^="guzhenren"]', '#ACU*': '[id^="ACU"]',
+  'dialog': 'dialog', '[role=dialog]': '[role="dialog"]', 'iframe': 'iframe', '.mes': '.mes', '#chat_history': '#chat_history',
+  '#extensionsMenu': '#extensionsMenu', '#guzhenren_v90-menu-item': '#guzhenren_v90-menu-item', '.extension_container.interactable': '.extension_container.interactable',
+};
+const CLICK_ROLE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
 // Synthetic, argument-free lifecycle notifications after synchronous execution has acknowledged.
 // These are diagnostics only: they carry no model output, chat data or message content.
 const HOST_LIFECYCLE_SCHEDULE = [
@@ -468,6 +483,362 @@ function sanitizeHostFacade(raw) {
   };
 }
 
+/** Playwright failures can quote page state; only an allowlisted name and coarse category survive. */
+function sanitizeClickError(error) {
+  let name = 'Error';
+  let message = '';
+  try { if (typeof error?.name === 'string' && /^[A-Za-z][A-Za-z0-9._-]{0,40}$/.test(error.name)) name = error.name; } catch { /* keep default */ }
+  try { if (typeof error?.message === 'string') message = error.message.slice(0, 1000000); } catch { /* keep empty */ }
+  let category = 'other';
+  if (/Timeout \d+ms exceeded/i.test(message)) category = 'timeout';
+  else if (/intercepts pointer events|element is not visible|not stable|outside of the viewport/i.test(message)) category = 'actionability';
+  else if (/Target (page|frame|closed)|has been closed|Frame was detached/i.test(message)) category = 'target-closed';
+  else if (/strict mode violation/i.test(message)) category = 'strict-mode';
+  else if (/Malformed|unsupported/i.test(message)) category = 'malformed-call';
+  return { name, category, messageLength: message.length };
+}
+/** Only allowlisted structural tokens from the click snapshots survive; text is reduced to its length. */
+function sanitizeStageDescriptor(raw, withInternal) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const ref = sanitizeStructureNodeRef(raw, false);
+  if (ref === null) return null;
+  const role = typeof raw.role === 'string' && CLICK_ROLE_RE.test(raw.role) ? raw.role : null;
+  const display = typeof raw.display === 'string' && STRUCTURE_DISPLAY_RE.test(raw.display) ? raw.display : 'unknown';
+  const visibility = typeof raw.visibility === 'string' && STRUCTURE_VISIBILITY_VALUES.has(raw.visibility) ? raw.visibility : 'unknown';
+  const textLength = telemetryCount(raw.textLength);
+  const childCount = telemetryCount(raw.childCount);
+  const rectWidth = telemetryCount(raw.rectWidth);
+  const rectHeight = telemetryCount(raw.rectHeight);
+  if (textLength === null || childCount === null || rectWidth === null || rectHeight === null) return null;
+  const entry = { tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses, role, display, visibility, rendered: telemetryFlag(raw.rendered), rectWidth, rectHeight, textLength, childCount };
+  if (withInternal) { entry.nodeKey = telemetryCount(raw.nodeKey); entry.inBody = telemetryFlag(raw.inBody); }
+  return entry;
+}
+function publicDescriptor(entry) {
+  if (entry === null || typeof entry !== 'object') return null;
+  const { nodeKey, inBody, ...visible } = entry;
+  return visible;
+}
+function sanitizeEntryProbe(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.observed !== true) return { observed: false };
+  const target = raw.target ? sanitizeStageDescriptor(raw.target, false) : null;
+  const strategy = raw.strategy === 'primary-id' || raw.strategy === 'fallback-visible-container' ? raw.strategy : null;
+  return {
+    observed: true, found: raw.found === true && target !== null,
+    strategy: raw.found === true ? strategy : null,
+    primaryExists: raw.primaryExists === true, primaryVisible: raw.primaryVisible === true,
+    fallbackMatches: telemetryCount(raw.fallbackMatches) ?? 0, target: raw.found === true ? target : null,
+  };
+}
+function sanitizeRawStageSnapshot(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.observed !== true) return null;
+  const all = [];
+  const seen = new Set();
+  for (const item of (Array.isArray(raw.all) ? raw.all : []).slice(0, 6000)) {
+    const entry = sanitizeStageDescriptor(item, true);
+    if (entry === null || entry.nodeKey === null || seen.has(entry.nodeKey)) continue;
+    seen.add(entry.nodeKey);
+    all.push(entry);
+  }
+  if (all.length === 0) return null;
+  const rawTotals = raw.totals && typeof raw.totals === 'object' && !Array.isArray(raw.totals) ? raw.totals : {};
+  const totals = {
+    elements: telemetryCount(rawTotals.elements) ?? all.length,
+    rendered: telemetryCount(rawTotals.rendered) ?? all.filter((entry) => entry.rendered).length,
+    textLength: telemetryCount(rawTotals.textLength) ?? 0,
+  };
+  const bodyChildren = [];
+  for (const item of (Array.isArray(raw.bodyChildren) ? raw.bodyChildren : []).slice(0, 40)) {
+    const entry = sanitizeStageDescriptor(item, false);
+    if (entry !== null) bodyChildren.push(entry);
+  }
+  const rawKnown = raw.knownSelectors && typeof raw.knownSelectors === 'object' && !Array.isArray(raw.knownSelectors) ? raw.knownSelectors : {};
+  const knownSelectors = {};
+  for (const label of Object.keys(CLICK_KNOWN_SELECTORS)) {
+    const source = rawKnown[label] && typeof rawKnown[label] === 'object' && !Array.isArray(rawKnown[label]) ? rawKnown[label] : {};
+    const visibleEntries = [];
+    for (const item of (Array.isArray(source.visibleEntries) ? source.visibleEntries : []).slice(0, 8)) {
+      const entry = sanitizeStageDescriptor(item, false);
+      if (entry !== null && visibleEntries.length < 8) visibleEntries.push(entry);
+    }
+    knownSelectors[label] = { matched: telemetryCount(source.matched) ?? 0, rendered: telemetryCount(source.rendered) ?? 0, visibleEntries };
+  }
+  return { totals, all, bodyChildrenTotal: telemetryCount(raw.bodyChildrenTotal) ?? bodyChildren.length, bodyChildren, knownSelectors };
+}
+function buildStageView(snapshot) {
+  const visibleIds = snapshot.all.filter((entry) => entry.inBody && entry.rendered && entry.id !== null);
+  return {
+    totals: snapshot.totals,
+    bodyChildrenTotal: snapshot.bodyChildrenTotal,
+    bodyChildren: snapshot.bodyChildren.slice(0, 40).map(publicDescriptor),
+    visibleBodyIdsTotal: visibleIds.length,
+    visibleBodyIds: visibleIds.slice(0, 40).map(publicDescriptor),
+    visibleBodyIdsOmitted: Math.max(0, visibleIds.length - 40),
+    knownSelectors: snapshot.knownSelectors,
+  };
+}
+function summarizeStageDelta(preClick, postClick) {
+  if (preClick === null || postClick === null) return null;
+  const before = new Map(preClick.all.map((entry) => [entry.nodeKey, entry]));
+  const after = new Map(postClick.all.map((entry) => [entry.nodeKey, entry]));
+  const added = postClick.all.filter((entry) => !before.has(entry.nodeKey));
+  const removed = preClick.all.filter((entry) => !after.has(entry.nodeKey));
+  const addedRendered = added.filter((entry) => entry.rendered);
+  const newlyRendered = postClick.all.filter((entry) => { const prior = before.get(entry.nodeKey); return prior !== undefined && !prior.rendered && entry.rendered; });
+  const newlyHidden = postClick.all.filter((entry) => { const prior = before.get(entry.nodeKey); return prior !== undefined && prior.rendered && !entry.rendered; });
+  const removedRendered = removed.filter((entry) => entry.rendered);
+  return {
+    counts: {
+      elementsBefore: preClick.totals.elements, elementsAfter: postClick.totals.elements, elementsDelta: postClick.totals.elements - preClick.totals.elements,
+      renderedBefore: preClick.totals.rendered, renderedAfter: postClick.totals.rendered, renderedDelta: postClick.totals.rendered - preClick.totals.rendered,
+      textLengthBefore: preClick.totals.textLength, textLengthAfter: postClick.totals.textLength, textLengthDelta: postClick.totals.textLength - preClick.totals.textLength,
+      addedTotal: added.length, removedTotal: removed.length,
+    },
+    addedRenderedTotal: addedRendered.length, addedHiddenTotal: added.length - addedRendered.length,
+    addedRenderedOmitted: Math.max(0, addedRendered.length - 40), addedRendered: addedRendered.slice(0, 40).map(publicDescriptor),
+    newlyRenderedTotal: newlyRendered.length, newlyRenderedOmitted: Math.max(0, newlyRendered.length - 40), newlyRendered: newlyRendered.slice(0, 40).map(publicDescriptor),
+    newlyHiddenTotal: newlyHidden.length, newlyHiddenOmitted: Math.max(0, newlyHidden.length - 40), newlyHidden: newlyHidden.slice(0, 40).map(publicDescriptor),
+    removedRenderedBeforeTotal: removedRendered.length, removedRenderedBeforeOmitted: Math.max(0, removedRendered.length - 40), removedRenderedBefore: removedRendered.slice(0, 40).map(publicDescriptor),
+  };
+}
+/** Runs in the Playwright frame: read-only DOM inspection, with identity tracking in a symbol-keyed WeakMap. */
+function readStageSnapshotInFrame(args) {
+  var KEY = Symbol.for('lin-tavern.card-stage-click-probe.v1');
+  var store = window[KEY];
+  if (!store) {
+    store = { ids: new WeakMap(), next: 1 };
+    try { Object.defineProperty(window, KEY, { value: store, configurable: true, enumerable: false, writable: false }); } catch (ignored) { window[KEY] = store; }
+  }
+  var doc = window.document;
+  var body = doc.body;
+  function token(value, pattern) { return typeof value === 'string' && value.length <= 64 && pattern.test(value) ? value : null; }
+  function describe(element) {
+    var tag = 'unknown';
+    try { var rawTag = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : ''; if (/^[a-z][a-z0-9_-]{0,63}$/.test(rawTag)) tag = rawTag; } catch (ignored) {}
+    var id = null;
+    try { id = token(element.id, /^[A-Za-z0-9_-]+$/); } catch (ignored) {}
+    var classes = []; var omittedClasses = 0;
+    try {
+      var tokens = element.classList; var total = tokens && typeof tokens.length === 'number' ? tokens.length : 0;
+      var scanned = Math.min(total, 48);
+      for (var c = 0; c < scanned; c += 1) { var cls = token(tokens[c], /^[A-Za-z0-9_-]+$/); if (cls !== null && classes.length < 16) classes.push(cls); else omittedClasses += 1; }
+      if (total > scanned) omittedClasses += total - scanned;
+    } catch (ignored) {}
+    var role = null;
+    try { var rawRole = element.getAttribute('role'); if (typeof rawRole === 'string') { rawRole = rawRole.trim().toLowerCase(); if (/^[a-z][a-z0-9_-]{0,31}$/.test(rawRole)) role = rawRole; } } catch (ignored) {}
+    var display = 'unknown'; var visibility = 'unknown';
+    try {
+      var style = window.getComputedStyle(element);
+      if (style) {
+        if (typeof style.display === 'string' && /^[a-z][a-z -]{0,47}$/.test(style.display)) display = style.display;
+        if (style.visibility === 'visible' || style.visibility === 'hidden' || style.visibility === 'collapse') visibility = style.visibility;
+      }
+    } catch (ignored) {}
+    var width = 0; var height = 0;
+    try { var rect = element.getBoundingClientRect(); width = Math.max(0, Math.round(rect.width)); height = Math.max(0, Math.round(rect.height)); } catch (ignored) {}
+    var checkVisible = false;
+    try { checkVisible = typeof element.checkVisibility === 'function' ? element.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }) === true : true; } catch (ignored) { checkVisible = false; }
+    var connected = false;
+    try { connected = element.isConnected === true; } catch (ignored) {}
+    var rendered = connected && checkVisible && display !== 'none' && visibility !== 'hidden' && visibility !== 'collapse' && width > 0 && height > 0;
+    var textLength = 0;
+    try { var text = element.textContent; if (typeof text === 'string') textLength = Math.min(text.length, 1000000000); } catch (ignored) {}
+    var childCount = 0;
+    try { childCount = Math.min(element.childElementCount, 1000000000); } catch (ignored) {}
+    var nodeKey = 0;
+    try {
+      nodeKey = store.ids.get(element) || 0;
+      if (!nodeKey) { nodeKey = store.next; store.next += 1; if (store.next > 1000000000) store.next = 1000000000; store.ids.set(element, nodeKey); }
+    } catch (ignored) {}
+    var inBody = false;
+    try { inBody = !!(body && element !== body && body.contains(element)); } catch (ignored) {}
+    return { nodeKey: nodeKey, inBody: inBody, tag: tag, id: id, classes: classes, omittedClasses: omittedClasses, role: role, display: display, visibility: visibility, rendered: rendered, rectWidth: Math.min(width, 1000000000), rectHeight: Math.min(height, 1000000000), textLength: textLength, childCount: childCount };
+  }
+  var all = [];
+  try { var nodes = doc.getElementsByTagName('*'); for (var i = 0; i < nodes.length && i < 6000; i += 1) { try { all.push(describe(nodes[i])); } catch (ignored) {} } } catch (ignored) {}
+  var renderedTotal = 0;
+  for (var r = 0; r < all.length; r += 1) if (all[r].rendered) renderedTotal += 1;
+  var textLength = 0;
+  try { var rootText = doc.documentElement ? doc.documentElement.textContent : ''; if (typeof rootText === 'string') textLength = Math.min(rootText.length, 1000000000); } catch (ignored) {}
+  var bodyChildrenTotal = 0; var bodyChildren = [];
+  try {
+    bodyChildrenTotal = body && body.children ? body.children.length : 0;
+    var bodyLimit = Math.min(bodyChildrenTotal, 40);
+    for (var b = 0; b < bodyLimit; b += 1) bodyChildren.push(describe(body.children[b]));
+  } catch (ignored) {}
+  var knownSelectors = {};
+  var selectors = args && args.knownSelectors && typeof args.knownSelectors === 'object' ? args.knownSelectors : {};
+  var labels = Object.keys(selectors);
+  for (var k = 0; k < labels.length; k += 1) {
+    var matched = 0; var rendered = 0; var visibleEntries = [];
+    try {
+      var list = doc.querySelectorAll(selectors[labels[k]]); matched = list.length;
+      for (var m = 0; m < list.length; m += 1) {
+        var info = describe(list[m]);
+        if (info.rendered) { rendered += 1; if (visibleEntries.length < 8) visibleEntries.push(info); }
+      }
+    } catch (ignored) {}
+    knownSelectors[labels[k]] = { matched: Math.min(matched, 1000000000), rendered: Math.min(rendered, 1000000000), visibleEntries: visibleEntries };
+  }
+  return { observed: true, totals: { elements: all.length, rendered: renderedTotal, textLength: textLength }, all: all, bodyChildrenTotal: Math.min(bodyChildrenTotal, 1000000000), bodyChildren: bodyChildren.slice(0, 40), knownSelectors: knownSelectors };
+}
+/** Runs in the Playwright frame: read-only choice of the primary menu entry or first visible container. */
+function selectStageEntryInFrame(args) {
+  function token(value, pattern) { return typeof value === 'string' && value.length <= 64 && pattern.test(value) ? value : null; }
+  function rendered(element) {
+    try {
+      if (element.isConnected !== true) return false;
+      var style = window.getComputedStyle(element);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+      if (typeof element.checkVisibility === 'function' && element.checkVisibility({ checkOpacity: false, checkVisibilityCSS: true }) !== true) return false;
+      var rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    } catch (ignored) { return false; }
+  }
+  function describe(element) {
+    var tag = 'unknown';
+    try { var rawTag = typeof element.tagName === 'string' ? element.tagName.toLowerCase() : ''; if (/^[a-z][a-z0-9_-]{0,63}$/.test(rawTag)) tag = rawTag; } catch (ignored) {}
+    var id = null;
+    try { id = token(element.id, /^[A-Za-z0-9_-]+$/); } catch (ignored) {}
+    var classes = []; var omittedClasses = 0;
+    try {
+      var tokens = element.classList; var total = tokens && typeof tokens.length === 'number' ? tokens.length : 0; var scanned = Math.min(total, 48);
+      for (var c = 0; c < scanned; c += 1) { var cls = token(tokens[c], /^[A-Za-z0-9_-]+$/); if (cls !== null && classes.length < 16) classes.push(cls); else omittedClasses += 1; }
+      if (total > scanned) omittedClasses += total - scanned;
+    } catch (ignored) {}
+    var role = null;
+    try { var rawRole = element.getAttribute('role'); if (typeof rawRole === 'string') { rawRole = rawRole.trim().toLowerCase(); if (/^[a-z][a-z0-9_-]{0,31}$/.test(rawRole)) role = rawRole; } } catch (ignored) {}
+    var display = 'unknown'; var visibility = 'unknown';
+    try {
+      var style = window.getComputedStyle(element);
+      if (style) {
+        if (typeof style.display === 'string' && /^[a-z][a-z -]{0,47}$/.test(style.display)) display = style.display;
+        if (style.visibility === 'visible' || style.visibility === 'hidden' || style.visibility === 'collapse') visibility = style.visibility;
+      }
+    } catch (ignored) {}
+    var width = 0; var height = 0;
+    try { var rect = element.getBoundingClientRect(); width = Math.max(0, Math.round(rect.width)); height = Math.max(0, Math.round(rect.height)); } catch (ignored) {}
+    var textLength = 0;
+    try { var text = element.textContent; if (typeof text === 'string') textLength = Math.min(text.length, 1000000000); } catch (ignored) {}
+    var childCount = 0;
+    try { childCount = Math.min(element.childElementCount, 1000000000); } catch (ignored) {}
+    return { tag: tag, id: id, classes: classes, omittedClasses: omittedClasses, role: role, display: display, visibility: visibility, rendered: rendered(element), rectWidth: Math.min(width, 1000000000), rectHeight: Math.min(height, 1000000000), textLength: textLength, childCount: childCount };
+  }
+  var primary = null;
+  try { primary = window.document.querySelector(args.primary); } catch (ignored) { primary = null; }
+  var primaryExists = primary !== null;
+  var primaryVisible = primary !== null && rendered(primary);
+  var fallback = [];
+  try { fallback = Array.prototype.slice.call(window.document.querySelectorAll(args.fallback)); } catch (ignored) { fallback = []; }
+  if (primaryVisible) return { observed: true, found: true, strategy: 'primary-id', primaryExists: true, primaryVisible: true, fallbackMatches: fallback.length, target: describe(primary) };
+  var index = -1;
+  for (var i = 0; i < fallback.length; i += 1) { if (rendered(fallback[i])) { index = i; break; } }
+  return { observed: true, found: index >= 0, strategy: index >= 0 ? 'fallback-visible-container' : null, primaryExists: primaryExists, primaryVisible: primaryVisible, fallbackMatches: fallback.length, target: index >= 0 ? describe(fallback[index]) : null };
+}
+async function runStageClick(page, stateKey) {
+  const out = {
+    enabled: true, mechanism: 'Playwright frame locator locator.click (trusted browser pointer input, not script evaluation)', ackObserved: false,
+    config: { primarySelector: CLICK_PRIMARY_SELECTOR, fallbackSelector: CLICK_FALLBACK_SELECTOR, waitForEntryAfterAckMs: CLICK_WAIT_MS, sampleOffsetsAfterClickMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS },
+    click: { attempted: false, succeeded: false }, samples: [], dialogs: null, loadedTextReturned: false,
+  };
+  try {
+    const ackDeadline = Date.now() + TIMEOUT_MS + 1500;
+    let sawHostState = false;
+    let hostProbe = null;
+    while (Date.now() < ackDeadline) {
+      try { hostProbe = await page.evaluate((key) => { const value = window[key]; return value ? { ack: value.ackReceived === true, phase: value.phase } : null; }, stateKey); } catch { hostProbe = null; }
+      if (hostProbe) sawHostState = true;
+      if (hostProbe && hostProbe.ack === true) { out.ackObserved = true; break; }
+      if ((hostProbe && (hostProbe.phase === 'timeout' || hostProbe.phase === 'complete')) || (hostProbe === null && sawHostState)) { out.reason = 'host-ended-before-ack'; return out; }
+      await sleep(15);
+    }
+    if (!out.ackObserved) { out.reason = 'ack-not-observed'; return out; }
+    const ackObservedEpochMs = Date.now();
+    const entryDeadline = ackObservedEpochMs + CLICK_WAIT_MS;
+    let frame = null;
+    while (Date.now() < entryDeadline && frame === null) {
+      frame = page.frames().find((candidate) => candidate !== page.mainFrame() && candidate.parentFrame() === page.mainFrame()) || null;
+      if (frame === null) await sleep(20);
+    }
+    if (frame === null) { out.reason = 'stage-frame-not-found'; return out; }
+    let chosen = null; let lastProbe = null; let pollAttempts = 0; let pollFailures = 0;
+    while (Date.now() < entryDeadline) {
+      pollAttempts += 1;
+      try {
+        const probe = await frame.evaluate(selectStageEntryInFrame, { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR });
+        if (probe && probe.observed === true) { lastProbe = probe; if (probe.found === true) { chosen = probe; break; } }
+      } catch { pollFailures += 1; }
+      await sleep(20);
+    }
+    out.entryPolling = { attempts: pollAttempts, failedEvaluations: pollFailures, elapsedAfterAckMs: Date.now() - ackObservedEpochMs };
+    if (chosen === null) {
+      out.entryObservation = sanitizeEntryProbe(lastProbe);
+      out.reason = lastProbe && lastProbe.primaryExists === true && lastProbe.primaryVisible !== true && lastProbe.found !== true ? 'primary-entry-exists-but-not-visible-no-visible-container' : 'target-entry-not-visible';
+      return out;
+    }
+    const safeChoice = sanitizeEntryProbe(chosen);
+    if (!safeChoice.found || safeChoice.target === null) { out.reason = 'target-entry-sanitization-rejected'; return out; }
+    out.entrySelection = { strategy: safeChoice.strategy, primaryExists: safeChoice.primaryExists, primaryVisible: safeChoice.primaryVisible, fallbackMatches: safeChoice.fallbackMatches };
+    out.target = safeChoice.target;
+    let preClick = null;
+    try { preClick = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { preClick = null; }
+    out.preClick = preClick === null ? { observed: false } : buildStageView(preClick);
+    const clickStartedEpochMs = Date.now();
+    const selector = safeChoice.strategy === 'primary-id' ? CLICK_PRIMARY_SELECTOR : CLICK_FALLBACK_SELECTOR;
+    const index = safeChoice.strategy === 'primary-id' ? 0 : integerInRange(chosen.index, 0, 1000) ?? -1;
+    if (index < 0) { out.reason = 'target-index-invalid'; return out; }
+    try {
+      const clickTimeoutMs = Math.max(1000, Math.min(6000, entryDeadline - clickStartedEpochMs + 1500));
+      await page.frameLocator(CLICK_FRAME_SELECTOR).locator(selector).nth(index).click({ timeout: clickTimeoutMs });
+      out.click = { attempted: true, succeeded: true, ackToClickMs: clickStartedEpochMs - ackObservedEpochMs, durationMs: Date.now() - clickStartedEpochMs, timeoutMs: clickTimeoutMs, trustedPointer: true };
+    } catch (error) {
+      out.click = { attempted: true, succeeded: false, ackToClickMs: clickStartedEpochMs - ackObservedEpochMs, durationMs: Date.now() - clickStartedEpochMs, trustedPointer: true, error: sanitizeClickError(error) };
+    }
+    const clickedEpochMs = Date.now();
+    out.clickedAtEpochMs = clickedEpochMs;
+    out.ackObservedAtEpochMs = ackObservedEpochMs;
+    let lastSnapshot = null;
+    for (const offset of CLICK_SAMPLE_OFFSETS_MS) {
+      const remaining = clickedEpochMs + offset - Date.now();
+      if (remaining > 0) await sleep(remaining);
+      let post = null;
+      try { post = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { post = null; }
+      const sample = { requestedOffsetMs: offset, actualOffsetMs: Date.now() - clickedEpochMs, observed: post !== null };
+      if (post !== null) {
+        sample.totals = post.totals;
+        sample.deltaSincePreClick = summarizeStageDelta(preClick, post);
+        lastSnapshot = post;
+      }
+      out.samples.push(sample);
+    }
+    const lastSample = out.samples[out.samples.length - 1];
+    if (lastSample && lastSnapshot !== null) lastSample.view = buildStageView(lastSnapshot);
+    out.observedAfterClickMs = Date.now() - clickedEpochMs;
+    return out;
+  } catch (error) {
+    out.reason = out.reason || 'click-probe-internal-error';
+    out.internalError = sanitizeClickError(error);
+    return out;
+  }
+}
+function summarizeHelperCallsSinceAck(before, after, finalObserved) {
+  if (!finalObserved || !after) return null;
+  const baseline = before || { apiCalls: { total: 0, rejected: 0, threw: 0, succeeded: 0, returnedMessageCount: 0, calls: [] } };
+  const prior = new Map((baseline.apiCalls?.calls || []).map((entry) => [entry.name, entry]));
+  const calls = [];
+  for (const entry of after.apiCalls?.calls || []) {
+    const base = prior.get(entry.name) || { count: 0, rejected: 0, threw: 0, succeeded: 0, returnedMessageCount: 0 };
+    const delta = { name: entry.name, count: entry.count - base.count, succeeded: entry.succeeded - base.succeeded, rejected: entry.rejected - base.rejected, threw: entry.threw - base.threw, returnedMessageCount: entry.returnedMessageCount - base.returnedMessageCount };
+    if (delta.count !== 0 || delta.succeeded !== 0 || delta.rejected !== 0 || delta.threw !== 0) calls.push(delta);
+  }
+  for (const entry of calls) { for (const key of ['count', 'succeeded', 'rejected', 'threw']) if (entry[key] < 0) return null; }
+  const minus = (key) => (after.apiCalls?.[key] || 0) - (baseline.apiCalls?.[key] || 0);
+  return {
+    baseline: before ? 'facade ACK snapshot, immediately before the click attempt' : 'no ACK facade snapshot; cumulative final counters',
+    total: minus('total'), succeeded: minus('succeeded'), rejected: minus('rejected'), threw: minus('threw'), returnedMessageCount: minus('returnedMessageCount'), calls,
+    cumulativeFinal: { total: after.apiCalls?.total || 0, succeeded: after.apiCalls?.succeeded || 0, rejected: after.apiCalls?.rejected || 0, threw: after.apiCalls?.threw || 0 },
+  };
+}
 function formatStructureRef(ref) {
   const id = ref.id === null ? '' : '#' + ref.id;
   const classes = ref.classes.length ? '.' + ref.classes.join('.') : '';
@@ -569,7 +940,13 @@ function installHost({ fnKey, stateKey }) {
         }
       }
       window.addEventListener('message', onMessage);
-      window[stateKey] = { destroy: destroy };
+      window[stateKey] = {
+        destroy: destroy,
+        get ackReceived() { return ack !== null; },
+        get phase() { return state; },
+        get elapsedMs() { return Math.round(performance.now() - mountedAt); },
+        get telemetryCount() { return telemetryMessages; },
+      };
       timer = setTimeout(function () {
         if (settled) return;
         settled = true; state = 'timeout'; var output = result(); destroy(); resolve(output);
@@ -642,6 +1019,7 @@ const report = {
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
   config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
+  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   snapshotLorebook: null,
@@ -788,12 +1166,15 @@ async function main() {
   await page.evaluate(() => { localStorage.setItem('__cardStageFacadeHostLocal', 'host-original'); sessionStorage.setItem('__cardStageFacadeHostSession', 'host-session-original'); window.__cardStageHostProbeCanary = 'host-canary-original'; });
   await page.evaluate(installHost, { fnKey: HOST_FN, stateKey: HOST_STATE });
 
-  console.log('running one diagnostic host-facade pass inside opaque sandboxed frame with host timeout');
+  console.log('running one diagnostic host-facade pass inside opaque sandboxed frame with host timeout' + (CLICK_ENABLED ? '; real post-ACK extension-menu click enabled' : ''));
   const started = Date.now();
   let hostUnresponsive = false;
+  let clickResult = null;
+  const hostRun = page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycles: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: entry.event, args: entry.args.slice(), delayMs: entry.delayMs })), hostChatUpdate: { delayMs: HOST_CHAT_UPDATE.delayMs, message: hostChatUpdateMessage } } });
+  const clickRun = CLICK_ENABLED ? runStageClick(page, HOST_STATE) : Promise.resolve(null);
   const rawResult = await withTimeout(
-    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycles: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: entry.event, args: entry.args.slice(), delayMs: entry.delayMs })), hostChatUpdate: { delayMs: HOST_CHAT_UPDATE.delayMs, message: hostChatUpdateMessage } } }),
-    TIMEOUT_MS + OBSERVE_MS + 2500,
+    Promise.all([hostRun, clickRun]).then(([hostValue, clickValue]) => { clickResult = clickValue; return hostValue; }),
+    TIMEOUT_MS + OBSERVE_MS + (CLICK_ENABLED ? CLICK_WAIT_MS + CLICK_OBSERVE_MS + 8000 : 0) + 2500,
     () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], hostEventsPosted: 0, hostEventsSent: [], hostChatUpdatesPosted: 0, elapsedMs: Date.now() - started }; },
   );
   const wallMs = Date.now() - started;
@@ -851,8 +1232,45 @@ async function main() {
     hostUnrelatedNodes: document.querySelectorAll('body > :not(main):not(iframe)').length,
     statePresent: window[stateKey] !== undefined,
   }), { stateKey: HOST_STATE, hostFn: HOST_FN }), 4000, () => ({ unavailable: true })).catch(() => ({ unavailable: true }));
+  let clickEvidence = null;
+  if (clickResult && typeof clickResult === 'object') {
+    const clickOffsetMs = typeof clickResult.clickedAtEpochMs === 'number' && typeof clickResult.ackObservedAtEpochMs === 'number' ? clickResult.clickedAtEpochMs - clickResult.ackObservedAtEpochMs : null;
+    const telemetryTimeline = telemetrySnapshots.map((sample) => {
+      const approx = clickOffsetMs === null ? null : sample.elapsedMs - clickOffsetMs;
+      return {
+        sequence: sample.sequence, final: sample.final, elapsedMs: sample.elapsedMs, sinceFinishMs: sample.sinceFinishMs,
+        approxMsRelativeToClickDispatch: approx, approxAfterClick: approx !== null && approx >= 0,
+        windowErrors: sample.errors.windowErrors, unhandledRejections: sample.errors.unhandledRejections, errorEntries: sample.errors.entries.length,
+        domElements: sample.dom.elementCount, domMutations: sample.dom.mutations, domAddedElements: sample.dom.addedElements, domRemovedElements: sample.dom.removedElements,
+        timersPending: sample.timers.pending, apiCalls: sample.hostFacade?.apiCalls.total ?? null, apiSucceeded: sample.hostFacade?.apiCalls.succeeded ?? null, apiRejected: sample.hostFacade?.apiCalls.rejected ?? null, apiThrew: sample.hostFacade?.apiCalls.threw ?? null,
+      };
+    });
+    const finalReads = latestTelemetry?.propertyReads || [];
+    const firstReads = telemetrySnapshots[0]?.propertyReads || [];
+    const firstReadIndex = new Map(firstReads.map((entry) => [entry.label + '.' + entry.name, entry]));
+    const missingReadsFinal = finalReads.filter((entry) => entry.kinds.undefined > 0).map((entry) => ({ label: entry.label, name: entry.name, count: entry.count, undefinedCount: entry.kinds.undefined }));
+    clickResult.telemetryAfterClick = {
+      source: 'facade in-frame telemetry; final sample is emitted ~3000ms after execution/ACK, so its relation to click dispatch is approximate and shown per sample',
+      clickDispatchOffsetFromAckObservationMs: clickOffsetMs,
+      timeline: telemetryTimeline,
+      finalSample: latestTelemetry ? {
+        sequence: latestTelemetry.sequence, elapsedMs: latestTelemetry.elapsedMs, final: latestTelemetry.final,
+        windowErrors: latestTelemetry.errors.windowErrors, unhandledRejections: latestTelemetry.errors.unhandledRejections, errorEntries: latestTelemetry.errors.entries,
+        timers: { pending: latestTelemetry.timers.pending, pendingTimeouts: latestTelemetry.timers.pendingTimeouts, pendingIntervals: latestTelemetry.timers.pendingIntervals, scheduled: latestTelemetry.timers.scheduled, fired: latestTelemetry.timers.fired, cleared: latestTelemetry.timers.cleared, intervalsScheduled: latestTelemetry.timers.intervalsScheduled, intervalTicks: latestTelemetry.timers.intervalTicks, maxDelayMs: latestTelemetry.timers.maxDelayMs },
+        dom: { elementCount: latestTelemetry.dom.elementCount, elementDelta: latestTelemetry.dom.elementDelta, textLength: latestTelemetry.dom.textLength, textDelta: latestTelemetry.dom.textDelta, mutations: latestTelemetry.dom.mutations, addedElements: latestTelemetry.dom.addedElements, removedElements: latestTelemetry.dom.removedElements, attributeChanges: latestTelemetry.dom.attributeChanges, addedTextNodes: latestTelemetry.dom.addedTextNodes, characterDataChanges: latestTelemetry.dom.characterDataChanges },
+      } : null,
+      missingReadsFinal,
+      newReadNamesComparedWithFirstTelemetrySample: finalReads.filter((entry) => !firstReadIndex.has(entry.label + '.' + entry.name)).map((entry) => ({ label: entry.label, name: entry.name, count: entry.count, undefinedCount: entry.kinds.undefined })),
+      missingReadsWithHigherUndefinedCountsThanFirstTelemetrySample: missingReadsFinal.filter((entry) => { const prior = firstReadIndex.get(entry.label + '.' + entry.name); return prior !== undefined && entry.undefinedCount > prior.kinds.undefined; }),
+      helperCallsSinceAck: summarizeHelperCallsSinceAck(ackHostFacade, latestTelemetry?.hostFacade || null, latestTelemetry?.hostFacade !== undefined && latestTelemetry?.hostFacade !== null),
+    };
+    delete clickResult.ackObservedAtEpochMs;
+    delete clickResult.clickedAtEpochMs;
+    clickResult.dialogs = { dismissed: dialogs.length, types: dialogs.filter((type) => ['alert', 'confirm', 'prompt', 'beforeunload'].includes(type)).slice(0, 16), policy: 'all dismissed; none approved' };
+    clickEvidence = clickResult;
+  }
   report.scenario = {
-    id: 'facade-host-diagnostic-single-run', instrumented: true, stubbedGlobals: ['TavernHelper', 'SillyTavern', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'bare helper stubs'], hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive,
+    id: 'facade-host-diagnostic-single-run', instrumented: true, stubbedGlobals: ['TavernHelper', 'SillyTavern', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'bare helper stubs'], hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive, clickProbe: clickEvidence,
     ackLatencyMs: telemetryCount(rawResult.ackLatencyMs),
     elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
     handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution' || type === 'chat-update'), ackSeen: !!rawResult.ack, ackShapeValid },
@@ -872,6 +1290,9 @@ async function main() {
   };
   report.gates.externalRequestsBlocked = externalHosts.length;
   report.gates.dialogsDismissed = dialogs.length;
+  report.gates.clickProbeEnabled = CLICK_ENABLED;
+  report.gates.clickAttempted = clickEvidence?.click?.attempted === true;
+  report.gates.clickSucceeded = clickEvidence?.click?.succeeded === true;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
@@ -913,6 +1334,36 @@ async function main() {
   } else console.log('    hostFacade unavailable or malformed in telemetry');
   console.log('    hostEdits: atAck=' + JSON.stringify(ackHostEdits) + ' latest=' + JSON.stringify(hostEdits) + ' | synthetic lifecycle schedule ' + report.scenario.hostLifecycle.schedule.map((entry) => entry.event + '@' + entry.delayMs + 'ms(' + entry.args + ')').join(', ') + ' posted=' + report.scenario.hostLifecycle.posted + ' sent=' + report.scenario.hostLifecycle.sent.join(','));
   console.log('    chatUpdates: atAck=' + JSON.stringify(ackChatUpdates) + ' latest=' + JSON.stringify(hostChatUpdates) + ' | synthetic revision ' + HOST_CHAT_UPDATE.revision + '@' + HOST_CHAT_UPDATE.delayMs + 'ms posted=' + hostChatUpdatesPosted + ' applied=' + report.gates.chatUpdateApplied);
+  if (clickEvidence) {
+    console.log('    clickProbe: ackObserved=' + clickEvidence.ackObserved + ' attempted=' + clickEvidence.click.attempted + ' succeeded=' + clickEvidence.click.succeeded + ' reason=' + (clickEvidence.reason || 'none') + ' ackToClickMs=' + (clickEvidence.click.ackToClickMs ?? null) + ' clickDurationMs=' + (clickEvidence.click.durationMs ?? null) + (clickEvidence.click.error ? ' error=' + clickEvidence.click.error.name + '/' + clickEvidence.click.error.category : ''));
+    if (clickEvidence.target) console.log('      target: ' + formatClickDescriptor(clickEvidence.target) + ' | selection=' + JSON.stringify(clickEvidence.entrySelection));
+    for (const sample of clickEvidence.samples) {
+      console.log('      post-click sample requested=' + sample.requestedOffsetMs + 'ms actual=' + sample.actualOffsetMs + 'ms observed=' + sample.observed + (sample.deltaSincePreClick ? ' | elementsDelta=' + sample.deltaSincePreClick.counts.elementsDelta + ' renderedDelta=' + sample.deltaSincePreClick.counts.renderedDelta + ' addedRendered=' + sample.deltaSincePreClick.addedRenderedTotal + ' addedHidden=' + sample.deltaSincePreClick.addedHiddenTotal + ' newlyRendered=' + sample.deltaSincePreClick.newlyRenderedTotal + ' newlyHidden=' + sample.deltaSincePreClick.newlyHiddenTotal + ' removed=' + sample.deltaSincePreClick.counts.removedTotal : ''));
+      if (sample.deltaSincePreClick) for (const entry of sample.deltaSincePreClick.addedRendered) console.log('        added-rendered: ' + formatClickDescriptor(entry));
+      if (sample.deltaSincePreClick) for (const entry of sample.deltaSincePreClick.newlyRendered) console.log('        newly-rendered: ' + formatClickDescriptor(entry));
+    }
+    const finalView = clickEvidence.samples.at(-1)?.view;
+    if (finalView) {
+      console.log('      known selectors at final snapshot: ' + Object.entries(finalView.knownSelectors).map(([label, value]) => label + ' matched=' + value.matched + ' rendered=' + value.rendered).join(' | '));
+      console.log('      visible body ids: listed=' + finalView.visibleBodyIds.length + ' totalSafeIds=' + finalView.visibleBodyIdsTotal + ' omitted=' + finalView.visibleBodyIdsOmitted + ' | bodyChildrenTotal=' + finalView.bodyChildrenTotal);
+      for (const entry of finalView.visibleBodyIds) console.log('        visible-body-id: ' + formatClickDescriptor(entry));
+      for (const entry of finalView.bodyChildren) console.log('        body-child: ' + formatClickDescriptor(entry));
+    }
+    const delta = clickEvidence.telemetryAfterClick?.helperCallsSinceAck;
+    if (delta) {
+      console.log('      helper calls since ACK (' + delta.baseline + '): totalDelta=' + delta.total + ' succeededDelta=' + delta.succeeded + ' rejectedDelta=' + delta.rejected + ' threwDelta=' + delta.threw + ' | cumulative succeeded=' + delta.cumulativeFinal.succeeded + ' rejected=' + delta.cumulativeFinal.rejected + ' threw=' + delta.cumulativeFinal.threw);
+      for (const call of delta.calls) console.log('        apiDelta ' + call.name + ' count=' + call.count + ' succeeded=' + call.succeeded + ' rejected=' + call.rejected + ' threw=' + call.threw);
+    }
+    const missing = clickEvidence.telemetryAfterClick?.missingReadsFinal || [];
+    console.log('      facade final missing reads=' + missing.length + ' | errors=' + JSON.stringify(clickEvidence.telemetryAfterClick?.finalSample?.errorEntries || []) + ' | pendingTimers=' + JSON.stringify(clickEvidence.telemetryAfterClick?.finalSample?.timers || null));
+    console.log('      dialogs dismissed=' + clickEvidence.dialogs.dismissed + ' types=' + JSON.stringify(clickEvidence.dialogs.types));
+  }
+}
+function formatClickDescriptor(entry) {
+  const id = entry.id === null ? '' : '#' + entry.id;
+  const classes = entry.classes.length ? '.' + entry.classes.join('.') : '';
+  const omitted = entry.omittedClasses ? '(+' + entry.omittedClasses + ' omitted)' : '';
+  return entry.tag + id + classes + omitted + ' role=' + (entry.role ?? 'none') + ' display=' + entry.display + ' visibility=' + entry.visibility + ' rendered=' + entry.rendered + ' rect=' + entry.rectWidth + 'x' + entry.rectHeight + ' children=' + entry.childCount + ' textLength=' + entry.textLength;
 }
 
 export { sanitizeDelayBuckets, sanitizeDomStructure, sanitizePropertyReadStats, sanitizePropertyReads, sanitizeTelemetry, sanitizeWindowGlobals, formatStructureElement };
