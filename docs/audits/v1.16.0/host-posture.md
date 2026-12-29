@@ -31,3 +31,19 @@ Read-only inspection of the live Linux host. No credentials, tokens, certificate
 - Contains encrypted runtime data and host config/cert material, so treat as sensitive; this is not evidence that pre-encryption historical backups are safe.
 - Before backup: service active and health version 1.16.0. After clean stop/restart: active; `/api/health` returns 1.16.0/auth required; SQLite read-only `PRAGMA quick_check=ok`, `foreign_key_check` violations 0.
 - Two initial backup attempts failed on missing `package-lock.json` and shell glob permission. Error recovery restarted service; no runtime/data replacement occurred. Third run with explicit actual file list and root-side chmod/checksum succeeded.
+
+## P3-A remediation applied 2026-12-29 22:45 CST
+
+Rollback evidence: `/opt/lin-tavern-v07-backups/20261229-224519-p3a-host-hardening-pre/pre-permissions.txt` and copied previous drop-in; full pre-change baseline remains at `...222851-stage1-freeze`.
+
+Applied with automatic systemd rollback guard:
+
+- `/opt/lin-tavern-v07` root-owned `0755`; `backend`, `dist`, `plugins`, docs/deploy/tools and top-level configs root-owned read-only (`u=rwX,go=rX`; files removed group/other write). Previously backend, dist, docs, deploy, server, plugins sources were `777`/`666`.
+- `.secrets` `root:ubuntu 0750`; master.key `root:ubuntu 0440`, readable by service group but not writable by service account. Existing data directory/DB remained ubuntu-owned `700/600`; `/opt/lin-tavern/auth.json` remains service-writable for password change.
+- Backup root tree now `root:root` with no group/other permissions; service cannot rewrite archived backups. All existing archive content retained.
+- New `/etc/systemd/system/lin-tavern-v07.service.d/91-hardening.conf`: NoNewPrivileges, PrivateTmp, PrivateDevices, ProtectSystem=strict, ProtectHome, ProtectKernelTunables/Modules/Logs, ProtectControlGroups/Clock/Hostname, RestrictNamespaces/Realtime/SUIDSGID, LockPersonality, restricted address families, empty capability bounding/ambient sets, native syscall arch, MemoryHigh384M/MemoryMax768M, TasksMax128, LimitNOFILE4096, UMask0077, PYTHONDONTWRITEBYTECODE=1; `ReadWritePaths=/opt/lin-tavern-v07/data /opt/lin-tavern/auth.json` only.
+- `systemctl show` confirms active and above sandbox settings. `systemd-analyze security` exposure rating improved to **3.1 OK** (no absolute guarantee implied).
+- Service restarted successfully, NRestarts=0, recent warning journal empty. `/`→302 login, `/login`→200, unauth `/api/plugins`→401, bad native token→401, health `1.16.0 / auth required`. Service uid cannot write backend/main.py or master.key but can read both and write data/plugins and auth.json. Thus DB/key decryption and password change remain functional; plugin install destination under data/plugins remains writable. A destructive plugin UI operation was not performed on production in this change.
+
+Not yet closed in P3-A: public transport is still HTTP :8000; host firewall/SSH/cloud security-group changes require an operator-safe access plan and were not modified. Backup retention/cleanup not performed. A deploy process must now use root/controlled user rather than writing as ubuntu; rollback to old deployment script requires coordinated ownership decision, do not chown production back to777.
+
