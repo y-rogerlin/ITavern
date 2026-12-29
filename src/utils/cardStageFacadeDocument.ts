@@ -1608,7 +1608,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var currentCharacterId = snapshotCharacterName ? '0' : undefined;
   var popupStyleNode = null;
   // Static, script-free HTML display for DISPLAY payloads: independent allowlist sanitizer rendered into
-  // a closed shadow root owned by .popup-content. Text/CONFIRM/INPUT keep the literal text path.
+  // frame-local light DOM under .popup-content with ID-scoped CSS, so authorized frame scripts can delegate.
+  // Text/CONFIRM/INPUT keep the literal text path.
   var popupHtmlRuntime = ${CARD_STAGE_POPUP_HTML_RUNTIME_SOURCE};
   function popupHtmlDiagnostics() {
     try { return popupHtmlRuntime.diagnostics(); }
@@ -1620,8 +1621,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     '.popup-body{display:flex;flex-direction:column;gap:12px;padding:16px;max-height:calc(100vh - 34px);overflow:auto;}',
     '.popup-content{white-space:pre-wrap;overflow-wrap:anywhere;max-height:42vh;overflow:auto;}',
     '.popup.popup-html{width:min(92vw,880px);max-height:85vh;}',
-    '.popup.popup-html .popup-body{max-height:calc(85vh - 2px);overflow:auto;}',
-    '.popup.popup-html .popup-content{white-space:normal;overflow-wrap:normal;max-height:none;overflow:visible;min-width:0;}',
+    '.popup.popup-html .popup-body{max-height:calc(85vh - 2px);overflow:hidden;min-height:0;}',
+    '.popup.popup-html .popup-content{white-space:normal;overflow-wrap:normal;box-sizing:border-box;width:100%;min-width:0;min-height:0;max-height:calc(85vh - 34px);overflow:auto;overscroll-behavior:contain;}',
     '.popup-input{box-sizing:border-box;display:block;width:100%;min-height:64px;resize:vertical;border:1px solid #566178;border-radius:6px;background:#111722;color:inherit;padding:8px 10px;font:inherit;}',
     '.popup-controls{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}',
     '.popup-button-ok,.popup-button-cancel,.popup-button-close{appearance:none;border:1px solid #5d6b84;border-radius:6px;background:#2a3446;color:inherit;padding:7px 14px;font:inherit;cursor:pointer;}',
@@ -1689,7 +1690,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       if (type === POPUP_TYPE.DISPLAY) {
         if (typeof content === 'string') htmlRender = popupHtmlRuntime.renderDisplay(contentNode, content, doc);
         if (htmlRender === null || typeof htmlRender !== 'object') htmlRender = { rendered: false, mode: 'text' };
-        dialog.setAttribute('data-stage-popup-render', htmlRender.rendered === true ? 'closed-shadow' : 'text');
+        dialog.setAttribute('data-stage-popup-render', htmlRender.rendered === true ? 'light-dom' : 'text');
         dialog.setAttribute('data-stage-popup-html-rendered', htmlRender.rendered === true ? 'true' : 'false');
         if (htmlRender.rendered === true) {
           dialog.classList.add('popup-html');
@@ -1922,6 +1923,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   facadeWindow = createFacadeWindow(nativeWindow, facadeDocument, memoryStorage, memorySessionStorage, blockedIDB, hostProvisions);
   var jqueryRuntime = null;
   var jqueryLoadedVersion = null;
+  var vendorJqueryContextPatched = false;
   // Dynamic classic scripts cannot close over this bootstrap scope, so the wrapper suffix reaches
   // the frame-local facade through one non-enumerable slot on its own native window.
   var FACADE_SLOT = '__itavernCardStageFacadeRuntime';
@@ -1946,6 +1948,33 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   facadeArgumentExpressions.push(r + '.jquery', r + '.jquery');
   var FACADE_PREFIX = '(function(' + facadeParameterNames.join(', ') + ', $, jQuery){';
   var FACADE_SUFFIX = "\\n}).call(" + r + ".window, " + facadeArgumentExpressions.join(', ') + ');';
+
+  // Delegated jQuery handlers match their selector through jQuery.find(selector, documentProxy, ...).
+  // Sizzle's seeded matching rejects the Proxy document even though querySelector works, so only that
+  // context boundary is mapped to the native frame document; vendor identity and source stay untouched.
+  function patchVendorJqueryDocumentContext(realJquery) {
+    if (vendorJqueryContextPatched) return true;
+    if (typeof realJquery.find !== 'function') return false;
+    var originalFind = realJquery.find;
+    var originalContains = realJquery.contains;
+    var facadeContext = facadeDocument;
+    var nativeDocument = nativeWindow.document;
+    realJquery.find = new Proxy(originalFind, {
+      apply: function (target, thisArg, args) {
+        if (args.length >= 2 && args[1] === facadeContext) args[1] = nativeDocument;
+        return Reflect.apply(target, thisArg, args);
+      }
+    });
+    if (typeof originalContains === 'function') {
+      realJquery.contains = function (container, contained) {
+        if (container === facadeContext) container = nativeDocument;
+        if (contained === facadeContext) contained = nativeDocument;
+        return originalContains.call(this, container, contained);
+      };
+    }
+    vendorJqueryContextPatched = true;
+    return true;
+  }
 
   // Runs the pinned bundle once on the frame's native window before any wrapped card script.
   // jQuery only sees frame-local globals; card scripts receive the same real function as $/jQuery.
@@ -1973,7 +2002,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       if (node && node.parentNode) node.parentNode.removeChild(node);
     }
     var candidate = nativeWindow.jQuery;
-    if (failure === null && typeof candidate === 'function' && candidate.fn && candidate.fn.jquery === JQUERY_VERSION) {
+    if (failure === null && typeof candidate === 'function' && candidate.fn && candidate.fn.jquery === JQUERY_VERSION
+      && patchVendorJqueryDocumentContext(candidate)) {
       jqueryRuntime = candidate;
       jqueryLoadedVersion = candidate.fn.jquery;
       return true;

@@ -93,6 +93,7 @@ const POPUP_SHAPES = new Set(['valid-json-object', 'valid-json-array', 'invalid-
 const POPUP_START_KEYS = ['objectBrace', 'arrayBracket', 'angleBracket', 'htmlLike', 'codeFence', 'heading', 'tablePipe', 'blockquote', 'asciiLetter'];
 const POPUP_KEY_NAME_LIMIT = 64;
 const POPUP_RAW_STAT_KEYS = ['sourceChars', 'scriptTags', 'scriptsExternal', 'scriptsInline', 'scriptInlineChars', 'buttonTags', 'inputTags', 'selectTags', 'textareaTags', 'formTags', 'anchorTags', 'anchorsWithHref', 'anchorsExternal', 'anchorsFragment', 'anchorsOtherHref', 'svgTags', 'imgTags', 'imagesRemote', 'imagesData', 'imagesOtherSrc', 'eventHandlerAttrs', 'styleTags', 'inlineStyleAttrs', 'cssRules', 'cssRuleParseFailures'];
+const VARIABLE_HELPER_NAME_RE = /(?:^|\.)(?:getVariables|replaceVariables|updateVariablesWith|insertOrAssignVariables|deleteVariable)$/;
 // Synthetic, argument-free lifecycle notifications after synchronous execution has acknowledged.
 // These are diagnostics only: they carry no model output, chat data or message content.
 const HOST_LIFECYCLE_SCHEDULE = [
@@ -390,7 +391,7 @@ function sanitizePopupHtmlDiagnostics(raw) {
   const textFallbacks = telemetryCount(raw.textFallbacks); const renderErrors = telemetryCount(raw.renderErrors);
   if ([attempts, htmlRendered, textFallbacks, renderErrors].includes(null)) return null;
   if (htmlRendered + textFallbacks > attempts || renderErrors > textFallbacks) return null;
-  if (raw.mode !== 'none' && raw.mode !== 'closed-shadow' && raw.mode !== 'text') return null;
+  if (raw.mode !== 'none' && raw.mode !== 'light-dom' && raw.mode !== 'closed-shadow' && raw.mode !== 'text') return null;
   let last = null;
   if (raw.last !== null && raw.last !== undefined) { last = sanitizePopupHtmlCounts(raw.last); if (last === null) return null; }
   let rawStats = null;
@@ -563,7 +564,7 @@ function sanitizeStageDescriptor(raw, withInternal) {
   const rectWidth = telemetryCount(raw.rectWidth);
   const rectHeight = telemetryCount(raw.rectHeight);
   if (textLength === null || childCount === null || rectWidth === null || rectHeight === null) return null;
-  const entry = { tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses, role, display, visibility, rendered: telemetryFlag(raw.rendered), rectWidth, rectHeight, textLength, childCount };
+  const entry = { tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses, role, display, visibility, rendered: telemetryFlag(raw.rendered), rectWidth, rectHeight, textLength, childCount, inPopupRoot: raw.inPopupRoot === true };
   if (withInternal) { entry.nodeKey = telemetryCount(raw.nodeKey); entry.inBody = telemetryFlag(raw.inBody); }
   return entry;
 }
@@ -582,6 +583,28 @@ function sanitizeEntryProbe(raw) {
     primaryExists: raw.primaryExists === true, primaryVisible: raw.primaryVisible === true,
     fallbackMatches: telemetryCount(raw.fallbackMatches) ?? 0, target: raw.found === true ? target : null,
   };
+}
+function sanitizePopupRootState(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.observed !== true) return null;
+  const rawTotals = raw.totals && typeof raw.totals === 'object' && !Array.isArray(raw.totals) ? raw.totals : {};
+  const elements = telemetryCount(rawTotals.elements); const rendered = telemetryCount(rawTotals.rendered); const textLength = telemetryCount(rawTotals.textLength);
+  if (elements === null || rendered === null || textLength === null) return null;
+  const scopeId = typeof raw.scopeId === 'string' && /^itavern-stage-popup-content-[0-9]{1,10}$/.test(raw.scopeId) ? raw.scopeId : null;
+  const controls = [];
+  for (const item of (Array.isArray(raw.controls) ? raw.controls : []).slice(0, 64)) {
+    const ref = sanitizeStructureNodeRef(item, false);
+    if (ref === null) continue;
+    const valueLength = telemetryCount(item.valueLength);
+    if (valueLength === null) continue;
+    controls.push({ tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses, valueLength, checked: telemetryFlag(item.checked), disabled: telemetryFlag(item.disabled), focused: telemetryFlag(item.focused) });
+  }
+  const controlsTotal = telemetryCount(raw.controlsTotal) ?? controls.length;
+  let active = null;
+  if (raw.active && typeof raw.active === 'object' && !Array.isArray(raw.active)) {
+    const ref = sanitizeStructureNodeRef(raw.active, false);
+    if (ref !== null) active = { tag: ref.tag, id: ref.id, classes: ref.classes, omittedClasses: ref.omittedClasses };
+  }
+  return { observed: true, rootPresent: raw.rootPresent === true, scopeId, inert: raw.inert === true, totals: { elements, rendered, textLength }, controls, controlsTotal, active };
 }
 function sanitizeRawStageSnapshot(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw) || raw.observed !== true) return null;
@@ -616,7 +639,7 @@ function sanitizeRawStageSnapshot(raw) {
     }
     knownSelectors[label] = { matched: telemetryCount(source.matched) ?? 0, rendered: telemetryCount(source.rendered) ?? 0, visibleEntries };
   }
-  return { totals, all, bodyChildrenTotal: telemetryCount(raw.bodyChildrenTotal) ?? bodyChildren.length, bodyChildren, knownSelectors };
+  return { totals, all, bodyChildrenTotal: telemetryCount(raw.bodyChildrenTotal) ?? bodyChildren.length, bodyChildren, knownSelectors, popupRoot: sanitizePopupRootState(raw.popupRoot) };
 }
 function buildStageView(snapshot) {
   const visibleIds = snapshot.all.filter((entry) => entry.inBody && entry.rendered && entry.id !== null);
@@ -654,6 +677,36 @@ function summarizeStageDelta(preClick, postClick) {
     removedRenderedBeforeTotal: removedRendered.length, removedRenderedBeforeOmitted: Math.max(0, removedRendered.length - 40), removedRenderedBefore: removedRendered.slice(0, 40).map(publicDescriptor),
   };
 }
+function summarizePopupRootDelta(before, after) {
+  if (!before || !after || !before.popupRoot || !after.popupRoot || before.popupRoot.observed !== true || after.popupRoot.observed !== true || before.popupRoot.rootPresent !== true || after.popupRoot.rootPresent !== true) return null;
+  const beforeEntries = before.all.filter((entry) => entry.inPopupRoot === true);
+  const afterEntries = after.all.filter((entry) => entry.inPopupRoot === true);
+  const delta = summarizeStageDelta({ all: beforeEntries, totals: before.popupRoot.totals }, { all: afterEntries, totals: after.popupRoot.totals });
+  if (delta === null) return null;
+  const pickControls = (controls) => controls.map((control) => ({ tag: control.tag, id: control.id, classes: control.classes, valueLength: control.valueLength, checked: control.checked, disabled: control.disabled, focused: control.focused }));
+  const controlsBefore = pickControls(before.popupRoot.controls);
+  const controlsAfter = pickControls(after.popupRoot.controls);
+  const controlStates = [];
+  const controlScan = Math.min(Math.max(controlsBefore.length, controlsAfter.length), 64);
+  for (let i = 0; i < controlScan; i += 1) {
+    const prior = controlsBefore[i] || null; const next = controlsAfter[i] || null;
+    if (prior === null || next === null) { controlStates.push({ index: i, prior, next }); continue; }
+    if (prior.tag !== next.tag || prior.id !== next.id || prior.valueLength !== next.valueLength || prior.checked !== next.checked || prior.disabled !== next.disabled || prior.focused !== next.focused) {
+      controlStates.push({ index: i, tag: prior.tag, id: prior.id, classes: prior.classes, valueLengthBefore: prior.valueLength, valueLengthAfter: next.valueLength, checkedBefore: prior.checked, checkedAfter: next.checked, disabledBefore: prior.disabled, disabledAfter: next.disabled, focusedBefore: prior.focused, focusedAfter: next.focused });
+    }
+  }
+  const domChanged = delta.counts.elementsDelta !== 0 || delta.counts.renderedDelta !== 0 || delta.counts.textLengthDelta !== 0
+    || delta.addedRenderedTotal > 0 || delta.newlyRenderedTotal > 0 || delta.removedRenderedBeforeTotal > 0 || controlStates.length > 0;
+  return {
+    scopeIdBefore: before.popupRoot.scopeId, scopeIdAfter: after.popupRoot.scopeId,
+    rootPresentBefore: before.popupRoot.rootPresent, rootPresentAfter: after.popupRoot.rootPresent,
+    rootInertBefore: before.popupRoot.inert, rootInertAfter: after.popupRoot.inert,
+    ...delta,
+    controlsBefore, controlsAfter, controlsTotalBefore: before.popupRoot.controlsTotal, controlsTotalAfter: after.popupRoot.controlsTotal,
+    activeBefore: before.popupRoot.active, activeAfter: after.popupRoot.active, controlStates,
+    popupRootDomChanged: domChanged, controlValueLengthChanged: controlStates.some((state) => typeof state.valueLengthBefore === 'number' && typeof state.valueLengthAfter === 'number' && state.valueLengthBefore !== state.valueLengthAfter),
+  };
+}
 /** Runs in the Playwright frame: read-only DOM inspection, with identity tracking in a symbol-keyed WeakMap. */
 function readStageSnapshotInFrame(args) {
   var KEY = Symbol.for('lin-tavern.card-stage-click-probe.v1');
@@ -664,6 +717,8 @@ function readStageSnapshotInFrame(args) {
   }
   var doc = window.document;
   var body = doc.body;
+  var popupRoot = null;
+  try { popupRoot = doc.querySelector('.popup.popup-html[data-stage-popup-render="light-dom"] .popup-content > .lts-card-root'); } catch (ignored) { popupRoot = null; }
   function token(value, pattern) { return typeof value === 'string' && value.length <= 64 && pattern.test(value) ? value : null; }
   function describe(element) {
     var tag = 'unknown';
@@ -705,7 +760,9 @@ function readStageSnapshotInFrame(args) {
     } catch (ignored) {}
     var inBody = false;
     try { inBody = !!(body && element !== body && body.contains(element)); } catch (ignored) {}
-    return { nodeKey: nodeKey, inBody: inBody, tag: tag, id: id, classes: classes, omittedClasses: omittedClasses, role: role, display: display, visibility: visibility, rendered: rendered, rectWidth: Math.min(width, 1000000000), rectHeight: Math.min(height, 1000000000), textLength: textLength, childCount: childCount };
+    var inPopupRoot = false;
+    try { inPopupRoot = !!(popupRoot && (popupRoot === element || popupRoot.contains(element))); } catch (ignored) {}
+    return { nodeKey: nodeKey, inBody: inBody, inPopupRoot: inPopupRoot, tag: tag, id: id, classes: classes, omittedClasses: omittedClasses, role: role, display: display, visibility: visibility, rendered: rendered, rectWidth: Math.min(width, 1000000000), rectHeight: Math.min(height, 1000000000), textLength: textLength, childCount: childCount };
   }
   var all = [];
   try { var nodes = doc.getElementsByTagName('*'); for (var i = 0; i < nodes.length && i < 6000; i += 1) { try { all.push(describe(nodes[i])); } catch (ignored) {} } } catch (ignored) {}
@@ -733,7 +790,33 @@ function readStageSnapshotInFrame(args) {
     } catch (ignored) {}
     knownSelectors[labels[k]] = { matched: Math.min(matched, 1000000000), rendered: Math.min(rendered, 1000000000), visibleEntries: visibleEntries };
   }
-  return { observed: true, totals: { elements: all.length, rendered: renderedTotal, textLength: textLength }, all: all, bodyChildrenTotal: Math.min(bodyChildrenTotal, 1000000000), bodyChildren: bodyChildren.slice(0, 40), knownSelectors: knownSelectors };
+  var popupRootState = null;
+  try {
+    if (popupRoot) {
+      var scopeContent = popupRoot.parentElement;
+      var rawScopeId = scopeContent && typeof scopeContent.id === 'string' && /^itavern-stage-popup-content-[0-9]{1,10}$/.test(scopeContent.id) ? scopeContent.id : null;
+      var rootElementCount = 0; var rootRenderedCount = 0;
+      for (var p = 0; p < all.length; p += 1) if (all[p].inPopupRoot) { rootElementCount += 1; if (all[p].rendered) rootRenderedCount += 1; }
+      var rootTextLength = 0;
+      try { var rootText = popupRoot.textContent; if (typeof rootText === 'string') rootTextLength = Math.min(rootText.length, 1000000000); } catch (ignored) {}
+      var rootControls = []; var controlsTotal = 0;
+      try {
+        var controlNodes = popupRoot.querySelectorAll('input,textarea,select');
+        controlsTotal = Math.min(controlNodes.length, 1000000000);
+        var controlScan = Math.min(controlNodes.length, 64);
+        for (var c = 0; c < controlScan; c += 1) {
+          var control = controlNodes[c]; var info = describe(control); var valueLength = 0;
+          try { if (typeof control.value === 'string') valueLength = Math.min(control.value.length, 1000000000); } catch (ignored) {}
+          var focused = false; try { focused = doc.activeElement === control; } catch (ignored) {}
+          rootControls.push({ tag: info.tag, id: info.id, classes: info.classes, omittedClasses: info.omittedClasses, valueLength: valueLength, checked: control.checked === true, disabled: control.disabled === true, focused: focused });
+        }
+      } catch (ignored) {}
+      var rootActive = null;
+      try { if (doc.activeElement && doc.activeElement !== doc.body) { var activeInfo = describe(doc.activeElement); rootActive = { tag: activeInfo.tag, id: activeInfo.id, classes: activeInfo.classes, omittedClasses: activeInfo.omittedClasses }; } } catch (ignored) {}
+      popupRootState = { observed: true, rootPresent: true, scopeId: rawScopeId, inert: popupRoot.inert === true, totals: { elements: rootElementCount, rendered: rootRenderedCount, textLength: rootTextLength }, controls: rootControls, controlsTotal: controlsTotal, active: rootActive };
+    }
+  } catch (ignored) { popupRootState = null; }
+  return { observed: true, totals: { elements: all.length, rendered: renderedTotal, textLength: textLength }, all: all, bodyChildrenTotal: Math.min(bodyChildrenTotal, 1000000000), bodyChildren: bodyChildren.slice(0, 40), knownSelectors: knownSelectors, popupRoot: popupRootState };
 }
 /** Runs in the Playwright frame: read-only choice of the primary menu entry or first visible container. */
 function selectStageEntryInFrame(args) {
@@ -852,15 +935,25 @@ function inspectPopupConfirmInFrame() {
     return number <= 1000000000 ? number : 0;
   }
   var renderToken = dialog.getAttribute('data-stage-popup-render');
-  var renderMode = renderToken === 'closed-shadow' || renderToken === 'text' ? renderToken : 'text';
+  var renderMode = renderToken === 'light-dom' || renderToken === 'closed-shadow' || renderToken === 'text' ? renderToken : 'text';
   var renderHost = content ? content.getBoundingClientRect() : null;
+  var renderScopeRoot = null; var renderScopeId = null; var renderShadowPresent = false;
+  try { renderScopeRoot = content ? content.querySelector(':scope > .lts-card-root') : null; } catch (ignored) { renderScopeRoot = null; }
+  try { renderScopeId = content && typeof content.id === 'string' && /^itavern-stage-popup-content-[0-9]{1,10}$/.test(content.id) ? content.id : null; } catch (ignored) { renderScopeId = null; }
+  try { renderShadowPresent = !!(content && content.shadowRoot !== null && content.shadowRoot !== undefined); } catch (ignored) { renderShadowPresent = false; }
   var render = {
     mode: renderMode,
-    htmlRendered: renderMode === 'closed-shadow' && dialog.getAttribute('data-stage-popup-html-rendered') === 'true',
+    htmlRendered: (renderMode === 'light-dom' || renderMode === 'closed-shadow') && dialog.getAttribute('data-stage-popup-html-rendered') === 'true',
+    lightDom: renderMode === 'light-dom',
     htmlClass: dialog.classList.contains('popup-html'),
     hostWidth: renderHost ? Math.max(0, Math.round(renderHost.width)) : 0,
     hostHeight: renderHost ? Math.max(0, Math.round(renderHost.height)) : 0,
-    shadowRootFromOutside: content && content.shadowRoot !== null && content.shadowRoot !== undefined ? 'open' : 'closed-or-absent',
+    scopeId: renderScopeId,
+    scopeRootPresent: renderScopeRoot !== null,
+    scopeRootInert: renderScopeRoot !== null ? renderScopeRoot.inert === true : null,
+    rootElementCount: renderScopeRoot !== null ? renderScopeRoot.querySelectorAll('*').length : 0,
+    shadowRootPresent: renderShadowPresent,
+    shadowRootFromOutside: renderShadowPresent ? 'open' : 'closed-or-absent',
     childElementCount: content ? content.childElementCount : 0,
     elements: attrCount('data-stage-popup-elements'), styles: attrCount('data-stage-popup-styles'), styleTags: attrCount('data-stage-popup-style-tags'),
     removedElements: attrCount('data-stage-popup-removed'), removedAttributes: attrCount('data-stage-popup-attrs-removed'),
@@ -1122,12 +1215,18 @@ function sanitizePopupInspection(raw) {
   const inputs = raw.inputs && typeof raw.inputs === 'object' && !Array.isArray(raw.inputs) ? raw.inputs : {};
   const rawBlocked = Array.isArray(raw.blockedCategories) ? raw.blockedCategories : [];
   const rawRender = raw.render && typeof raw.render === 'object' && !Array.isArray(raw.render) ? raw.render : null;
-  const render = rawRender === null ? { mode: 'text', htmlRendered: false, htmlClass: false, hostWidth: 0, hostHeight: 0, shadowRootFromOutside: 'closed-or-absent', childElementCount: 0, elements: 0, styles: 0, styleTags: 0, removedElements: 0, removedAttributes: 0, cssRules: 0, textChars: 0, truncated: false } : {
-    mode: rawRender.mode === 'closed-shadow' ? 'closed-shadow' : 'text',
-    htmlRendered: rawRender.htmlRendered === true && rawRender.mode === 'closed-shadow',
+  const render = rawRender === null ? { mode: 'text', htmlRendered: false, lightDom: false, htmlClass: false, hostWidth: 0, hostHeight: 0, scopeId: null, scopeRootPresent: false, scopeRootInert: null, rootElementCount: 0, shadowRootPresent: false, shadowRootFromOutside: 'closed-or-absent', childElementCount: 0, elements: 0, styles: 0, styleTags: 0, removedElements: 0, removedAttributes: 0, cssRules: 0, textChars: 0, truncated: false } : {
+    mode: rawRender.mode === 'light-dom' || rawRender.mode === 'closed-shadow' ? rawRender.mode : 'text',
+    htmlRendered: rawRender.htmlRendered === true && (rawRender.mode === 'light-dom' || rawRender.mode === 'closed-shadow'),
+    lightDom: rawRender.mode === 'light-dom' && rawRender.lightDom === true,
     htmlClass: rawRender.htmlClass === true,
     hostWidth: count(rawRender.hostWidth), hostHeight: count(rawRender.hostHeight),
-    shadowRootFromOutside: rawRender.shadowRootFromOutside === 'open' ? 'open' : 'closed-or-absent',
+    scopeId: typeof rawRender.scopeId === 'string' && /^itavern-stage-popup-content-[0-9]{1,10}$/.test(rawRender.scopeId) ? rawRender.scopeId : null,
+    scopeRootPresent: rawRender.scopeRootPresent === true,
+    scopeRootInert: typeof rawRender.scopeRootInert === 'boolean' ? rawRender.scopeRootInert : null,
+    rootElementCount: count(rawRender.rootElementCount),
+    shadowRootPresent: rawRender.shadowRootPresent === true,
+    shadowRootFromOutside: rawRender.shadowRootPresent === true ? 'open' : 'closed-or-absent',
     childElementCount: count(rawRender.childElementCount),
     elements: count(rawRender.elements), styles: count(rawRender.styles), styleTags: count(rawRender.styleTags),
     removedElements: count(rawRender.removedElements), removedAttributes: count(rawRender.removedAttributes),
@@ -1239,24 +1338,27 @@ async function inspectPopupViaCdp(cdp) {
   collectDialogs(root);
   const displayDialogs = dialogs.filter((dialog) => cdpAttribute(dialog, 'data-stage-facade-popup') === 'display');
   const selected = displayDialogs.at(-1) || null;
-  const empty = { observed: false, popupDialogs: dialogs.length, displayDialogs: displayDialogs.length, buttons: { total: 0, visible: 0, inClosedShadow: 0, visibleNonCloseInClosedShadow: 0, items: [], omittedItems: 0 }, inputs: { total: 0, input: 0, select: 0, textarea: 0, inClosedShadow: 0 }, anchors: { total: 0, inClosedShadow: 0 } };
+  const empty = { observed: false, popupDialogs: dialogs.length, displayDialogs: displayDialogs.length, lightDom: { scopeId: null, scopeRootPresent: false, scopeRootInert: null, rootElementCount: 0, shadowRootPresent: false }, buttons: { total: 0, visible: 0, inPopupRoot: 0, visibleNonCloseInPopupRoot: 0, visibleActiveAcuTab: 0, inClosedShadow: 0, items: [], omittedItems: 0 }, inputs: { total: 0, input: 0, select: 0, textarea: 0, inPopupRoot: 0, inClosedShadow: 0 }, anchors: { total: 0, inPopupRoot: 0, inClosedShadow: 0 } };
   if (selected === null) return { summary: empty, targets: [] };
   const limits = CARD_STAGE_FACADE_STRUCTURE_LIMITS;
   const rawButtons = [];
-  const inputs = { total: 0, input: 0, select: 0, textarea: 0, inClosedShadow: 0 };
-  const anchors = { total: 0, inClosedShadow: 0 };
-  function visit(node, closed) {
+  const inputs = { total: 0, input: 0, select: 0, textarea: 0, inPopupRoot: 0, inClosedShadow: 0 };
+  const anchors = { total: 0, inPopupRoot: 0, inClosedShadow: 0 };
+  function hasClass(node, token) { return String(cdpAttribute(node, 'class') || '').split(/\s+/).includes(token); }
+  function visit(node, closed, inPopupRoot) {
     if (!node || typeof node !== 'object') return;
+    let insideRoot = inPopupRoot;
     if (node.nodeType === 1) {
       const tag = String(node.localName || '').toLowerCase();
-      if (tag === 'button') rawButtons.push({ node, closed });
-      else if (tag === 'input' || tag === 'select' || tag === 'textarea') { inputs.total += 1; inputs[tag] += 1; if (closed) inputs.inClosedShadow += 1; }
-      else if (tag === 'a') { anchors.total += 1; if (closed) anchors.inClosedShadow += 1; }
+      if (hasClass(node, 'lts-card-root')) insideRoot = true;
+      if (tag === 'button') rawButtons.push({ node, closed, inPopupRoot: insideRoot });
+      else if (tag === 'input' || tag === 'select' || tag === 'textarea') { inputs.total += 1; inputs[tag] += 1; if (insideRoot) inputs.inPopupRoot += 1; if (closed) inputs.inClosedShadow += 1; }
+      else if (tag === 'a') { anchors.total += 1; if (insideRoot) anchors.inPopupRoot += 1; if (closed) anchors.inClosedShadow += 1; }
     }
-    for (const child of Array.isArray(node.children) ? node.children : []) visit(child, closed);
-    for (const shadow of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) visit(shadow, closed || shadow.shadowRootType === 'closed');
+    for (const child of Array.isArray(node.children) ? node.children : []) visit(child, closed, insideRoot);
+    for (const shadow of Array.isArray(node.shadowRoots) ? node.shadowRoots : []) visit(shadow, closed || shadow.shadowRootType === 'closed', insideRoot);
   }
-  visit(selected, false);
+  visit(selected, false, false);
   const items = [];
   const targets = [];
   for (const entry of rawButtons) {
@@ -1288,21 +1390,33 @@ async function inspectPopupViaCdp(cdp) {
     } catch { /* invisible, disconnected or unpainted */ }
     const isFacadeClose = rawClasses.includes('popup-button-close');
     const disabled = cdpAttribute(node, 'disabled') !== null || cdpAttribute(node, 'aria-disabled') === 'true';
-    const descriptor = { id, classes, omittedClasses: Math.min(1000000000, omittedClasses), textLength: cdpTextLength(node), inClosedShadow: entry.closed, visible, rectWidth, rectHeight, disabled, isFacadeClose };
+    const isAcuActiveTab = rawClasses.includes('acu-tab-button') && rawClasses.includes('active');
+    const descriptor = { id, classes, omittedClasses: Math.min(1000000000, omittedClasses), textLength: cdpTextLength(node), inClosedShadow: entry.closed, inPopupRoot: entry.inPopupRoot, isAcuActiveTab, visible, rectWidth, rectHeight, disabled, isFacadeClose };
     targets.push({ backendNodeId: node.backendNodeId, descriptor, localX, localY });
     if (items.length < 32) items.push(descriptor);
   }
   const buttonItems = items;
+  const contentNode = Array.isArray(selected.children) ? selected.children.find((child) => hasClass(child, 'popup-content')) : null;
+  const scopeRootNode = contentNode && Array.isArray(contentNode.children) ? contentNode.children.find((child) => hasClass(child, 'lts-card-root')) : null;
+  const rawScopeId = contentNode ? cdpAttribute(contentNode, 'id') : null;
   const summary = {
     observed: true, popupDialogs: dialogs.length, displayDialogs: displayDialogs.length,
+    lightDom: {
+      scopeId: typeof rawScopeId === 'string' && /^itavern-stage-popup-content-[0-9]{1,10}$/.test(rawScopeId) ? rawScopeId : null,
+      scopeRootPresent: !!scopeRootNode, scopeRootInert: scopeRootNode ? cdpAttribute(scopeRootNode, 'inert') !== null : null,
+      rootElementCount: scopeRootNode && Array.isArray(scopeRootNode.children) ? scopeRootNode.children.filter((child) => child.nodeType === 1).length : 0,
+      shadowRootPresent: Array.isArray(contentNode?.shadowRoots) && contentNode.shadowRoots.length > 0,
+    },
     buttons: {
       total: rawButtons.length, visible: targets.filter((entry) => entry.descriptor.visible).length,
+      inPopupRoot: targets.filter((entry) => entry.descriptor.inPopupRoot).length,
+      visibleNonCloseInPopupRoot: targets.filter((entry) => entry.descriptor.visible && entry.descriptor.inPopupRoot && !entry.descriptor.isFacadeClose).length,
+      visibleActiveAcuTab: targets.filter((entry) => entry.descriptor.visible && entry.descriptor.inPopupRoot && entry.descriptor.isAcuActiveTab && !entry.descriptor.isFacadeClose).length,
       inClosedShadow: targets.filter((entry) => entry.descriptor.inClosedShadow).length,
-      visibleNonCloseInClosedShadow: targets.filter((entry) => entry.descriptor.visible && entry.descriptor.inClosedShadow && !entry.descriptor.isFacadeClose).length,
       items: buttonItems, omittedItems: Math.max(0, rawButtons.length - buttonItems.length),
     },
-    inputs: { ...inputs, total: Math.min(1000000000, inputs.total), input: Math.min(1000000000, inputs.input), select: Math.min(1000000000, inputs.select), textarea: Math.min(1000000000, inputs.textarea), inClosedShadow: Math.min(1000000000, inputs.inClosedShadow) },
-    anchors: { total: Math.min(1000000000, anchors.total), inClosedShadow: Math.min(1000000000, anchors.inClosedShadow) },
+    inputs: { ...inputs, total: Math.min(1000000000, inputs.total), input: Math.min(1000000000, inputs.input), select: Math.min(1000000000, inputs.select), textarea: Math.min(1000000000, inputs.textarea), inPopupRoot: Math.min(1000000000, inputs.inPopupRoot), inClosedShadow: Math.min(1000000000, inputs.inClosedShadow) },
+    anchors: { total: Math.min(1000000000, anchors.total), inPopupRoot: Math.min(1000000000, anchors.inPopupRoot), inClosedShadow: Math.min(1000000000, anchors.inClosedShadow) },
   };
   return { summary, targets };
 }
@@ -1322,18 +1436,21 @@ async function waitForPopupTelemetryBaseline(page, targetMessages, maxWaitMs) {
   return { messages, waitedMs: Date.now() - started };
 }
 /**
- * HTML DISPLAY only: inspect the closed shadow through a frame-scoped CDP session, then send one
- * real pointer click at the center of the first visible non-close <button> inside it. Never clicks
- * anchors, inputs, form controls, outer facade buttons or the close control. No popup text leaves.
+ * HTML DISPLAY only: inspect live light DOM through a frame-scoped CDP session, then send one real
+ * pointer click at the active ACU tab button or, failing that, the first visible non-close content
+ * button inside the scoped card root. Never clicks anchors, inputs, form controls, outer facade
+ * buttons or the close control. Only structural tokens, counts and lengths survive.
  */
 async function runDisplayPopupButtonAction(page, frame) {
   const evidence = {
     enabled: true, attempted: false, succeeded: false, trustedPointer: false, reason: null,
-    method: 'frame-scoped Chromium CDP DOM.getDocument(pierce:true) + Playwright page.mouse.click at pierced button quad center',
-    policy: 'visible HTML DISPLAY only: inspect closed shadow structure; click at most one visible non-close content <button>; never click links, inputs, forms, outer facade controls or close button; safe id/class tokens, character counts, booleans and dimensions only, never popup text',
+    method: 'frame-scoped Chromium CDP DOM.getDocument(pierce:true) + Playwright page.mouse.click at popup content button quad center',
+    policy: 'visible HTML DISPLAY only: inspect frame-light-DOM structure; prefer one visible non-close .acu-tab-button.active inside .lts-card-root, otherwise the first visible non-close content <button> inside it; never click links, inputs, forms, outer facade controls or close button; safe id/class tokens, character counts, booleans and dimensions only, never popup text',
+    selection: null, selectionAtClick: null,
     locatorCounts: null, locatorCountErrors: 0, structureBefore: null, target: null, click: null,
     telemetryBaseline: null, telemetryMessagesBeforeClick: null,
     observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
+    popupRootBefore: null, popupRootAfter: null, popupRootDelta: null, handlerObservedDomChange: null,
     postClickSamples: [], domDeltaSinceButtonClick: null, domTotalsAtEnd: null, dialogStillOpen: null,
     structureAfter: null, structureChanged: null,
   };
@@ -1341,22 +1458,32 @@ async function runDisplayPopupButtonAction(page, frame) {
   try {
     const frameLocator = page.frameLocator(CLICK_FRAME_SELECTOR);
     const locatorCounts = {};
-    for (const [name, selector] of [['dialogButtons', 'dialog button'], ['dialogInputs', 'dialog input'], ['dialogSelects', 'dialog select'], ['dialogTextareas', 'dialog textarea']]) {
+    for (const [name, selector] of [['dialogButtons', 'dialog button'], ['dialogInputs', 'dialog input'], ['dialogSelects', 'dialog select'], ['dialogTextareas', 'dialog textarea'], ['activeAcuTabs', '.lts-card-root .acu-tab-button.active']]) {
       try { locatorCounts[name] = telemetryCount(await frameLocator.locator(selector).count()); } catch { locatorCounts[name] = null; evidence.locatorCountErrors += 1; }
     }
     evidence.locatorCounts = locatorCounts;
+    const eligible = (entry) => entry.descriptor.visible && entry.descriptor.inPopupRoot && !entry.descriptor.isFacadeClose;
+    const pickCandidate = (inspection) => {
+      let index = inspection.targets.findIndex((entry) => eligible(entry) && entry.descriptor.isAcuActiveTab);
+      if (index >= 0) return { index, strategy: 'preferred-active-acu-tab-button' };
+      index = inspection.targets.findIndex(eligible);
+      return index >= 0 ? { index, strategy: 'first-visible-content-button' } : null;
+    };
     cdp = await page.context().newCDPSession(frame);
     const before = await inspectPopupViaCdp(cdp);
     evidence.structureBefore = before.summary;
-    const candidateIndex = before.targets.findIndex((entry) => entry.descriptor.visible && entry.descriptor.inClosedShadow && !entry.descriptor.isFacadeClose);
-    if (candidateIndex < 0) { evidence.reason = 'no-visible-non-close-button-inside-rendered-popup'; return { evidence, cdp, clickedAtEpochMs: null }; }
-    evidence.target = before.targets[candidateIndex].descriptor;
+    const picked = pickCandidate(before);
+    if (picked === null) { evidence.reason = 'no-visible-non-close-content-button-in-light-dom-root'; return { evidence, cdp, clickedAtEpochMs: null }; }
+    evidence.selection = picked.strategy;
+    evidence.target = before.targets[picked.index].descriptor;
     const baseline = await waitForPopupTelemetryBaseline(page, 2, 1000);
     evidence.telemetryBaseline = { targetMessages: 2, observedMessages: baseline.messages, waitedMs: baseline.waitedMs };
     evidence.telemetryMessagesBeforeClick = baseline.messages;
     const atClick = await inspectPopupViaCdp(cdp);
-    const candidate = atClick.targets[candidateIndex] || null;
-    if (candidate === null || !candidate.descriptor.visible || !candidate.descriptor.inClosedShadow || candidate.descriptor.isFacadeClose) { evidence.reason = 'target-not-visible-before-click'; return { evidence, cdp, clickedAtEpochMs: null }; }
+    const pickedAtClick = pickCandidate(atClick);
+    const candidate = pickedAtClick === null ? null : atClick.targets[pickedAtClick.index] || null;
+    if (candidate === null || !eligible(candidate)) { evidence.reason = 'target-not-visible-before-click'; return { evidence, cdp, clickedAtEpochMs: null }; }
+    evidence.selectionAtClick = pickedAtClick.strategy;
     evidence.target = candidate.descriptor;
     const frameBox = await page.locator(CLICK_FRAME_SELECTOR).boundingBox();
     if (!frameBox || !Number.isFinite(frameBox.x) || !Number.isFinite(frameBox.y) || candidate.localX === null || candidate.localY === null) { evidence.reason = 'click-geometry-unavailable'; return { evidence, cdp, clickedAtEpochMs: null }; }
@@ -1376,7 +1503,7 @@ async function runDisplayPopupButtonAction(page, frame) {
       return { evidence, cdp, clickedAtEpochMs: null };
     }
   } catch (error) {
-    evidence.reason = 'closed-shadow-inspection-failed';
+    evidence.reason = 'light-dom-popup-inspection-failed';
     evidence.error = sanitizeClickError(error);
     if (cdp) { try { await cdp.detach(); } catch { /* ignore */ } }
     return { evidence, cdp: null, clickedAtEpochMs: null };
@@ -1392,12 +1519,12 @@ async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs)
   let before = null;
   try { before = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { before = null; }
   if (before === null || before.observed !== true || before.rendered !== true || before.facadeType !== 'display' || before.unmanagedVisible > 0) return null;
-  const htmlMode = before.render.htmlRendered === true && before.render.mode === 'closed-shadow';
+  const htmlMode = before.render.htmlRendered === true && before.render.mode === 'light-dom';
   const evidence = {
     enabled: true, attempted: false, maxPresses: htmlMode ? 0 : 1, key: 'Escape', trustedKeyboard: htmlMode ? false : true,
     inputRoute: htmlMode ? 'none: HTML-rendered dialog skips Escape; separate content-button trial below' : 'Playwright frame.locator("body").press("Escape")',
     mode: htmlMode ? 'html-rendered-button-trial' : 'text-escape-trial', htmlRendered: htmlMode, skipped: htmlMode, skipReason: htmlMode ? 'html-rendered-static-no-auto-escape' : null,
-    policy: htmlMode ? 'DISPLAY sanitized HTML in a closed shadow root: no Escape, no native dialog. One trusted pointer click is attempted only on a visible non-close content button pierced via CDP; no links, inputs, forms, outer controls or close button are clicked. Text is never returned or logged.' : 'DISPLAY plain text only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
+    policy: htmlMode ? 'DISPLAY sanitized HTML in frame-local light DOM under a unique scoped root: no Escape, no native dialog. One trusted pointer click is attempted only on a visible non-close content button inside .lts-card-root (prefer .acu-tab-button.active); no links, inputs, forms, outer controls or close button are clicked. Only root structure, lengths and value lengths are reported; text is never returned or logged.' : 'DISPLAY plain text only: aggregate classification, then at most one trusted Escape. No pointer clicks, confirmation, code execution or Escape retry.',
     before, classification: null, classificationError: null, press: null, observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS,
     samples: [], dialogGone: null, finalDeltaSincePopupOpen: null, finalDeltaSincePreClick: null, finalView: null, buttonTrial: null,
   };
@@ -1431,7 +1558,7 @@ async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs)
     try { popup = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { popup = null; }
     let post = null;
     try { post = sanitizeRawStageSnapshot(await frame.evaluate(readStageSnapshotInFrame, { knownSelectors: CLICK_KNOWN_SELECTORS })); } catch { post = null; }
-    const sample = { requestedOffsetMs: offset, actualOffsetMs: Date.now() - pressStartedEpochMs, popup, observed: post !== null };
+    const sample = { requestedOffsetMs: offset, actualOffsetMs: Date.now() - pressStartedEpochMs, popup, observed: post !== null, popupRoot: post?.popupRoot ?? null };
     if (post !== null) { sample.totals = post.totals; finalSnapshot = post; }
     evidence.samples.push(sample);
   }
@@ -1453,11 +1580,15 @@ async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs)
       popupObserved: sample.popup?.observed ?? null, popupOpen: sample.popup?.observed === true ? sample.popup.open : null, popupRendered: sample.popup?.observed === true ? sample.popup.rendered : null,
       popupRectWidth: sample.popup?.observed === true ? sample.popup.rectWidth : null, popupRectHeight: sample.popup?.observed === true ? sample.popup.rectHeight : null,
       contentLength: sample.popup?.observed === true ? sample.popup.contentLength : null, contentChildElements: sample.popup?.observed === true ? sample.popup.contentChildElements : null,
+      popupRoot: sample.popupRoot === null ? null : { scopeId: sample.popupRoot.scopeId, rootPresent: sample.popupRoot.rootPresent, inert: sample.popupRoot.inert, totals: sample.popupRoot.totals, controlsTotal: sample.popupRoot.controlsTotal, controls: sample.popupRoot.controls, active: sample.popupRoot.active },
     }));
     trial.domDeltaSinceButtonClick = preEscape === null || finalSnapshot === null ? null : summarizeStageDelta(preEscape, finalSnapshot);
     trial.domTotalsAtEnd = last?.totals ?? null;
     trial.dialogStillOpen = evidence.htmlDialogStayedOpen;
     trial.observedForMs = evidence.observedAfterPressMs;
+    trial.popupRootBefore = preEscape?.popupRoot ?? null;
+    trial.popupRootAfter = finalSnapshot?.popupRoot ?? null;
+    trial.popupRootDelta = summarizePopupRootDelta(preEscape, finalSnapshot);
     if (buttonRuntime.cdp) {
       try {
         const after = await inspectPopupViaCdp(buttonRuntime.cdp);
@@ -1468,6 +1599,22 @@ async function runDisplayPopupEscapeTrial(page, frame, preClick, clickedEpochMs)
       }
       try { await buttonRuntime.cdp.detach(); } catch { /* already detached */ }
     }
+    const rootChanged = trial.popupRootDelta?.popupRootDomChanged === true;
+    const structureChanged = trial.structureChanged === true;
+    trial.handlerObservedDomChange = rootChanged || structureChanged;
+    trial.handlerEvidence = {
+      rootDeltaCaptured: trial.popupRootDelta !== null,
+      rootElementsDelta: trial.popupRootDelta?.counts?.elementsDelta ?? null,
+      rootRenderedDelta: trial.popupRootDelta?.counts?.renderedDelta ?? null,
+      rootTextLengthDelta: trial.popupRootDelta?.counts?.textLengthDelta ?? null,
+      rootAddedVisibleNodes: trial.popupRootDelta?.addedRenderedTotal ?? null,
+      rootNewlyVisibleNodes: trial.popupRootDelta?.newlyRenderedTotal ?? null,
+      rootRemovedVisibleNodes: trial.popupRootDelta?.removedRenderedBeforeTotal ?? null,
+      controlStateChanged: trial.popupRootDelta ? trial.popupRootDelta.controlStates.length > 0 : null,
+      controlValueLengthChanged: trial.popupRootDelta?.controlValueLengthChanged ?? null,
+      cdpStructureChanged: trial.structureChanged,
+      cdpDialogStillOpen: trial.dialogStillOpen,
+    };
   }
   return evidence;
 }
@@ -1762,7 +1909,7 @@ const report = {
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
   config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)', 'frame-local SillyTavern popup modal with frozen POPUP_TYPE/POPUP_RESULT, callGenericPopup and string this_chid (no native alert/confirm, no host writes)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
-  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, displayPopupEscapeTrial: { enabled: true, key: 'Escape', input: 'plain-text DISPLAY only: single trusted Playwright keyboard press on the frame body; HTML-rendered DISPLAY: no Escape', observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS, policy: 'visible facade DISPLAY only; static HTML dialogs get renderer rawStats/kept counts, host dimensions and a closed-shadow mode flag, never text; plain-text dialogs get aggregate counts, booleans and allowlisted JSON key names only; no Escape retry; facade telemetry is emitted on a fixed schedule and only approximate relative to interactions' }, popupContentButtonTrial: { enabled: true, target: 'visible facade HTML DISPLAY only: first visible non-close content <button> pierced inside the closed shadow', input: 'one trusted Playwright page.mouse.click at the CDP-pierced button quad center', policy: 'never click links, inputs, forms, outer facade controls or close button; inspect safe id/class tokens, character counts, booleans and dimensions only; never popup text, attributes values, scripts or headers; no retry; observe 2.5s' }, telemetrySource: 'existing final facade sample at ~3000ms after execution, with the button trial waiting for a pre-click telemetry baseline message, plus independent read-only DOM snapshots after click' },
+  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, displayPopupEscapeTrial: { enabled: true, key: 'Escape', input: 'plain-text DISPLAY only: single trusted Playwright keyboard press on the frame body; HTML-rendered DISPLAY: no Escape', observeMs: ESCAPE_OBSERVE_MS, sampleOffsetsMs: ESCAPE_SAMPLE_OFFSETS_MS, policy: 'visible facade DISPLAY only; static HTML dialogs get renderer rawStats/kept counts, host dimensions, scoped light-DOM root fields and popup-root DOM/text/value-length deltas, never text; plain-text dialogs get aggregate counts, booleans and allowlisted JSON key names only; no Escape retry; facade telemetry is emitted on a fixed schedule and only approximate relative to interactions' }, popupContentButtonTrial: { enabled: true, target: 'visible facade HTML DISPLAY only: visible non-close content <button> inside .lts-card-root, preferring .acu-tab-button.active', input: 'one trusted Playwright page.mouse.click at the CDP-pierced light-DOM button quad center', policy: 'never click links, inputs, forms, outer facade controls or close button; inspect safe id/class tokens, character counts, value lengths, booleans and dimensions only; never popup text, attributes values, scripts or headers; no retry; observe 2.5s' }, telemetrySource: 'existing final facade sample at ~3000ms after execution, with the button trial waiting for a pre-click telemetry baseline message, plus independent read-only DOM snapshots after click' },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   snapshotLorebook: null,
@@ -2052,6 +2199,8 @@ async function main() {
         removals: latestTelemetry.hostFacade.events.removals - baselineTelemetry.hostFacade.events.removals,
         activeListenersDelta: latestTelemetry.hostFacade.events.activeListeners - baselineTelemetry.hostFacade.events.activeListeners,
       } : null;
+      const finalHelperCalls = latestTelemetry?.hostFacade?.apiCalls.calls || [];
+      const watchedFinal = finalHelperCalls.filter((call) => VARIABLE_HELPER_NAME_RE.test(call.name)).map((call) => ({ name: call.name, count: call.count, succeeded: call.succeeded, rejected: call.rejected, threw: call.threw }));
       buttonTrial.telemetryAfterClick = {
         source: 'existing facade telemetry only: fixed samples at nominal 100/500/1500/3000ms after script finish. Button trial read telemetryCount immediately before click and waited for >=2 messages when needed; counters at last pre-click sequence are subtracted from the final sample.',
         buttonClickAfterMenuClickMs: buttonAfterMenuClickMs,
@@ -2067,6 +2216,9 @@ async function main() {
           eventEmits: sample.hostFacade?.events.emits ?? null, domElements: sample.dom.elementCount, domMutations: sample.dom.mutations,
         })),
         helperCallsSinceButtonClick: buttonHelperDelta,
+        watchedVariableHelperCallsSinceButtonClick: buttonHelperDelta ? buttonHelperDelta.calls.filter((call) => VARIABLE_HELPER_NAME_RE.test(call.name)) : [],
+        watchedVariableHelperCallsFinal: watchedFinal,
+        rejectedOrThrewHelperNamesSinceButtonClick: buttonHelperDelta ? buttonHelperDelta.calls.filter((call) => call.rejected > 0 || call.threw > 0).map((call) => ({ name: call.name, rejected: call.rejected, threw: call.threw })) : [],
         errorsSinceButtonClick: errorDelta,
         finalWindowErrors: latestTelemetry?.errors.windowErrors ?? null,
         finalUnhandledRejections: latestTelemetry?.errors.unhandledRejections ?? null,
@@ -2118,6 +2270,7 @@ async function main() {
   report.gates.popupContentButtonAttempted = clickEvidence?.displayPopupEscape?.buttonTrial?.attempted === true;
   report.gates.popupContentButtonSucceeded = clickEvidence?.displayPopupEscape?.buttonTrial?.succeeded === true;
   report.gates.popupContentButtonStayedOpen = clickEvidence?.displayPopupEscape?.buttonTrial?.dialogStillOpen === true;
+  report.gates.popupContentHandlerObservedDomChange = clickEvidence?.displayPopupEscape?.buttonTrial?.handlerObservedDomChange === true;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
@@ -2236,17 +2389,22 @@ async function main() {
       const bt = esc.buttonTrial;
       if (bt) {
         console.log('        popup content-button trial: attempted=' + bt.attempted + ' succeeded=' + bt.succeeded + ' trustedPointer=' + bt.trustedPointer + ' reason=' + (bt.reason || 'none') + ' method=' + bt.method);
-        console.log('          locatorCounts=' + JSON.stringify(bt.locatorCounts) + ' errors=' + bt.locatorCountErrors + ' (Playwright CSS does not enter closed shadow)');
+        console.log('          locatorCounts=' + JSON.stringify(bt.locatorCounts) + ' errors=' + bt.locatorCountErrors + ' (light-DOM controls are reachable without shadow piercing)');
+        console.log('          selection=' + bt.selection + ' selectionAtClick=' + bt.selectionAtClick);
         console.log('          structureBefore=' + JSON.stringify(bt.structureBefore));
         console.log('          target=' + JSON.stringify(bt.target) + ' clickGeometry=' + JSON.stringify(bt.clickGeometry || null) + ' click=' + JSON.stringify(bt.click));
         console.log('          structureAfter=' + JSON.stringify(bt.structureAfter) + ' structureChanged=' + bt.structureChanged + ' dialogStillOpen=' + bt.dialogStillOpen + ' observedForMs=' + bt.observedForMs);
+        console.log('          popupRootHandler: handlerObservedDomChange=' + bt.handlerObservedDomChange + ' evidence=' + JSON.stringify(bt.handlerEvidence || null));
+        console.log('          popupRootDelta=' + (bt.popupRootDelta ? JSON.stringify({ counts: bt.popupRootDelta.counts, addedRendered: bt.popupRootDelta.addedRenderedTotal, addedRenderedNodes: bt.popupRootDelta.addedRendered, newlyRendered: bt.popupRootDelta.newlyRenderedTotal, newlyRenderedNodes: bt.popupRootDelta.newlyRendered, removedRendered: bt.popupRootDelta.removedRenderedBeforeTotal, controlsBefore: bt.popupRootDelta.controlsBefore, controlsAfter: bt.popupRootDelta.controlsAfter, controlStates: bt.popupRootDelta.controlStates, activeBefore: bt.popupRootDelta.activeBefore, activeAfter: bt.popupRootDelta.activeAfter }) : 'null'));
         console.log('          domDeltaSinceButtonClick=' + (bt.domDeltaSinceButtonClick ? JSON.stringify({ counts: bt.domDeltaSinceButtonClick.counts, addedRendered: bt.domDeltaSinceButtonClick.addedRenderedTotal, newlyRendered: bt.domDeltaSinceButtonClick.newlyRenderedTotal, removedRendered: bt.domDeltaSinceButtonClick.removedRenderedBeforeTotal }) : 'null'));
         console.log('          telemetryBaseline=' + JSON.stringify(bt.telemetryBaseline) + ' browserRequests=' + JSON.stringify(bt.browserRequests));
         const btm = bt.telemetryAfterClick;
         if (btm) {
           console.log('          popup-button telemetry: baselineSequence=' + btm.baselineSequence + ' postButtonSequences=' + JSON.stringify(btm.postButtonSequences) + ' postClickObserved=' + btm.postClickObserved + ' approxMs=' + JSON.stringify(btm.timeline.map((sample) => sample.approxMsRelativeToButtonClick)));
           console.log('            helperCallsSinceButtonClick=' + JSON.stringify(btm.helperCallsSinceButtonClick));
-          console.log('            errorsSinceButtonClick=' + JSON.stringify(btm.errorsSinceButtonClick) + ' finalWindowErrors=' + btm.finalWindowErrors + ' finalUnhandledRejections=' + btm.finalUnhandledRejections + ' eventDelta=' + JSON.stringify(btm.facadeEventsSinceButtonClick));
+          console.log('            watchedVariableHelperCallsSinceButtonClick=' + JSON.stringify(btm.watchedVariableHelperCallsSinceButtonClick) + ' final=' + JSON.stringify(btm.watchedVariableHelperCallsFinal));
+          console.log('            rejectedOrThrewHelperNamesSinceButtonClick=' + JSON.stringify(btm.rejectedOrThrewHelperNamesSinceButtonClick));
+          console.log('            errorsSinceButtonClick=' + JSON.stringify(btm.errorsSinceButtonClick) + ' finalWindowErrors=' + btm.finalWindowErrors + ' finalUnhandledRejections=' + btm.finalUnhandledRejections + ' finalErrorEntries=' + JSON.stringify(btm.finalErrorEntries) + ' eventDelta=' + JSON.stringify(btm.facadeEventsSinceButtonClick));
         }
       }
     }

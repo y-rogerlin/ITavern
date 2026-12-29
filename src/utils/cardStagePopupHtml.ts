@@ -6,7 +6,8 @@
  * reference module-scope values. It mirrors the policy of src/utils/safeCardHtml.ts and
  * src/utils/safeCardCss.ts without sharing their implementation: allowlisted structural tags and
  * attributes only, data: raster images only, no links, no event handlers, no active content, and a
- * strict CSS allowlist rendered in a closed shadow root with a style baseline and boundary guard.
+ * strict CSS allowlist rendered into frame-local light DOM inside a uniquely scoped container. All
+ * author selectors are prefixed with that container/root so card CSS cannot reach the frame skeleton.
  */
 
 export interface CardStagePopupHtmlCounts {
@@ -56,14 +57,14 @@ export interface CardStagePopupHtmlDiagnostics {
   htmlRendered: number;
   textFallbacks: number;
   renderErrors: number;
-  mode: 'none' | 'closed-shadow' | 'text';
+  mode: 'none' | 'light-dom' | 'text';
   last: CardStagePopupHtmlCounts | null;
   rawStats: CardStagePopupHtmlRawStats | null;
 }
 
 export interface CardStagePopupHtmlRenderResult {
   rendered: boolean;
-  mode: 'closed-shadow' | 'text';
+  mode: 'light-dom' | 'text';
   counts?: CardStagePopupHtmlCounts;
   rawStats?: CardStagePopupHtmlRawStats;
 }
@@ -75,11 +76,12 @@ export interface CardStagePopupHtmlRuntimeApi {
 
 /** Shared with synthetic tests so assertions use the sanctioned tag/attribute policy. */
 export const CARD_STAGE_POPUP_HTML_ROOT_CLASS = 'lts-card-root';
-export const CARD_STAGE_POPUP_HTML_MODE = 'closed-shadow';
+export const CARD_STAGE_POPUP_HTML_MODE = 'light-dom';
+export const CARD_STAGE_POPUP_HTML_ROOT_ID_PREFIX = 'itavern-stage-popup-content-';
 
 export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
   type A = any;
-  var html = { attempts: 0, htmlRendered: 0, textFallbacks: 0, renderErrors: 0, mode: 'none' as 'none' | 'closed-shadow' | 'text', last: null as CardStagePopupHtmlCounts | null, rawStats: null as CardStagePopupHtmlRawStats | null };
+  var html = { attempts: 0, htmlRendered: 0, textFallbacks: 0, renderErrors: 0, mode: 'none' as 'none' | 'light-dom' | 'text', last: null as CardStagePopupHtmlCounts | null, rawStats: null as CardStagePopupHtmlRawStats | null };
 
   function count(value: A): number {
     var number = Number(value);
@@ -98,13 +100,13 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
   // ---------------------------------------------------------------------------------------------
   // CSS allowlist sanitizer (policy-aligned port of safeCardCss.ts)
   // ---------------------------------------------------------------------------------------------
-  var CSS_ROOT_SELECTOR = ':where(.lts-card-root)';
+  var POPUP_ROOT_ID_PREFIX = 'itavern-stage-popup-content-';
+  var POPUP_ROOT_CLASS = 'lts-card-root';
   var CSS_ROOT_PREFIX_RE = /^(?::root|html|body)(?![A-Za-z0-9_-])(?:\s+(?::root|html|body)(?![A-Za-z0-9_-]))*/i;
   var CSS_HOST_PSEUDOS = setOf('host host-context slotted has-slotted');
   var CSS_POSITION_VALUES = setOf('static relative absolute');
   var CSS_NUMBER_RE = /[+-]?(?:\d*\.\d+|\d+\.?\d*)(?:[eE][+-]?\d+)?/y;
   var CSS_CUSTOM_PROPERTY_RE = /^--[A-Za-z0-9_-]{1,64}$/;
-  var CSS_KEYFRAMES_NAME_RE = /^-?[A-Za-z_][A-Za-z0-9_-]{0,63}$/;
   var CSS_MEDIA_CHARS_RE = /^[A-Za-z0-9_\-.,:%()\s/+<>=!]+$/;
   var CSS_MEDIA_BLOCKED_RE = /\b(?:url|expression|import|javascript|vbscript|behavior|binding)\b/i;
   var CSS_DANGEROUS_NAMES = setOf('url src image image-set -webkit-image-set cross-fade -webkit-cross-fade element -moz-element paint -webkit-canvas -webkit-named-image -moz-image-rect expression javascript vbscript behavior -moz-binding -ms-behavior binding import -webkit-format attr');
@@ -126,7 +128,7 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
     'table-layout caption-side empty-cells columns column-count column-width column-rule column-rule-color column-rule-style column-rule-width column-span column-fill break-inside break-before break-after page-break-inside page-break-before page-break-after orphans widows content quotes counter-reset counter-increment counter-set cursor pointer-events touch-action user-select -webkit-user-select scrollbar-color scrollbar-width scroll-behavior scroll-margin scroll-margin-top scroll-padding scroll-padding-top scroll-snap-align scroll-snap-type scroll-snap-stop resize all will-change',
     '-webkit-box-flex -webkit-box-pack -webkit-box-align -webkit-box-ordinal-group -webkit-align-items -webkit-align-content -webkit-align-self -webkit-justify-content -webkit-flex -webkit-flex-grow -webkit-flex-shrink -webkit-flex-basis -webkit-flex-direction -webkit-flex-wrap -webkit-flex-flow -webkit-order'
   ].join(' '));
-  var CSS_MAX = { cssChars: 128 * 1024, inlineChars: 8 * 1024, valueChars: 2048, selectorChars: 1024, selectorsPerRule: 64, rules: 2000, keyframes: 64, nesting: 8, mediaChars: 400, functionDepth: 32, bracketDepth: 16 };
+  var CSS_MAX = { cssChars: 128 * 1024, inlineChars: 8 * 1024, valueChars: 2048, selectorChars: 1024, selectorsPerRule: 64, rules: 2000, nesting: 8, mediaChars: 400, functionDepth: 32, bracketDepth: 16 };
   var CSS_PUNCTUATION: A = { '{': 'lbrace', '}': 'rbrace', '(': 'lparen', ')': 'rparen', '[': 'lbracket', ']': 'rbracket', ':': 'colon', ';': 'semicolon', ',': 'comma' };
 
   function cssWhitespace(ch: string): boolean { return ch === ' ' || ch === '\n' || ch === '\r' || ch === '\t' || ch === '\f'; }
@@ -274,57 +276,12 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
     var raw = joinCssRaw(tokens, start, end).replace(/^\s+|\s+$/g, '');
     return raw || null;
   }
-  function validKeyframeSelector(raw: string): boolean {
-    var parts = raw.split(',');
-    if (!parts.length) return false;
-    for (var i = 0; i < parts.length; i += 1) {
-      var value = parts[i].replace(/^\s+|\s+$/g, '');
-      if (/^(?:from|to)$/i.test(value)) continue;
-      var match = /^([+-]?(?:\d+(?:\.\d+)?|\.\d+))%$/.exec(value);
-      if (!match) return false;
-      var number = Number(match[1]);
-      if (!isFinite(number) || number < 0 || number > 100) return false;
-    }
-    return true;
-  }
-  function parseCssKeyframes(tokens: A[], start: number, end: number, depth: number, ctx: A): string {
-    var rules: string[] = []; var i = start;
-    while (i < end) {
-      while (i < end && cssTrivia(tokens[i])) i += 1;
-      if (i >= end) break;
-      if (tokens[i].t === 'semicolon') { i += 1; continue; }
-      if (tokens[i].t === 'at') { ctx.rulesDropped += 1; i = afterCssAtRule(tokens, findCssBlockStart(tokens, i + 1, end), end); continue; }
-      var scan = findCssBlockStart(tokens, i, end);
-      if (scan.open < 0) { if (scan.terminator < end) { ctx.rulesDropped += 1; i = scan.terminator + 1; continue; } break; }
-      var close = findCssMatchingBrace(tokens, scan.open, end);
-      if (close < 0) { ctx.rulesDropped += 1; break; }
-      var selector = '';
-      var selTokens = meaningfulCss(tokens, i, scan.open);
-      for (var s = 0; s < selTokens.length; s += 1) selector += selTokens[s].r;
-      if (!validKeyframeSelector(selector)) { ctx.rulesDropped += 1; i = close + 1; continue; }
-      var parts = parseCssDeclarationBlock(tokens, scan.open + 1, close, depth, ctx, null);
-      if (parts.decls.length) rules.push(selector + ' { ' + parts.decls.join(' ') + ' }');
-      i = close + 1;
-    }
-    return rules.join('\n');
-  }
   function parseCssAtRule(tokens: A[], index: number, end: number, depth: number, ctx: A): A {
     var name = tokens[index].v;
     var scan = findCssBlockStart(tokens, index + 1, end);
     var next = afterCssAtRule(tokens, scan, end);
-    if (name === 'import' || name === 'charset' || name === 'font-face') { ctx.rulesDropped += 1; return { css: '', next: next }; }
-    if (name === 'keyframes' || name === '-webkit-keyframes') {
-      if (scan.open < 0) { ctx.rulesDropped += 1; return { css: '', next: next }; }
-      var close = findCssMatchingBrace(tokens, scan.open, end);
-      if (close < 0) { ctx.rulesDropped += 1; return { css: '', next: end }; }
-      if (ctx.keyframes >= CSS_MAX.keyframes) { ctx.rulesDropped += 1; return { css: '', next: close + 1 }; }
-      var nameTokens = meaningfulCss(tokens, index + 1, scan.open);
-      if (nameTokens.length !== 1 || nameTokens[0].t !== 'ident' || !CSS_KEYFRAMES_NAME_RE.test(nameTokens[0].v)) { ctx.rulesDropped += 1; return { css: '', next: close + 1 }; }
-      var body = parseCssKeyframes(tokens, scan.open + 1, close, depth + 1, ctx);
-      ctx.keyframes += 1;
-      var printedName = name === '-webkit-keyframes' ? '-webkit-keyframes' : 'keyframes';
-      return { css: '@' + printedName + ' ' + nameTokens[0].v + ' { ' + body + ' }', next: close + 1 };
-    }
+    // Keyframes are global to the frame document even in light DOM, so they are dropped rather than unscoped.
+    if (name === 'import' || name === 'charset' || name === 'font-face' || name === 'keyframes' || name === '-webkit-keyframes') { ctx.rulesDropped += 1; return { css: '', next: next }; }
     if (name === 'media') {
       if (scan.open < 0) { ctx.rulesDropped += 1; return { css: '', next: next }; }
       var closeMedia = findCssMatchingBrace(tokens, scan.open, end);
@@ -382,7 +339,9 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
       var source = joinCssRaw(segments[s], 0, segments[s].length).replace(/^\s+|\s+$/g, '');
       if (!source) { ctx.rulesDropped += 1; return null; }
       if (source.length > CSS_MAX.selectorChars) { ctx.rulesDropped += 1; return null; }
-      var mapped = source.replace(CSS_ROOT_PREFIX_RE, CSS_ROOT_SELECTOR);
+      var mapped = CSS_ROOT_PREFIX_RE.test(source)
+        ? source.replace(CSS_ROOT_PREFIX_RE, ctx.rootSelector)
+        : ctx.scopePrefix + ' ' + source;
       if (!validCssSelector(mapped)) { ctx.rulesDropped += 1; return null; }
       selectors.push(mapped);
     }
@@ -549,14 +508,17 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
     process(segmentStart, end);
     return out.join(' ');
   }
-  function sanitizeCss(input: string, inline: boolean): A {
+  function sanitizeCss(input: string, inline: boolean, rootSelector?: string, scopePrefix?: string): A {
     var raw = String(input == null ? '' : input).replace(/\u0000/g, '\ufffd');
     if (!raw.replace(/\s+/g, '')) return { css: '', rules: 0, rulesDropped: 0, declarationsDropped: 0, kept: false };
     if (raw.length > (inline ? CSS_MAX.inlineChars : CSS_MAX.cssChars)) return { css: '', rules: 0, rulesDropped: 1, declarationsDropped: 0, kept: false };
     var scan = tokenizeCss(raw);
     if (scan.unterminated) return { css: '', rules: 0, rulesDropped: 1, declarationsDropped: 0, kept: false };
-    var ctx: A = { rules: 0, keyframes: 0, rulesDropped: 0, declarationsDropped: 0 };
-    var css = inline ? collectCssInlineDeclarations(scan.tokens, 0, scan.tokens.length, ctx) : parseCssRuleList(scan.tokens, 0, scan.tokens.length, 0, ctx);
+    if (!inline && (!rootSelector || !scopePrefix)) return { css: '', rules: 0, rulesDropped: 1, declarationsDropped: 0, kept: false };
+    var ctx: A = { rules: 0, rulesDropped: 0, declarationsDropped: 0, rootSelector: rootSelector || '', scopePrefix: scopePrefix || '' };
+    var css: string;
+    if (inline) css = collectCssInlineDeclarations(scan.tokens, 0, scan.tokens.length, ctx);
+    else css = parseCssRuleList(scan.tokens, 0, scan.tokens.length, 0, ctx);
     return { css: css, rules: ctx.rules, rulesDropped: ctx.rulesDropped, declarationsDropped: ctx.declarationsDropped, kept: !!css };
   }
 
@@ -860,7 +822,7 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
     if (state.truncated) stats.truncated = true;
     return { html: outDoc.body.innerHTML, elements: state.outElements, textChars: state.outTextChars };
   }
-  function sanitizePopupDocument(raw: string): A {
+  function sanitizePopupDocument(raw: string, rootSelector: string, scopePrefix: string): A {
     if (raw.length > HTML_LIMITS.htmlChars) return { ok: false, reason: 'too-large' };
     var parser = new DOMParser();
     var doc = parser.parseFromString(raw, 'text/html');
@@ -883,7 +845,7 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
     stats.textChars = secondPass.textChars;
     var acceptedCss: string[] = [];
     for (var p = 0; p < cssParts.length; p += 1) {
-      var part = sanitizeCss(cssParts[p], false);
+      var part = sanitizeCss(cssParts[p], false, rootSelector, scopePrefix);
       stats.cssRules += part.rules;
       stats.cssRulesDropped += part.rulesDropped;
       stats.declarationsDropped += part.declarationsDropped;
@@ -893,11 +855,14 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
   }
 
   // ---------------------------------------------------------------------------------------------
-  // Closed-shadow presentation: fixed baseline, sanitized author CSS, hidden guard and boundary.
+  // Light-DOM presentation: unique scroller id, scoped baseline/author/guard styles, live root.
   // ---------------------------------------------------------------------------------------------
-  var BASELINE_CSS = ':where(.lts-card-root){all:initial;display:block;box-sizing:border-box;width:auto;max-width:100%;min-width:0;margin:0;padding:0;border:0;color:#1f2937;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:16px;font-weight:400;font-style:normal;line-height:1.5;letter-spacing:normal;word-spacing:normal;text-align:left;text-indent:0;text-transform:none;white-space:normal;direction:ltr;unicode-bidi:isolate;color-scheme:light;background:transparent;overflow-wrap:break-word;-webkit-text-size-adjust:100%;text-size-adjust:100%;}';
-  var HIDDEN_GUARD_CSS = ':where(.lts-card-root) [hidden]{display:none !important;}';
-  var BOUNDARY_STYLES: A = [['display', 'block'], ['position', 'relative'], ['box-sizing', 'border-box'], ['width', 'auto'], ['height', 'auto'], ['max-width', '100%'], ['min-width', '0'], ['margin', '0'], ['padding', '0'], ['border', '0'], ['background', 'transparent'], ['contain', 'layout paint'], ['overflow', 'clip'], ['isolation', 'isolate'], ['opacity', '1'], ['visibility', 'visible'], ['transform', 'none'], ['filter', 'none'], ['clip-path', 'none'], ['z-index', 'auto'], ['direction', 'ltr'], ['unicode-bidi', 'isolate']];
+  function baselineCss(rootSelector: string): string {
+    return ':where(' + rootSelector + '){all:initial;display:block;position:relative;isolation:isolate;contain:layout paint;box-sizing:border-box;width:auto;max-width:100%;min-width:0;height:auto;margin:0;padding:0;border:0;color:#1f2937;font-family:system-ui,-apple-system,"Segoe UI",Roboto,"Helvetica Neue",Arial,sans-serif;font-size:16px;font-weight:400;font-style:normal;line-height:1.5;letter-spacing:normal;word-spacing:normal;text-align:left;text-indent:0;text-transform:none;white-space:normal;direction:ltr;unicode-bidi:isolate;color-scheme:light;background:transparent;overflow-wrap:break-word;-webkit-text-size-adjust:100%;text-size-adjust:100%;}';
+  }
+  function hiddenGuardCss(scopePrefix: string): string {
+    return scopePrefix + ' [hidden]{display:none !important;}';
+  }
 
   function looksLikeHtml(text: string): boolean {
     var trimmed = text.replace(/^\ufeff+/, '').replace(/^\s+/, '');
@@ -919,48 +884,52 @@ export function cardStagePopupHtmlRuntime(): CardStagePopupHtmlRuntimeApi {
     for (var k = 0; k < keys.length; k += 1) copy[keys[k]] = count(stats ? stats[keys[k]] : 0);
     return copy as CardStagePopupHtmlRawStats;
   }
-  function buildShadow(contentHost: HTMLElement, sanitized: A, template: HTMLTemplateElement): void {
+  function buildLight(contentHost: HTMLElement, sanitized: A, template: HTMLTemplateElement, rootId: string): void {
     var doc: A = contentHost.ownerDocument;
-    var shadow = contentHost.attachShadow({ mode: 'closed' });
+    var rootSelector = '#' + rootId + ' .' + POPUP_ROOT_CLASS;
+    contentHost.setAttribute('id', rootId);
+    contentHost.setAttribute('data-stage-popup-scope', rootId);
     var baseline = doc.createElement('style');
-    baseline.textContent = BASELINE_CSS;
-    shadow.appendChild(baseline);
+    baseline.setAttribute('data-stage-popup-style', 'baseline');
+    baseline.textContent = baselineCss(rootSelector);
+    contentHost.appendChild(baseline);
     if (sanitized.css) {
       var author = doc.createElement('style');
+      author.setAttribute('data-stage-popup-style', 'author');
       author.textContent = sanitized.css;
-      shadow.appendChild(author);
+      contentHost.appendChild(author);
     }
     var guard = doc.createElement('style');
-    guard.textContent = HIDDEN_GUARD_CSS;
-    shadow.appendChild(guard);
-    var boundary = doc.createElement('div');
-    boundary.setAttribute('data-stage-popup-boundary', 'inert');
-    boundary.setAttribute('inert', '');
-    boundary.style.setProperty('all', 'initial', 'important');
-    for (var i = 0; i < BOUNDARY_STYLES.length; i += 1) boundary.style.setProperty(BOUNDARY_STYLES[i][0], BOUNDARY_STYLES[i][1], 'important');
+    guard.setAttribute('data-stage-popup-style', 'guard');
+    guard.textContent = hiddenGuardCss(rootSelector);
+    contentHost.appendChild(guard);
+    // Sanitized markup has no scripts/handlers/active elements; it becomes live light DOM only here.
     var root = doc.createElement('div');
-    root.className = 'lts-card-root';
+    root.className = POPUP_ROOT_CLASS;
+    root.setAttribute('data-stage-popup-root', rootId);
     root.appendChild(template.content);
-    boundary.appendChild(root);
-    shadow.appendChild(boundary);
+    contentHost.appendChild(root);
   }
   function renderDisplay(contentHost: HTMLElement, raw: string, doc: Document): CardStagePopupHtmlRenderResult {
     html.attempts += 1;
     if (typeof raw !== 'string' || !looksLikeHtml(raw)) { html.textFallbacks += 1; html.mode = 'text'; return { rendered: false, mode: 'text' }; }
+    var rootId = POPUP_ROOT_ID_PREFIX + html.attempts;
+    var rootSelector = '#' + rootId + ' .' + POPUP_ROOT_CLASS;
     try {
-      var sanitized = sanitizePopupDocument(raw);
+      var sanitized = sanitizePopupDocument(raw, rootSelector, rootSelector);
       if (!sanitized.ok) { html.textFallbacks += 1; html.mode = 'text'; return { rendered: false, mode: 'text' }; }
       var template = doc.createElement('template');
       template.innerHTML = sanitized.html;
-      buildShadow(contentHost, sanitized, template);
+      buildLight(contentHost, sanitized, template, rootId);
       var counts = copyCounts(sanitized.stats);
       var rawStats = copyRawStats(sanitized.rawStats);
       html.htmlRendered += 1;
-      html.mode = 'closed-shadow';
+      html.mode = 'light-dom';
       html.last = counts;
       html.rawStats = rawStats;
-      return { rendered: true, mode: 'closed-shadow', counts: counts, rawStats: copyRawStats(rawStats) };
+      return { rendered: true, mode: 'light-dom', counts: counts, rawStats: copyRawStats(rawStats) };
     } catch (ignored) {
+      try { contentHost.textContent = ''; contentHost.removeAttribute('id'); contentHost.removeAttribute('data-stage-popup-scope'); } catch (ignoredCleanup) {}
       html.renderErrors += 1;
       html.textFallbacks += 1;
       html.mode = 'text';
