@@ -258,7 +258,7 @@ async function main() {
       for (const [label, name, count, kind] of [
         ['TavernHelper', 'getChatMessages', 1, 'function'], ['TavernHelper', 'futureUnknownTrace', 1, 'function'],
         ['TavernHelper', 'then', 1, 'undefined'], ['TavernHelper', 'eventTypes', 1, 'object'],
-        ['SillyTavern', 'then', 1, 'undefined'], ['SillyTavern', 'extensionSettings', 1, 'undefined'],
+        ['SillyTavern', 'then', 1, 'undefined'], ['SillyTavern', 'extensionSettings', 1, 'object'],
         ['eventTypes', 'CHAT_CHANGED', 1, 'string'], ['eventTypes', 'FUTURE_TRACE_EVENT', 1, 'string'],
       ]) {
         const entry = readOf(reads, label, name);
@@ -281,7 +281,7 @@ async function main() {
       const entryCount = reads.reduce((sum, entry) => sum + entry.count, 0);
       const missing = reads.reduce((sum, entry) => sum + entry.kinds.undefined, 0);
       assert.equal(stats.total, 21); assert.equal(stats.recorded, 21); assert.equal(stats.unique, reads.length); assert.equal(entryCount, stats.recorded);
-      assert.equal(stats.missing, missing); assert.equal(missing, 6);
+      assert.equal(stats.missing, missing); assert.equal(missing, 5);
       assert.equal(stats.droppedNames, 0); assert.equal(stats.droppedReads, 0); assert.equal(stats.trackingCapped, false);
       assert.equal(stats.excludedReads, 10); assert.equal(reads.some((entry) => entry.name === 'toStringTag'), false);
       for (const entry of reads) assert.equal(Object.values(entry.kinds).reduce((sum, value) => sum + value, 0), entry.count, entry.label + '.' + entry.name + ' kinds sum');

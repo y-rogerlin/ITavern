@@ -239,7 +239,7 @@ async function main() {
   const nonce = randomBytes(32).toString('hex');
   const scripts = [{ id: 'chat-read-probe', name: 'SyntheticChatReadProbe', source: PROBE }];
   let srcdoc; let packet;
-  await step('static host builder: packet contains only a plain messages projection; srcdoc stays snapshot/source free', async () => {
+  await step('static host builder: packet contains only a plain messages projection; srcdoc carries only the safe session-id/character-name identity', async () => {
     srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, scripts);
     packet = buildCardStageFacadePacket(nonce, scripts, { snapshot });
     assert.deepEqual(snapshot, originalSnapshot, 'snapshot parent is untouched');
@@ -251,8 +251,10 @@ async function main() {
     const serialized = JSON.stringify(packet.readModel);
     for (const secret of SNAPSHOT_SECRETS) assert.equal(serialized.includes(secret), false, 'read model leaked ' + secret);
     for (const field of ['attachments', 'included', 'stopped', 'swipe', 'scripts', 'variables', 'lorebook', 'lease', 'globals', 'extensions']) assert.equal(serialized.includes('"' + field + '"'), false, 'read model has forbidden field ' + field);
-    for (const secret of [...SNAPSHOT_SECRETS, ...ARG_SECRETS, 'SYNTHETIC_CHAT_READ_USER_11']) assert.equal(srcdoc.includes(secret), false, 'srcdoc leaked ' + secret);
-    assert.equal(srcdoc, buildCardStageFacadeSrcdoc(nonce, snapshot, scripts), 'bootstrap stays deterministic and snapshot-independent');
+    assert.ok(srcdoc.includes('"chatId":"SENTINEL_SESSION_ID"'), 'typed identity carries only the snapshot session id');
+    assert.ok(srcdoc.includes('"characterName":"SENTINEL_CHARACTER_NAME"'), 'typed identity carries only the current character display name');
+    for (const secret of [...SNAPSHOT_SECRETS.filter((value) => value !== 'SENTINEL_CHARACTER_NAME'), ...ARG_SECRETS, 'SYNTHETIC_CHAT_READ_USER_11', 'SENTINEL_CHARACTER_ID']) assert.equal(srcdoc.includes(secret), false, 'srcdoc leaked ' + secret);
+    assert.equal(srcdoc, buildCardStageFacadeSrcdoc(nonce, snapshot, scripts), 'bootstrap stays deterministic for the same safe identity');
     const plain = buildCardStageFacadePacket(nonce, scripts);
     assert.equal('readModel' in plain, false, 'no snapshot means no read model; unavailable path remains');
     assert.equal('readModel' in buildCardStageFacadePacket(nonce, scripts, {}), false);

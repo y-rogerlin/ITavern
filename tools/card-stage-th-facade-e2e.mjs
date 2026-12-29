@@ -73,6 +73,26 @@ const TH_PROBE = [
   `    notThenable: TavernHelper.then === undefined && SillyTavern.then === undefined,`,
   `    constants: eventTypes === event_types && event_types === tavern_events && eventTypes.CHAT_CHANGED === 'chat_id_changed' && eventTypes.GENERATION_END === 'generation_ended' && eventTypes.MESSAGE_UPDATED === 'message_updated' && eventTypes.APP_READY === 'app_ready' && TavernHelper.eventTypes === eventTypes && SillyTavern.event_types === eventTypes`,
   `  };`,
+  `  p.typed = {`,
+  `    chatArray: Array.isArray(SillyTavern.chat), chatLength: SillyTavern.chat.length, chatId: SillyTavern.chatId, getCurrentChatId: SillyTavern.getCurrentChatId(),`,
+  `    charactersArray: Array.isArray(SillyTavern.characters) && SillyTavern.characters.length === 1,`,
+  `    characterName: SillyTavern.characters[0].name, characterKeys: Object.keys(SillyTavern.characters[0]).sort().join(','), characterAvatar: SillyTavern.characters[0].avatar,`,
+  `    characterCleared: SillyTavern.characters[0].description === '' && SillyTavern.characters[0].personality === '' && SillyTavern.characters[0].scenario === '' && SillyTavern.characters[0].first_mes === '',`,
+  `    groupsArray: Array.isArray(SillyTavern.groups) && SillyTavern.groups.length === 0,`,
+  `    extensionPlain: Object.getPrototypeOf(SillyTavern.extensionSettings) === Object.prototype && !Array.isArray(SillyTavern.extensionSettings) && Object.keys(SillyTavern.extensionSettings).length === 0,`,
+  `    metadataPlain: Object.getPrototypeOf(SillyTavern.chatMetadata) === Object.prototype && !Array.isArray(SillyTavern.chatMetadata) && Object.keys(SillyTavern.chatMetadata).length === 0,`,
+  `    getContextFunctions: typeof SillyTavern.getContext === 'function' && typeof SillyTavern.getCurrentChatId === 'function',`,
+  `    unknownUndefined: SillyTavern.futureMember === undefined && SillyTavern.Chat === undefined && SillyTavern.toJSON === undefined && SillyTavern.then === undefined,`,
+  `    unknownDescriptor: Object.getOwnPropertyDescriptor(SillyTavern, 'futureMember') === undefined, unknownNotInKeys: !Object.keys(SillyTavern).includes('futureMember'),`,
+  `    knownKeys: ['chat','chatId','characters','groups','extensionSettings','chatMetadata','getContext','getCurrentChatId','eventSource','eventTypes','event_types'].every(function (key) { return Object.keys(SillyTavern).includes(key); }),`,
+  `    descriptorsSafe: !!(Object.getOwnPropertyDescriptor(SillyTavern, 'chat') && Object.getOwnPropertyDescriptor(SillyTavern, 'characters') && Object.getOwnPropertyDescriptor(SillyTavern, 'extensionSettings')),`,
+  `    ownKeysSafe: Reflect.ownKeys(SillyTavern).length > 0,`,
+  `    windowUnknownUndefined: window.__thMissingWindowMember === undefined, windowUnknownDescriptor: Object.getOwnPropertyDescriptor(window, '__thMissingWindowMember') === undefined,`,
+  `    windowFacilities: typeof window.saveSettings === 'function' && typeof window.saveSettingsDebounced === 'function' && typeof window.toastr === 'object' && ['info','success','warning','error','show'].every(function (key) { return typeof window.toastr[key] === 'function'; }),`,
+  `    windowKeys: ['saveSettings','saveSettingsDebounced','toastr'].every(function (key) { return Object.keys(window).includes(key); }),`,
+  `    windowDescriptors: ['saveSettings','saveSettingsDebounced','toastr'].every(function (key) { var d = Object.getOwnPropertyDescriptor(window, key); return !!d && d.enumerable === true && d.configurable === true; }),`,
+  `    context: (function () { var c = SillyTavern.getContext(); return c.chatId === '' && Array.isArray(c.chat) && c.chat.length === 0 && Array.isArray(c.characters) && c.characters.length === 1 && c.characters[0].name === 'Synthetic TH facade character' && Array.isArray(c.groups) && c.groups.length === 0 && c.extensionSettings === SillyTavern.extensionSettings && c.eventSource === eventSource && c.eventTypes === eventTypes && typeof c.saveSettingsDebounced === 'function'; })()`,
+  `  };`,
   `  var onChat = function (value) { p.order.push('chat:' + value); };`,
   `  var onLegacy = function (value) { p.order.push('legacy:' + value); };`,
   `  p.returns = {};`,
@@ -131,8 +151,8 @@ const TH_PROBE = [
   `  capture('bareGetLorebookEntries', function () { return getLorebookEntries('SyntheticWorldbook'); }, 'getLorebookEntries');`,
   `  capture('headers', function () { return SillyTavern.getRequestHeaders(); }, 'SillyTavern.getRequestHeaders');`,
   `  capture('stop', function () { return SillyTavern.stopGeneration(); }, 'SillyTavern.stopGeneration');`,
-  `  capture('futureMember', function () { return SillyTavern.futureMember(secretA); }, 'SillyTavern.futureMember');`,
-  `  p.extensionSettingsAvailable = SillyTavern.extensionSettings !== undefined;`,
+  `  p.futureMemberValue = SillyTavern.futureMember;`,
+  `  p.futureMemberType = typeof SillyTavern.futureMember;`,
   `  getVariables(secretA);`,
   `  TavernHelper.futureApi(secretA, 7);`,
   `  SillyTavern.deleteLastMessage(secretB);`,
@@ -140,6 +160,71 @@ const TH_PROBE = [
   `  node.id = 'synthetic-th-facade-node';`,
   `  node.textContent = 'Synthetic TH facade frame-local node';`,
   `  document.getElementById('stage').appendChild(node);`,
+  `})();`,
+].join('\n');
+
+const TYPED_USER_SECRET = 'SYNTHETIC_TYPED_USER_MESSAGE';
+const TYPED_ASSISTANT_SECRET = 'SYNTHETIC_TYPED_ASSISTANT_MESSAGE';
+const TYPED_SYSTEM_SECRET = 'SYNTHETIC_TYPED_SYSTEM_MESSAGE';
+const TYPED_PROMPT_SECRET = 'SYNTHETIC_TYPED_PRIVATE_PROMPT';
+const TYPED_SETTINGS_SECRET = 'SYNTHETIC_TYPED_SETTINGS_VALUE';
+const TYPED_DEBOUNCE_SECRET = 'SYNTHETIC_TYPED_DEBOUNCE_VALUE';
+const TYPED_TOAST_SECRET = 'SYNTHETIC_TYPED_TOAST_TEXT';
+const TYPED_MUTATION_SECRET = 'SYNTHETIC_TYPED_MUTATION';
+const TYPED_LEASE_SECRET = 'SYNTHETIC_TYPED_LEASE_TOKEN';
+const TYPED_FORBIDDEN = [SOURCE_MARKER, TYPED_USER_SECRET, TYPED_ASSISTANT_SECRET, TYPED_SYSTEM_SECRET, TYPED_PROMPT_SECRET, TYPED_SETTINGS_SECRET, TYPED_DEBOUNCE_SECRET, TYPED_TOAST_SECRET, TYPED_MUTATION_SECRET, TYPED_LEASE_SECRET, '__typedProbe'];
+const TYPED_PROBE = [
+  `/* ${SOURCE_MARKER}: harmless synthetic typed projection probe. */`,
+  `(function () {`,
+  `  var p = window.__typedProbe = {};`,
+  `  var userMessage = '${TYPED_USER_SECRET}';`,
+  `  var assistantMessage = '${TYPED_ASSISTANT_SECRET}';`,
+  `  var systemMessage = '${TYPED_SYSTEM_SECRET}';`,
+  `  var mutation = '${TYPED_MUTATION_SECRET}';`,
+  `  var chat = SillyTavern.chat;`,
+  `  p.chatIsArray = Array.isArray(chat) && Object.getPrototypeOf(chat) === Array.prototype;`,
+  `  p.chatLength = chat.length;`,
+  `  p.rowKeys = chat.map(function (m) { return Object.keys(m).sort().join(','); });`,
+  `  p.rowValues = chat.map(function (m) { return [m.name, m.mes, m.is_user, m.is_system, m.send_date, Object.keys(m.extra).length]; });`,
+  `  p.chatId = SillyTavern.chatId; p.currentChatId = SillyTavern.getCurrentChatId();`,
+  `  p.characters = (function () { var list = SillyTavern.characters; var c = list[0]; return { array: Array.isArray(list) && Object.getPrototypeOf(list) === Array.prototype, length: list.length, keys: Object.keys(c).sort().join(','), name: c.name, avatar: c.avatar, cleared: c.description === '' && c.personality === '' && c.scenario === '' && c.first_mes === '' }; })();`,
+  `  p.groupsEmpty = Array.isArray(SillyTavern.groups) && SillyTavern.groups.length === 0;`,
+  `  p.extensionPlain = Object.getPrototypeOf(SillyTavern.extensionSettings) === Object.prototype && !Array.isArray(SillyTavern.extensionSettings);`,
+  `  p.metadataPlain = Object.getPrototypeOf(SillyTavern.chatMetadata) === Object.prototype && !Array.isArray(SillyTavern.chatMetadata);`,
+  `  p.unknown = { type: typeof SillyTavern.futureMember, value: SillyTavern.futureMember === undefined, descriptor: Object.getOwnPropertyDescriptor(SillyTavern, 'futureMember') === undefined, keysExclude: !Object.keys(SillyTavern).includes('futureMember') };`,
+  `  p.descriptorsSafe = !!(Object.getOwnPropertyDescriptor(SillyTavern, 'chat') && Object.getOwnPropertyDescriptor(SillyTavern, 'chatId') && Object.getOwnPropertyDescriptor(SillyTavern, 'characters') && Object.getOwnPropertyDescriptor(SillyTavern, 'groups') && Object.getOwnPropertyDescriptor(SillyTavern, 'extensionSettings') && Object.getOwnPropertyDescriptor(SillyTavern, 'chatMetadata'));`,
+  `  p.windowUnknown = typeof window.__typedMissingGlobal === 'undefined' && Object.getOwnPropertyDescriptor(window, '__typedMissingGlobal') === undefined;`,
+  `  p.unknownTavernHelperStillCallable = typeof TavernHelper.futureTypedProbe === 'function';`,
+  `  var originalChat = SillyTavern.chat;`,
+  `  originalChat[0].mes = mutation; originalChat[0].name = mutation;`,
+  `  originalChat.push({ name: mutation, mes: mutation, is_user: false, is_system: false, send_date: '', extra: {} });`,
+  `  originalChat.splice(1, 1); originalChat.reverse();`,
+  `  var freshChat = SillyTavern.chat;`,
+  `  p.chatEditIsolated = freshChat !== originalChat && freshChat.length === 3 && freshChat[0].mes === userMessage && freshChat[0].name === 'Synthetic Typed User' && freshChat[1].mes === assistantMessage && freshChat[2].mes === systemMessage;`,
+  `  var firstChar = SillyTavern.characters; firstChar[0].name = mutation; firstChar[0].description = mutation; firstChar.push({ name: mutation });`,
+  `  var freshCharacter = SillyTavern.characters[0];`,
+  `  p.characterEditIsolated = SillyTavern.characters.length === 1 && freshCharacter.name === 'Synthetic Typed Character' && freshCharacter.description === '';`,
+  `  var firstGroups = SillyTavern.groups; firstGroups.push({ id: mutation });`,
+  `  p.groupsEditIsolated = SillyTavern.groups.length === 0;`,
+  `  SillyTavern.extensionSettings['synthetic-projection-extension'] = { enabled: true, note: '${TYPED_SETTINGS_SECRET}' };`,
+  `  SillyTavern.chatMetadata['synthetic-metadata'] = '${TYPED_SETTINGS_SECRET}';`,
+  `  p.settingsLocalNames = Object.keys(SillyTavern.extensionSettings); p.metadataLocalNames = Object.keys(SillyTavern.chatMetadata);`,
+  `  var ctx = SillyTavern.getContext();`,
+  `  p.contextKeys = Object.keys(ctx).sort().join(',');`,
+  `  p.contextSafe = ctx.chatId === 'session-synthetic-typed-001' && Array.isArray(ctx.chat) && ctx.chat.length === 3 && ctx.chat[0].mes === userMessage && Array.isArray(ctx.characters) && ctx.characters.length === 1 && ctx.characters[0].description === '' && Array.isArray(ctx.groups) && ctx.groups.length === 0 && ctx.extensionSettings === SillyTavern.extensionSettings && ctx.chatMetadata === SillyTavern.chatMetadata && ctx.eventSource === eventSource && ctx.eventTypes === eventTypes && typeof ctx.saveSettings === 'function' && typeof ctx.saveSettingsDebounced === 'function';`,
+  `  p.contextLeaksPrivatePrompt = ('system_prompt' in ctx) || ('system_prompt' in ctx.characters[0]) || ctx.characters[0].description !== '' || JSON.stringify(ctx.characters).indexOf('${TYPED_PROMPT_SECRET}') >= 0;`,
+  `  p.getMessagesResult = null;`,
+  `  getChatMessages('0-2').then(function (rows) { p.getMessagesResult = { length: rows.length, keys: rows.map(function (row) { return Object.keys(row).sort().join(','); }), valuesUnchanged: rows.length === 3 && rows[0].message === userMessage && rows[1].message === assistantMessage && rows[2].message === systemMessage }; });`,
+  `  var frameSave = window.saveSettings; var frameSaveDebounced = window.saveSettingsDebounced;`,
+  `  p.saveReturns = [frameSave('${TYPED_SETTINGS_SECRET}'), frameSave({ secret: '${TYPED_SETTINGS_SECRET}' })];`,
+  `  p.saveUndefined = typeof frameSave === 'function' && p.saveReturns.every(function (value) { return value === undefined; });`,
+  `  p.debouncedReturns = [frameSaveDebounced('${TYPED_DEBOUNCE_SECRET}'), frameSaveDebounced({ secret: '${TYPED_DEBOUNCE_SECRET}' }), frameSaveDebounced()];`,
+  `  p.debouncedUndefined = typeof frameSaveDebounced === 'function' && p.debouncedReturns.every(function (value) { return value === undefined; });`,
+  `  var toast = window.toastr;`,
+  `  p.toastrShape = typeof toast === 'object' && ['info','success','warning','error','show'].every(function (key) { return typeof toast[key] === 'function'; });`,
+  `  p.toastrReturns = [toast.info('${TYPED_TOAST_SECRET}'), toast.info('${TYPED_TOAST_SECRET}', 'second'), toast.success({ text: '${TYPED_TOAST_SECRET}' }), toast.warning('${TYPED_TOAST_SECRET}'), toast.error('${TYPED_TOAST_SECRET}'), toast.show('${TYPED_TOAST_SECRET}'), toast.show('${TYPED_TOAST_SECRET}')];`,
+  `  p.toastrUndefined = p.toastrReturns.every(function (value) { return value === undefined; });`,
+  `  p.windowFacilityDescriptors = ['saveSettings','saveSettingsDebounced','toastr'].every(function (key) { var d = Object.getOwnPropertyDescriptor(window, key); return !!d && d.enumerable === true && d.configurable === true && Object.keys(window).includes(key); });`,
   `})();`,
 ].join('\n');
 
@@ -285,13 +370,14 @@ async function main() {
       assert.ok(result.ack, 'ack received');
       assert.equal(result.ack.type, CARD_STAGE_FACADE_ACK_TYPE); assert.equal(result.ack.nonce, nonce); assert.equal(result.ack.marker, CARD_STAGE_FACADE_MARKER);
       assert.deepEqual(result.ack.counts, { received: 1, executed: 1, failed: 0 }); assert.deepEqual(result.ack.errors, []);
-      assert.ok(result.ack.hostFacade && result.ack.hostFacade.apiCalls.total === 17, 'sync calls are already in ACK diagnostics');
+      assert.ok(result.ack.hostFacade && result.ack.hostFacade.apiCalls.total === 16, 'sync calls are already in ACK diagnostics');
       assert.equal(result.telemetryMessages, 4); assert.equal(result.telemetry.length, 4);
       assert.deepEqual(result.telemetry.map((entry) => entry.sequence), [1, 2, 3, 4]);
       assert.deepEqual(result.telemetry.map((entry) => entry.final), [false, false, false, true]);
       for (const entry of result.telemetry) {
         assert.equal(entry.type, CARD_STAGE_FACADE_TELEMETRY_TYPE); assert.equal(entry.nonce, nonce); assert.equal(entry.protocolVersion, '1'); assert.equal(entry.marker, CARD_STAGE_FACADE_MARKER);
-        assert.equal(entry.hostFacade.apiCalls.total, 17);
+        assert.equal(entry.hostFacade.apiCalls.total, 16);
+        assert.equal(entry.hostFacade.frameState.persisted, false);
       }
       const types = result.events.map((entry) => entry.type);
       const readyAt = types.indexOf('itavern-stage-ready'); const renderedAt = types.indexOf('itavern-stage-rendered'); const ackAt = types.indexOf('itavern-stage-facade-result'); const telemetryAt = types.indexOf('itavern-stage-telemetry');
@@ -306,7 +392,15 @@ async function main() {
         tavernWindow: true, sillyWindow: true, eventWindow: true, sillyBus: true, helperFns: true,
         ownTavern: true, ownHelper: true, descriptor: true, inWindow: true, types: true, notThenable: true, constants: true,
       });
-      assert.equal(p.extensionSettingsAvailable, false, 'extensionSettings is not fabricated');
+      assert.deepEqual({ ...p.typed }, {
+        chatArray: true, chatLength: 0, chatId: '', getCurrentChatId: '',
+        charactersArray: true, characterName: 'Synthetic TH facade character', characterKeys: 'avatar,description,first_mes,name,personality,scenario', characterAvatar: 'none', characterCleared: true,
+        groupsArray: true, extensionPlain: true, metadataPlain: true, getContextFunctions: true,
+        unknownUndefined: true, unknownDescriptor: true, unknownNotInKeys: true, knownKeys: true, descriptorsSafe: true, ownKeysSafe: true,
+        windowUnknownUndefined: true, windowUnknownDescriptor: true, windowFacilities: true, windowKeys: true, windowDescriptors: true, context: true,
+      }, 'typed SillyTavern projections and frame-local facilities are accurate values, not callable fallbacks');
+      assert.equal(p.futureMemberValue, undefined, 'unknown SillyTavern member reads as undefined');
+      assert.equal(p.futureMemberType, 'undefined');
       assert.equal(p.unknownConstantValue, true);
       assert.equal(p.invalidListener, 'TypeError');
       assert.equal(p.reentryRuns, 1, 'once listener is removed before re-entrant emit');
@@ -341,15 +435,16 @@ async function main() {
     await step('helper stubs: every call is counted with argument types, rejects with the structured code, and never resolves real data', async () => {
       const p = inFrame.probe;
       const outcomes = Object.entries(p.outcomes).filter(([, value]) => value !== 'pending');
-      assert.equal(outcomes.length, 14, 'attached rejections settled before the final sample');
+      assert.equal(outcomes.length, 13, 'attached rejections settled before the final sample');
       for (const [key, outcome] of outcomes) {
         assert.equal(typeof outcome, 'object', key + ' outcome shape'); assert.equal(outcome.name, 'TavernHelperUnavailableError', key); assert.equal(outcome.code, 'ITA_HOST_API_UNAVAILABLE', key);
         assert.equal(outcome.api, outcome.expectedApi, key); assert.equal(outcome.instance, true, key); assert.equal(outcome.isError, true, key);
       }
       const api = last.hostFacade.apiCalls;
-      assert.deepEqual({ total: api.total, rejected: api.rejected, threw: api.threw, droppedNames: api.droppedNames, droppedCalls: api.droppedCalls }, { total: 17, rejected: 17, threw: 0, droppedNames: 0, droppedCalls: 0 });
+      assert.deepEqual({ total: api.total, rejected: api.rejected, threw: api.threw, droppedNames: api.droppedNames, droppedCalls: api.droppedCalls }, { total: 16, rejected: 16, threw: 0, droppedNames: 0, droppedCalls: 0 });
       const calls = Object.fromEntries(api.calls.map((entry) => [entry.name, entry]));
-      assert.equal(api.calls.length, 16);
+      assert.equal(api.calls.length, 15);
+      assert.equal(calls['SillyTavern.futureMember'], undefined, 'unknown SillyTavern member is not counted as an API call');
       const brief = (entry) => ({ count: entry.count, rejected: entry.rejected, threw: entry.threw, omittedSignatures: entry.omittedSignatures, signatures: Object.fromEntries(entry.signatures.map((sig) => [sig.argCount + ':' + sig.types.join(','), sig.count])) });
       assert.deepEqual(brief(calls['TavernHelper.generateRaw']), { count: 1, rejected: 1, threw: 0, omittedSignatures: 0, signatures: { '2:object,object': 1 } });
       assert.deepEqual(brief(calls['TavernHelper.generate']), { count: 1, rejected: 1, threw: 0, omittedSignatures: 0, signatures: { '1:string': 1 } });
@@ -366,7 +461,6 @@ async function main() {
       assert.deepEqual(brief(calls['SillyTavern.getRequestHeaders']), { count: 1, rejected: 1, threw: 0, omittedSignatures: 0, signatures: { '0:': 1 } });
       assert.deepEqual(brief(calls['SillyTavern.deleteLastMessage']), { count: 1, rejected: 1, threw: 0, omittedSignatures: 0, signatures: { '1:string': 1 } });
       assert.deepEqual(brief(calls['SillyTavern.stopGeneration']), { count: 1, rejected: 1, threw: 0, omittedSignatures: 0, signatures: { '0:': 1 } });
-      assert.deepEqual(brief(calls['SillyTavern.futureMember']), { count: 1, rejected: 1, threw: 0, omittedSignatures: 0, signatures: { '1:string': 1 } });
       assert.equal(last.errors.unhandledRejections >= 3, true, 'uncaught unavailable rejections observed: ' + last.errors.unhandledRejections);
       const unavailable = last.errors.entries.filter((entry) => entry.kind === 'unhandledrejection' && entry.code === 'host-api-unavailable' && entry.name === 'TavernHelperUnavailableError');
       assert.deepEqual(unavailable.map((entry) => entry.api).sort(), ['SillyTavern.deleteLastMessage', 'TavernHelper.futureApi', 'getVariables']);
@@ -404,6 +498,117 @@ async function main() {
       assert.equal(host.local, 'host-original'); assert.equal(host.localKeys, 1); assert.equal(host.session, 'host-session-original'); assert.equal(host.sessionKeys, 1);
       assert.deepEqual(requests, [], 'no HTTP request during helper calls or event handling');
       assert.equal(await page.locator('[data-testid="card-stage-th-facade-probe"]').getAttribute('sandbox'), 'allow-scripts');
+    });
+
+    const typedNonce = randomBytes(32).toString('hex');
+    const typedSnapshot = {
+      kind: 'card-stage.snapshot', readOnly: true, protocolVersion: '1',
+      lease: { id: 'lease-synthetic-typed', kind: 'card-stage.lease', characterId: 'character-synthetic-typed', sessionId: 'session-synthetic-typed-001', epoch: 1, issuedAt: '2026-01-01T00:00:00.000Z', expiresAt: '2026-01-01T00:05:00.000Z', maxActions: 4, leaseToken: TYPED_LEASE_SECRET },
+      character: { name: 'Synthetic Typed Character', description: TYPED_PROMPT_SECRET, personality: TYPED_PROMPT_SECRET, scenario: TYPED_PROMPT_SECRET, first_mes: TYPED_PROMPT_SECRET, system_prompt: TYPED_PROMPT_SECRET },
+      persona: { name: 'Synthetic Typed Persona' },
+      chat: { title: 'Synthetic Typed Chat title ' + TYPED_PROMPT_SECRET, messages: [
+        { index: 0, role: 'user', name: 'Synthetic Typed User', content: TYPED_USER_SECRET },
+        { index: 1, role: 'assistant', name: 'Synthetic Typed Character', content: TYPED_ASSISTANT_SECRET },
+        { index: 2, role: 'system', name: 'Synthetic Typed System', content: TYPED_SYSTEM_SECRET },
+      ] },
+      variables: { chat: { synthetic: TYPED_PROMPT_SECRET } },
+      lorebook: { books: [], totalEntries: 0, returnedEntries: 0 },
+    };
+    const typedScripts = [{ id: 'typed-projection', name: 'SyntheticTypedProjection', source: TYPED_PROBE }];
+    let typedSrcdoc = ''; let typedPacket = null;
+    await step('typed static: bootstrap carries only session id/character name, is deterministic, and never embeds prompts, chat text, lease token or probe source', async () => {
+      typedSrcdoc = buildCardStageFacadeSrcdoc(typedNonce, typedSnapshot, typedScripts);
+      typedPacket = buildCardStageFacadePacket(typedNonce, typedScripts, { snapshot: typedSnapshot });
+      assert.equal(typedSrcdoc, buildCardStageFacadeSrcdoc(typedNonce, typedSnapshot, typedScripts));
+      assert.ok(typedSrcdoc.includes('"chatId":"session-synthetic-typed-001"'));
+      assert.ok(typedSrcdoc.includes('"characterName":"Synthetic Typed Character"'));
+      for (const forbidden of TYPED_FORBIDDEN) assert.ok(!typedSrcdoc.includes(forbidden), 'typed srcdoc leaked ' + forbidden);
+      assert.equal(typedPacket.readModel.messages.length, 3);
+      assert.deepEqual(typedPacket.readModel.messages.map((row) => row.message), [TYPED_USER_SECRET, TYPED_ASSISTANT_SECRET, TYPED_SYSTEM_SECRET]);
+    });
+    armed = true;
+    const typedResult = await page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce: typedNonce, srcdoc: typedSrcdoc, snapshot: typedSnapshot, packet: typedPacket, timeoutMs: 9000, observeMs: 800 } });
+    armed = false;
+    let typedFrame = null;
+    if (typedResult.telemetry.length) {
+      const observer = await page.locator('[data-testid="card-stage-th-facade-probe"]').elementHandle();
+      const frame = await observer.contentFrame();
+      if (frame) typedFrame = await frame.evaluate(() => ({ probe: window.__typedProbe, phase: document.documentElement.getAttribute('data-stage-facade-phase') }));
+    }
+
+    await step('typed projections: SillyTavern data members are ordinary values from the current mirror/identity; unknown members are undefined and mutation-isolated', async () => {
+      assert.equal(typedResult.state, 'complete'); assert.ok(typedResult.ack, 'typed ACK received');
+      assert.deepEqual(typedResult.ack.counts, { received: 1, executed: 1, failed: 0 }); assert.deepEqual(typedResult.ack.errors, []);
+      assert.ok(typedFrame, 'typed frame observable'); assert.equal(typedFrame.phase, 'complete');
+      const p = typedFrame.probe;
+      assert.equal(p.chatIsArray, true); assert.equal(p.chatLength, 3);
+      const rowKeys = 'extra,is_system,is_user,mes,name,send_date';
+      assert.deepEqual(p.rowKeys, [rowKeys, rowKeys, rowKeys]);
+      assert.deepEqual(p.rowValues, [
+        ['Synthetic Typed User', TYPED_USER_SECRET, true, false, '', 0],
+        ['Synthetic Typed Character', TYPED_ASSISTANT_SECRET, false, false, '', 0],
+        ['Synthetic Typed System', TYPED_SYSTEM_SECRET, false, true, '', 0],
+      ]);
+      assert.equal(p.chatId, 'session-synthetic-typed-001'); assert.equal(p.currentChatId, 'session-synthetic-typed-001');
+      assert.deepEqual(p.characters, { array: true, length: 1, keys: 'avatar,description,first_mes,name,personality,scenario', name: 'Synthetic Typed Character', avatar: 'none', cleared: true });
+      assert.equal(p.groupsEmpty, true); assert.equal(p.extensionPlain, true); assert.equal(p.metadataPlain, true);
+      assert.deepEqual(p.unknown, { type: 'undefined', value: true, descriptor: true, keysExclude: true });
+      assert.equal(p.descriptorsSafe, true); assert.equal(p.windowUnknown, true); assert.equal(p.windowFacilityDescriptors, true);
+      assert.equal(p.unknownTavernHelperStillCallable, true, 'TavernHelper unknown helper remains an unavailable Promise producer');
+      assert.equal(p.chatEditIsolated, true, 'script edits to SillyTavern.chat rows/array do not persist into the projection');
+      assert.equal(p.characterEditIsolated, true); assert.equal(p.groupsEditIsolated, true);
+      assert.deepEqual(p.settingsLocalNames, ['synthetic-projection-extension']); assert.deepEqual(p.metadataLocalNames, ['synthetic-metadata']);
+      const expectedContextKeys = ['chat','chatId','characters','groups','extensionSettings','chatMetadata','eventSource','eventTypes','event_types','getCurrentChatId','saveSettings','saveSettingsDebounced'].sort().join(',');
+      assert.equal(p.contextKeys, expectedContextKeys);
+      assert.equal(p.contextSafe, true); assert.equal(p.contextLeaksPrivatePrompt, false);
+      assert.deepEqual(p.getMessagesResult, { length: 3, keys: [ 'message,message_id,name,role', 'message,message_id,name,role', 'message,message_id,name,role' ], valuesUnchanged: true });
+      assert.equal(p.saveUndefined, true); assert.equal(p.debouncedUndefined, true); assert.equal(p.toastrShape, true); assert.equal(p.toastrUndefined, true);
+    });
+
+    await step('frame-local state: saveSettings/toastr return undefined, debounced saves coalesce then fire, and counters persist nothing', async () => {
+      const ackFacade = typedResult.ack.hostFacade;
+      assert.deepEqual(ackFacade.frameState, {
+        persisted: false, saveSettingsCalls: 2, saveSettingsDebouncedCalls: 3, saveSettingsDebouncedFired: 0, saveSettingsDebouncedCoalesced: 2,
+        saveSettingsDebouncedPending: true, saveSettingsDebounceDelayMs: 50, extensionSettingKeys: 1,
+        toastr: { total: 7, info: 2, success: 1, warning: 1, error: 1, show: 2 },
+      }, 'ACK counters: immediate saves, three debounced calls with two cancellations, one pending timer, kind-only toasts');
+      const api = ackFacade.apiCalls;
+      assert.equal(api.total, 1); assert.equal(api.succeeded, 1); assert.equal(api.rejected, 0); assert.equal(api.threw, 0); assert.equal(api.returnedMessageCount, 3);
+      assert.deepEqual(api.calls.map((entry) => ({ name: entry.name, count: entry.count, succeeded: entry.succeeded, rejected: entry.rejected, returnedMessageCount: entry.returnedMessageCount })), [{ name: 'getChatMessages', count: 1, succeeded: 1, rejected: 0, returnedMessageCount: 3 }]);
+      assert.ok(typedResult.telemetry.length >= 2, 'server sample arrives after timer fires');
+      const settled = typedResult.telemetry.find((entry) => entry.hostFacade.frameState.saveSettingsDebouncedFired === 1);
+      assert.ok(settled, 'debounced timer fired in a later sample');
+      assert.deepEqual(settled.hostFacade.frameState, {
+        persisted: false, saveSettingsCalls: 2, saveSettingsDebouncedCalls: 3, saveSettingsDebouncedFired: 1, saveSettingsDebouncedCoalesced: 2,
+        saveSettingsDebouncedPending: false, saveSettingsDebounceDelayMs: 50, extensionSettingKeys: 1,
+        toastr: { total: 7, info: 2, success: 1, warning: 1, error: 1, show: 2 },
+      }, 'only the last debounced save fires; no host persistence is claimed');
+    });
+
+    await step('typed privacy/isolation: frame-local mutations/settings/toasts never reach parent, host storage, DOM or diagnostics; no network request', async () => {
+      const valueDiagnostics = typedResult.telemetry.map(({ windowGlobals, dom, ...rest }) => ({ ...rest, windowGlobals: { ...windowGlobals, added: [] } }));
+      const serialized = JSON.stringify({ ack: typedResult.ack, telemetry: valueDiagnostics, events: typedResult.events });
+      for (const forbidden of TYPED_FORBIDDEN) assert.equal(serialized.includes(forbidden), false, 'typed diagnostics leaked ' + forbidden);
+      assert.equal(serialized.includes('synthetic-projection-extension'), false, 'frame-local settings namespace name is not logged');
+      assert.equal(typedResult.ack.hostFacade.frameState.saveSettingsDebouncedPending, true);
+      const host = await page.evaluate(() => ({
+        canary: window.__thHostCanary, calls: window.__thHostCalls,
+        tavernSame: window.TavernHelper === window.__thHostRefs.tavern, sillySame: window.SillyTavern === window.__thHostRefs.silly,
+        local: localStorage.getItem('__thHostLocal'), localKeys: localStorage.length, session: sessionStorage.getItem('__thHostSession'), sessionKeys: sessionStorage.length,
+        saveType: typeof window.saveSettings, debouncedType: typeof window.saveSettingsDebounced, toastType: typeof window.toastr,
+        node: document.getElementById('synthetic-th-facade-node'), bodyChildren: document.body.children.length, html: document.documentElement.outerHTML,
+      }));
+      assert.equal(host.canary, 'host-th-canary-original'); assert.ok(Object.values(host.calls).every((value) => value === 0), 'host helper canary called');
+      assert.equal(host.tavernSame, true); assert.equal(host.sillySame, true);
+      assert.equal(host.saveType, 'undefined'); assert.equal(host.debouncedType, 'undefined'); assert.equal(host.toastType, 'undefined');
+      assert.equal(host.local, 'host-original'); assert.equal(host.localKeys, 1); assert.equal(host.session, 'host-session-original'); assert.equal(host.sessionKeys, 1);
+      assert.equal(host.node, null); assert.equal(host.bodyChildren, 2, 'main plus one opaque iframe');
+      for (const forbidden of TYPED_FORBIDDEN) assert.ok(!host.html.includes(forbidden), 'host DOM leaked ' + forbidden);
+      assert.equal(typedSnapshot.chat.messages[0].content, TYPED_USER_SECRET); assert.equal(typedSnapshot.chat.messages[1].content, TYPED_ASSISTANT_SECRET); assert.equal(typedSnapshot.chat.messages[2].content, TYPED_SYSTEM_SECRET);
+      assert.equal(typedSnapshot.character.description, TYPED_PROMPT_SECRET); assert.equal(typedSnapshot.extensionSettings, undefined);
+      assert.deepEqual(requests, [], 'no HTTP request during typed projection, settings or toastr handling');
+      assert.equal(await page.locator('[data-testid="card-stage-th-facade-probe"]').getAttribute('sandbox'), 'allow-scripts');
+      console.log('  Evidence: typed frameState at ACK=' + JSON.stringify(typedResult.ack.hostFacade.frameState) + ', apiCalls=' + JSON.stringify(typedResult.ack.hostFacade.apiCalls));
     });
     if (result.ack) console.log('  Evidence: ack=' + JSON.stringify({ counts: result.ack.counts, errors: result.ack.errors }));
     if (last) {

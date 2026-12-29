@@ -129,7 +129,20 @@ export interface CardStageFacadeHostEventName {
   active: number;
 }
 
+export interface CardStageFacadeHostFrameState {
+  persisted: false;
+  saveSettingsCalls: number;
+  saveSettingsDebouncedCalls: number;
+  saveSettingsDebouncedFired: number;
+  saveSettingsDebouncedCoalesced: number;
+  saveSettingsDebouncedPending: boolean;
+  saveSettingsDebounceDelayMs: number;
+  extensionSettingKeys: number;
+  toastr: { total: number; info: number; success: number; warning: number; error: number; show: number };
+}
+
 export interface CardStageFacadeHostDiagnostics {
+  frameState: CardStageFacadeHostFrameState;
   apiCalls: {
     total: number;
     rejected: number;
@@ -342,6 +355,31 @@ function assertScripts(scripts: readonly CardStageRuntimeScript[]): void {
   }
 }
 
+const FACADE_IDENTITY_PLACEHOLDER = '__ITA_CARD_STAGE_FACADE_IDENTITY__';
+
+/** Only the session id and display name cross into the fixed bootstrap; no prompt, settings or lease token. */
+function cardStageFacadeIdentity(snapshot: CardStageSnapshot): { chatId: string; characterName: string } {
+  let chatId = '';
+  let characterName = '';
+  if (snapshot !== null && typeof snapshot === 'object' && !Array.isArray(snapshot)) {
+    const lease = (snapshot as unknown as Record<string, unknown>).lease;
+    if (lease !== null && typeof lease === 'object' && !Array.isArray(lease)) {
+      const candidate = (lease as Record<string, unknown>).sessionId;
+      if (typeof candidate === 'string') chatId = candidate.slice(0, 256);
+    }
+    const character = snapshot.character;
+    if (character !== null && typeof character === 'object' && !Array.isArray(character)) {
+      const candidate = (character as Record<string, unknown>).name;
+      if (typeof candidate === 'string') characterName = candidate.slice(0, 256);
+    }
+  }
+  return { chatId, characterName };
+}
+
+function scriptSafeJson(value: unknown): string {
+  return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (character) => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
+}
+
 /**
  * Extends the fixed inert transport document with a facade executor. The raw executor is removed,
  * so only the facade wrapper receives script text. Sources and snapshot never enter this markup.
@@ -359,7 +397,9 @@ export function buildCardStageFacadeSrcdoc(
   if (rawStart < 0 || bodyEnd <= rawStart) throw new Error('card stage facade could not replace the raw executor');
   const oldBody = '<body data-stage-execution="probe-only">';
   const newBody = '<body data-stage-execution="facade-experiment" data-stage-facade="memory-shadow">';
-  let document = base.slice(0, rawStart) + FACADE_BOOTSTRAP + '\n' + base.slice(bodyEnd);
+  const bootstrap = FACADE_BOOTSTRAP.replace(FACADE_IDENTITY_PLACEHOLDER, () => scriptSafeJson(cardStageFacadeIdentity(snapshot)));
+  if (bootstrap === FACADE_BOOTSTRAP) throw new Error('card stage facade identity could not be placed');
+  let document = base.slice(0, rawStart) + bootstrap + '\n' + base.slice(bodyEnd);
   if (!document.includes(oldBody)) throw new Error('card stage facade could not mark the execution document');
   document = document.replace(oldBody, newBody);
   return document;
@@ -458,6 +498,9 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   'use strict';
   var expectedNonce = document.documentElement.getAttribute('data-stage-nonce') || '';
   if (!/^[0-9a-f]{64}$/.test(expectedNonce)) return;
+  var SNAPSHOT_IDENTITY = ${FACADE_IDENTITY_PLACEHOLDER};
+  var snapshotChatId = SNAPSHOT_IDENTITY && typeof SNAPSHOT_IDENTITY.chatId === 'string' ? SNAPSHOT_IDENTITY.chatId : '';
+  var snapshotCharacterName = SNAPSHOT_IDENTITY && typeof SNAPSHOT_IDENTITY.characterName === 'string' ? SNAPSHOT_IDENTITY.characterName : '';
   var nativeWindow = window;
   var nativeParent = nativeWindow.parent;
   var nativePost = nativeParent && typeof nativeParent.postMessage === 'function' ? nativeParent.postMessage.bind(nativeParent) : null;
@@ -741,6 +784,67 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var hostEventTotals = { registrations: 0, emits: 0, removals: 0, activeListeners: 0, droppedNames: 0, droppedCalls: 0, droppedUnknownConstants: 0 };
   var hostEventRecords = new Map();
   var hostUnknownEventConstants = new Map();
+  var FRAME_SETTINGS_DEBOUNCE_MS = 50;
+  var MAX_TOAST_QUEUE = 32;
+  var frameStateTotals = {
+    saveSettingsCalls: 0, saveSettingsDebouncedCalls: 0, saveSettingsDebouncedFired: 0, saveSettingsDebouncedCoalesced: 0,
+    toastrTotal: 0, toastrInfo: 0, toastrSuccess: 0, toastrWarning: 0, toastrError: 0, toastrShow: 0
+  };
+  var saveSettingsDebounceTimer = null;
+  var hostExtensionSettings = {};
+  var hostChatMetadata = {};
+  var hostToastQueue = [];
+
+  // Settings are frame-local state only: no host storage RPC exists behind this facade.
+  function frameSaveSettings() {
+    bump(frameStateTotals, 'saveSettingsCalls');
+  }
+  function frameSaveSettingsDebounced() {
+    bump(frameStateTotals, 'saveSettingsDebouncedCalls');
+    if (saveSettingsDebounceTimer !== null) {
+      var previous = saveSettingsDebounceTimer;
+      saveSettingsDebounceTimer = null;
+      bump(frameStateTotals, 'saveSettingsDebouncedCoalesced');
+      try { if (nativeTimers.clearTimeout) nativeTimers.clearTimeout(previous); } catch (ignored) {}
+    }
+    if (!nativeTimers.setTimeout) return;
+    var id = nativeTimers.setTimeout(function () {
+      if (saveSettingsDebounceTimer !== id) return;
+      saveSettingsDebounceTimer = null;
+      bump(frameStateTotals, 'saveSettingsDebouncedFired');
+    }, FRAME_SETTINGS_DEBOUNCE_MS);
+    saveSettingsDebounceTimer = id;
+  }
+  function createHostToastr() {
+    var toastr = {};
+    var kinds = ['info', 'success', 'warning', 'error', 'show'];
+    for (var i = 0; i < kinds.length; i += 1) {
+      (function (kind) {
+        var counter = 'toastr' + kind.charAt(0).toUpperCase() + kind.slice(1);
+        toastr[kind] = function () {
+          bump(frameStateTotals, 'toastrTotal');
+          bump(frameStateTotals, counter);
+          if (hostToastQueue.length >= MAX_TOAST_QUEUE) hostToastQueue.shift();
+          hostToastQueue.push({ kind: kind });
+        };
+      })(kinds[i]);
+    }
+    return toastr;
+  }
+  function projectChatMessage(stored) {
+    return {
+      name: stored.name, mes: stored.message, is_user: stored.role === 'user', is_system: stored.role === 'system',
+      send_date: '', extra: {}
+    };
+  }
+  function projectChat() {
+    var result = [];
+    for (var i = 0; i < chatReadMessages.length; i += 1) result.push(projectChatMessage(chatReadMessages[i]));
+    return result;
+  }
+  function projectCharacter() {
+    return { name: snapshotCharacterName, avatar: 'none', description: '', personality: '', scenario: '', first_mes: '' };
+  }
 
   function TavernHelperUnavailableError(apiName) {
     var safeName = safeSymbol(apiName);
@@ -1172,34 +1276,35 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       }
     });
   }
-  function createHostSillyTavern(bus, constants) {
+  function createHostSillyTavern(bus, constants, saveSettings, saveSettingsDebounced) {
     var target = { eventSource: bus, eventTypes: constants, event_types: constants };
-    Object.defineProperty(target, 'extensionSettings', { value: undefined, enumerable: true, writable: false, configurable: false });
-    var known = ['getRequestHeaders', 'deleteLastMessage', 'stopGeneration', 'stopGenerationById', 'stopAllGeneration', 'generate', 'generateRaw', 'triggerSlash', 'getLastMessageId', 'getChatMessages', 'getLorebookEntries', 'getContext'];
+    target.extensionSettings = hostExtensionSettings;
+    target.chatMetadata = hostChatMetadata;
+    // Fresh ordinary projections: script edits can never reach the frame's frozen read model or the host.
+    Object.defineProperties(target, {
+      chat: { enumerable: true, configurable: true, get: function () { return projectChat(); } },
+      chatId: { enumerable: true, configurable: true, get: function () { return snapshotChatId; } },
+      characters: { enumerable: true, configurable: true, get: function () { return [projectCharacter()]; } },
+      groups: { enumerable: true, configurable: true, get: function () { return []; } }
+    });
+    target.getCurrentChatId = function () { return snapshotChatId; };
+    target.getContext = function () {
+      return {
+        chat: projectChat(), chatId: snapshotChatId, characters: [projectCharacter()], groups: [],
+        extensionSettings: hostExtensionSettings, chatMetadata: hostChatMetadata,
+        eventSource: bus, eventTypes: constants, event_types: constants,
+        getCurrentChatId: target.getCurrentChatId, saveSettings: saveSettings, saveSettingsDebounced: saveSettingsDebounced
+      };
+    };
+    var known = ['getRequestHeaders', 'deleteLastMessage', 'stopGeneration', 'stopGenerationById', 'stopAllGeneration', 'generate', 'generateRaw', 'triggerSlash', 'getLastMessageId', 'getChatMessages', 'getLorebookEntries'];
     for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('SillyTavern.' + known[i]);
     target.getLastMessageId = createReadApi('SillyTavern.getLastMessageId', false);
     target.getChatMessages = createReadApi('SillyTavern.getChatMessages', true);
-    var cache = new Map();
     return new Proxy(target, {
       get: function (ignored, property) {
         if (typeof property !== 'string') return Reflect.get(target, property);
-        var result;
-        if (Reflect.has(target, property)) result = Reflect.get(target, property);
-        else {
-          var inherited = Reflect.get(target, property);
-          if (inherited !== undefined) result = inherited;
-          else if (property === 'then' || property === 'toJSON') result = undefined;
-          else {
-            var cached = cache.get(property);
-            if (cached) result = cached;
-            else {
-              var apiName = API_IDENTIFIER_RE.test(property) ? 'SillyTavern.' + property : null;
-              var stub = createUnavailableApi(apiName);
-              if (apiName && cache.size < MAX_HOST_API_NAMES) cache.set(property, stub);
-              result = stub;
-            }
-          }
-        }
+        // Unknown SillyTavern members are absent (undefined), never fabricated callables.
+        var result = Reflect.get(target, property);
         recordPropertyRead('SillyTavern', property, result);
         return result;
       }
@@ -1217,8 +1322,11 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     provisions.eventTypes = constants;
     provisions.event_types = constants;
     provisions.tavern_events = constants;
+    provisions.saveSettings = frameSaveSettings;
+    provisions.saveSettingsDebounced = frameSaveSettingsDebounced;
+    provisions.toastr = createHostToastr();
     provisions.TavernHelper = createHostTavernHelper(bus, constants);
-    provisions.SillyTavern = createHostSillyTavern(bus, constants);
+    provisions.SillyTavern = createHostSillyTavern(bus, constants, frameSaveSettings, frameSaveSettingsDebounced);
     provisions.TavernHelperUnavailableError = TavernHelperUnavailableError;
     var bare = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
     for (var i = 0; i < bare.length; i += 1) {
@@ -1247,6 +1355,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var unknownConstants = [];
     hostUnknownEventConstants.forEach(function (entry) { unknownConstants.push({ name: entry.name, count: entry.count }); });
     return {
+      frameState: {
+        persisted: false,
+        saveSettingsCalls: frameStateTotals.saveSettingsCalls,
+        saveSettingsDebouncedCalls: frameStateTotals.saveSettingsDebouncedCalls,
+        saveSettingsDebouncedFired: frameStateTotals.saveSettingsDebouncedFired,
+        saveSettingsDebouncedCoalesced: frameStateTotals.saveSettingsDebouncedCoalesced,
+        saveSettingsDebouncedPending: saveSettingsDebounceTimer !== null,
+        saveSettingsDebounceDelayMs: FRAME_SETTINGS_DEBOUNCE_MS,
+        extensionSettingKeys: Object.keys(hostExtensionSettings).length,
+        toastr: { total: frameStateTotals.toastrTotal, info: frameStateTotals.toastrInfo, success: frameStateTotals.toastrSuccess, warning: frameStateTotals.toastrWarning, error: frameStateTotals.toastrError, show: frameStateTotals.toastrShow }
+      },
       apiCalls: { total: hostApiTotals.total, rejected: hostApiTotals.rejected, threw: hostApiTotals.threw, succeeded: hostApiTotals.succeeded, returnedMessageCount: hostApiTotals.returnedMessageCount, calls: calls, droppedNames: hostApiTotals.droppedNames, droppedCalls: hostApiTotals.droppedCalls },
       events: { registrations: hostEventTotals.registrations, emits: hostEventTotals.emits, removals: hostEventTotals.removals, activeListeners: hostEventTotals.activeListeners, names: names, droppedNames: hostEventTotals.droppedNames, droppedCalls: hostEventTotals.droppedCalls, unknownConstants: unknownConstants, droppedUnknownConstants: hostEventTotals.droppedUnknownConstants }
     };

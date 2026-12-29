@@ -442,7 +442,20 @@ function sanitizeHostFacade(raw) {
     if (count !== null) unknownConstants.push({ name: item.name, count });
   }
   const countOrZero = (value) => telemetryCount(value) ?? 0;
+  const s = raw.frameState && typeof raw.frameState === 'object' && !Array.isArray(raw.frameState) ? raw.frameState : {};
+  const toastr = s.toastr && typeof s.toastr === 'object' && !Array.isArray(s.toastr) ? s.toastr : {};
   return {
+    frameState: {
+      persisted: false,
+      saveSettingsCalls: countOrZero(s.saveSettingsCalls),
+      saveSettingsDebouncedCalls: countOrZero(s.saveSettingsDebouncedCalls),
+      saveSettingsDebouncedFired: countOrZero(s.saveSettingsDebouncedFired),
+      saveSettingsDebouncedCoalesced: countOrZero(s.saveSettingsDebouncedCoalesced),
+      saveSettingsDebouncedPending: telemetryFlag(s.saveSettingsDebouncedPending),
+      saveSettingsDebounceDelayMs: countOrZero(s.saveSettingsDebounceDelayMs),
+      extensionSettingKeys: countOrZero(s.extensionSettingKeys),
+      toastr: { total: countOrZero(toastr.total), info: countOrZero(toastr.info), success: countOrZero(toastr.success), warning: countOrZero(toastr.warning), error: countOrZero(toastr.error), show: countOrZero(toastr.show) },
+    },
     apiCalls: {
       total: countOrZero(a.total), rejected: countOrZero(a.rejected), threw: countOrZero(a.threw), succeeded: countOrZero(a.succeeded), returnedMessageCount: countOrZero(a.returnedMessageCount), calls,
       droppedNames: countOrZero(a.droppedNames), droppedCalls: countOrZero(a.droppedCalls),
@@ -627,7 +640,7 @@ const report = {
   startedAt: new Date().toISOString(),
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
-  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
+  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
@@ -879,6 +892,8 @@ async function main() {
     console.log('    hostFacade events: registrations=' + events.registrations + ' emits=' + events.emits + ' removals=' + events.removals + ' activeListeners=' + events.activeListeners + ' names=' + events.names.length + ' droppedNames=' + events.droppedNames + ' droppedCalls=' + events.droppedCalls + ' droppedUnknownConstants=' + events.droppedUnknownConstants);
     for (const event of events.names) console.log('      event ' + event.name + ' on=' + event.on + ' once=' + event.once + ' emit=' + event.emit + ' removed=' + event.removed + ' active=' + event.active);
     for (const entry of events.unknownConstants) console.log('      missing event constant ' + entry.name + ' x' + entry.count);
+    const frame = hostFacade.frameState;
+    console.log('    frameState (frame-local only, persisted=' + frame.persisted + '): saveSettings calls=' + frame.saveSettingsCalls + ' | saveSettingsDebounced calls=' + frame.saveSettingsDebouncedCalls + ' fired=' + frame.saveSettingsDebouncedFired + ' coalesced=' + frame.saveSettingsDebouncedCoalesced + ' pending=' + frame.saveSettingsDebouncedPending + ' delayMs=' + frame.saveSettingsDebounceDelayMs + ' | extensionSettingKeys=' + frame.extensionSettingKeys + ' | toastr total=' + frame.toastr.total + ' kinds=' + JSON.stringify({ info: frame.toastr.info, success: frame.toastr.success, warning: frame.toastr.warning, error: frame.toastr.error, show: frame.toastr.show }));
   } else console.log('    hostFacade unavailable or malformed in telemetry');
   console.log('    hostEdits: atAck=' + JSON.stringify(ackHostEdits) + ' latest=' + JSON.stringify(hostEdits) + ' | synthetic lifecycle schedule ' + report.scenario.hostLifecycle.schedule.map((entry) => entry.event + '@' + entry.delayMs + 'ms(' + entry.args + ')').join(', ') + ' posted=' + report.scenario.hostLifecycle.posted + ' sent=' + report.scenario.hostLifecycle.sent.join(','));
   console.log('    chatUpdates: atAck=' + JSON.stringify(ackChatUpdates) + ' latest=' + JSON.stringify(hostChatUpdates) + ' | synthetic revision ' + HOST_CHAT_UPDATE.revision + '@' + HOST_CHAT_UPDATE.delayMs + 'ms posted=' + hostChatUpdatesPosted + ' applied=' + report.gates.chatUpdateApplied);
