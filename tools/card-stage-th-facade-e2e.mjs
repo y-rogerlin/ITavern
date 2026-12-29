@@ -558,7 +558,7 @@ async function main() {
       assert.equal(p.chatEditIsolated, true, 'script edits to SillyTavern.chat rows/array do not persist into the projection');
       assert.equal(p.characterEditIsolated, true); assert.equal(p.groupsEditIsolated, true);
       assert.deepEqual(p.settingsLocalNames, ['synthetic-projection-extension']); assert.deepEqual(p.metadataLocalNames, ['synthetic-metadata']);
-      const expectedContextKeys = ['chat','chatId','characters','groups','extensionSettings','chatMetadata','eventSource','eventTypes','event_types','getCurrentChatId','saveSettings','saveSettingsDebounced'].sort().join(',');
+      const expectedContextKeys = ['chat','chatId','characters','groups','extensionSettings','chatMetadata','eventSource','eventTypes','event_types','getCurrentChatId','saveSettings','saveSettingsDebounced','callGenericPopup','POPUP_TYPE','POPUP_RESULT','characterId'].sort().join(',');
       assert.equal(p.contextKeys, expectedContextKeys);
       assert.equal(p.contextSafe, true); assert.equal(p.contextLeaksPrivatePrompt, false);
       assert.deepEqual(p.getMessagesResult, { length: 3, keys: [ 'message,message_id,name,role', 'message,message_id,name,role', 'message,message_id,name,role' ], valuesUnchanged: true });

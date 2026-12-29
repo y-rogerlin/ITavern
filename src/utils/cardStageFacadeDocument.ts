@@ -1591,8 +1591,195 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       }
     });
   }
+  // Upstream popup.js exposes these values through getContext(); SillyTavern.* mirrors the context here.
+  var POPUP_TYPE = Object.freeze({ TEXT: 1, CONFIRM: 2, INPUT: 3, DISPLAY: 4, CROP: 5 });
+  var POPUP_RESULT = Object.freeze({
+    AFFIRMATIVE: 1, NEGATIVE: 0, CANCELLED: null,
+    CUSTOM1: 1001, CUSTOM2: 1002, CUSTOM3: 1003, CUSTOM4: 1004, CUSTOM5: 1005,
+    CUSTOM6: 1006, CUSTOM7: 1007, CUSTOM8: 1008, CUSTOM9: 1009
+  });
+  // Upstream this_chid is the selected character's string index, or undefined when none is selected.
+  var currentCharacterId = snapshotCharacterName ? '0' : undefined;
+  var popupStyleNode = null;
+  var POPUP_STYLE_TEXT = [
+    '.popup{box-sizing:border-box;width:min(440px,calc(100vw - 32px));max-height:calc(100vh - 32px);margin:auto;padding:0;border:1px solid #4b5568;border-radius:10px;background:#1c2230;color:#eef2f8;font:14px/1.45 system-ui,-apple-system,"Segoe UI",sans-serif;box-shadow:0 18px 48px rgba(0,0,0,.55);overflow:hidden;}',
+    '.popup::backdrop{background:rgba(4,8,16,.62);}',
+    '.popup-body{display:flex;flex-direction:column;gap:12px;padding:16px;max-height:calc(100vh - 34px);overflow:auto;}',
+    '.popup-content{white-space:pre-wrap;overflow-wrap:anywhere;max-height:42vh;overflow:auto;}',
+    '.popup-input{box-sizing:border-box;display:block;width:100%;min-height:64px;resize:vertical;border:1px solid #566178;border-radius:6px;background:#111722;color:inherit;padding:8px 10px;font:inherit;}',
+    '.popup-controls{display:flex;justify-content:flex-end;gap:8px;flex-wrap:wrap;}',
+    '.popup-button-ok,.popup-button-cancel,.popup-button-close{appearance:none;border:1px solid #5d6b84;border-radius:6px;background:#2a3446;color:inherit;padding:7px 14px;font:inherit;cursor:pointer;}',
+    '.popup-button-ok,.popup-button-close{background:#3b6fd8;border-color:#5285eb;}',
+    '.popup-button-ok.menu_button_default,.popup-button-cancel.menu_button_default{outline:2px solid #b8d1ff;outline-offset:1px;}',
+    '.popup-button-close{position:absolute;top:6px;right:8px;padding:2px 8px;line-height:1.2;}',
+    '.popup-button-ok:hover,.popup-button-cancel:hover,.popup-button-close:hover{filter:brightness(1.14);}',
+    '.popup-button-ok:focus-visible,.popup-button-cancel:focus-visible,.popup-button-close:focus-visible,.popup-input:focus-visible{outline:2px solid #b8d1ff;outline-offset:2px;}'
+  ].join('');
+  // Styles live in the frame document only; no parent document or host stylesheet is touched.
+  function ensureFacadePopupStyle(doc) {
+    if (popupStyleNode !== null && popupStyleNode.isConnected === true) return;
+    var style = doc.createElement('style');
+    style.setAttribute('data-stage-facade-popup-style', 'frame-local');
+    style.textContent = POPUP_STYLE_TEXT;
+    (doc.head || doc.documentElement).appendChild(style);
+    popupStyleNode = style;
+  }
+  // String, Element and jQuery content is projected to plain text; markup is never interpolated.
+  function popupText(content) {
+    if (typeof content === 'string') return content;
+    if (content === null || content === undefined) return '';
+    if (typeof content === 'object') {
+      try {
+        if (typeof content.text === 'function') {
+          var text = content.text();
+          if (typeof text === 'string') return text;
+        }
+      } catch (ignored) {}
+      try {
+        if (typeof content.textContent === 'string') return content.textContent;
+      } catch (ignored) {}
+    }
+    return '';
+  }
+  // Frame-local, non-blocking modal with upstream completion values. No network, host state or host DOM is involved.
+  function callGenericPopup(content, type, inputValue, popupOptions) {
+    var apiName = 'SillyTavern.callGenericPopup';
+    recordHostApiCall(apiName, 'pending', arguments);
+    var popupDialog = null;
+    try {
+      if (type !== POPUP_TYPE.TEXT && type !== POPUP_TYPE.CONFIRM && type !== POPUP_TYPE.INPUT && type !== POPUP_TYPE.DISPLAY) {
+        recordHostApiCompletion(apiName, 'rejected', 0);
+        return NativePromise.reject(type === POPUP_TYPE.CROP ? new Error('ITA popup type is unsupported: CROP') : new TypeError('ITA popup type is invalid'));
+      }
+      if (popupOptions !== undefined && popupOptions !== null && typeof popupOptions !== 'object' && typeof popupOptions !== 'function') {
+        throw new TypeError('ITA popup options are invalid');
+      }
+      var options = popupOptions === undefined || popupOptions === null ? {} : popupOptions;
+      var doc = nativeWindow.document;
+      ensureFacadePopupStyle(doc);
+      var dialog = doc.createElement('dialog');
+      popupDialog = dialog;
+      dialog.className = 'popup';
+      dialog.setAttribute('role', 'dialog');
+      dialog.setAttribute('aria-modal', 'true');
+      dialog.setAttribute('aria-label', 'SillyTavern popup');
+      dialog.setAttribute('data-stage-facade-popup', type === POPUP_TYPE.TEXT ? 'text' : type === POPUP_TYPE.CONFIRM ? 'confirm' : type === POPUP_TYPE.INPUT ? 'input' : 'display');
+      dialog.setAttribute('data-popup-type', String(type));
+      var body = doc.createElement('div');
+      body.className = 'popup-body';
+      var contentNode = doc.createElement('div');
+      contentNode.className = 'popup-content';
+      contentNode.textContent = popupText(content);
+      if (type !== POPUP_TYPE.INPUT && typeof options.tooltip === 'string') contentNode.title = options.tooltip;
+      body.appendChild(contentNode);
+
+      var mainInput = null;
+      if (type === POPUP_TYPE.INPUT) {
+        mainInput = doc.createElement('textarea');
+        mainInput.className = 'popup-input text_pole result-control';
+        mainInput.setAttribute('data-result', '1');
+        mainInput.value = typeof inputValue === 'string' ? inputValue : inputValue === null || inputValue === undefined ? '' : String(inputValue);
+        var rows = typeof options.rows === 'number' && isFinite(options.rows) ? Math.floor(options.rows) : 1;
+        if (rows < 1) rows = 1;
+        if (rows > 32) rows = 32;
+        mainInput.rows = rows;
+        if (typeof options.placeholder === 'string') mainInput.placeholder = options.placeholder;
+        if (typeof options.tooltip === 'string') mainInput.title = options.tooltip;
+        mainInput.setAttribute('aria-label', typeof options.placeholder === 'string' && options.placeholder.length > 0 ? options.placeholder : 'Popup input');
+        body.appendChild(mainInput);
+      }
+
+      var defaultResult = options.defaultResult === undefined ? POPUP_RESULT.AFFIRMATIVE : options.defaultResult;
+      var okButton = null;
+      var cancelButton = null;
+      var closeButton = null;
+      var controls = null;
+      if (type === POPUP_TYPE.DISPLAY) {
+        closeButton = doc.createElement('button');
+        closeButton.type = 'button';
+        closeButton.className = 'popup-button-close right_menu_button';
+        closeButton.setAttribute('data-result', '0');
+        closeButton.setAttribute('aria-label', 'Close popup');
+        closeButton.title = 'Close popup';
+        closeButton.textContent = '×';
+      } else {
+        controls = doc.createElement('div');
+        controls.className = 'popup-controls';
+        var okLabel = type === POPUP_TYPE.CONFIRM ? 'Yes' : type === POPUP_TYPE.INPUT ? 'Save' : 'OK';
+        if (typeof options.okButton === 'string' && (options.okButton.length > 0 || type === POPUP_TYPE.TEXT)) okLabel = options.okButton;
+        var cancelLabel = type === POPUP_TYPE.CONFIRM ? 'No' : 'Cancel';
+        if (typeof options.cancelButton === 'string' && options.cancelButton.length > 0) cancelLabel = options.cancelButton;
+        if (options.okButton !== false) {
+          okButton = doc.createElement('button');
+          okButton.type = 'button';
+          okButton.className = 'popup-button-ok menu_button result-control';
+          okButton.setAttribute('data-result', '1');
+          okButton.textContent = okLabel;
+          if (defaultResult === POPUP_RESULT.AFFIRMATIVE) okButton.classList.add('menu_button_default');
+          controls.appendChild(okButton);
+        }
+        var showCancel = type === POPUP_TYPE.TEXT
+          ? options.cancelButton === true || (typeof options.cancelButton === 'string' && options.cancelButton.length > 0)
+          : options.cancelButton !== false;
+        if (showCancel) {
+          cancelButton = doc.createElement('button');
+          cancelButton.type = 'button';
+          cancelButton.className = 'popup-button-cancel menu_button result-control';
+          cancelButton.setAttribute('data-result', '0');
+          cancelButton.textContent = cancelLabel;
+          if (defaultResult === POPUP_RESULT.NEGATIVE) cancelButton.classList.add('menu_button_default');
+          controls.appendChild(cancelButton);
+        }
+        if (controls.childNodes.length > 0) body.appendChild(controls);
+      }
+      dialog.appendChild(body);
+      if (closeButton !== null) dialog.appendChild(closeButton);
+
+      var settled = false;
+      var resolvePopup = null;
+      var promise = new NativePromise(function (resolve) { resolvePopup = resolve; });
+      function complete(result) {
+        if (settled) return;
+        settled = true;
+        var value = result;
+        if (type === POPUP_TYPE.INPUT) {
+          if (typeof result === 'number' && result >= POPUP_RESULT.AFFIRMATIVE) value = mainInput !== null ? mainInput.value : '';
+          else if (result === POPUP_RESULT.NEGATIVE) value = false;
+          else value = null;
+        }
+        try { if (dialog.open === true && typeof dialog.close === 'function') dialog.close(); } catch (ignored) {}
+        if (dialog.parentNode) dialog.parentNode.removeChild(dialog);
+        recordHostApiCompletion(apiName, 'succeeded', 0);
+        resolvePopup(value);
+      }
+      if (okButton !== null) okButton.addEventListener('click', function () { complete(POPUP_RESULT.AFFIRMATIVE); });
+      if (cancelButton !== null) cancelButton.addEventListener('click', function () { complete(POPUP_RESULT.NEGATIVE); });
+      if (closeButton !== null) closeButton.addEventListener('click', function () { complete(POPUP_RESULT.NEGATIVE); });
+      dialog.addEventListener('cancel', function (event) { event.preventDefault(); complete(POPUP_RESULT.CANCELLED); });
+      if (mainInput !== null) {
+        dialog.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter' && (event.ctrlKey || (!event.shiftKey && mainInput.rows <= 1))) {
+            event.preventDefault();
+            complete(POPUP_RESULT.AFFIRMATIVE);
+          }
+        });
+      }
+      doc.body.appendChild(dialog);
+      if (typeof dialog.showModal === 'function') dialog.showModal();
+      else dialog.setAttribute('open', '');
+      var focusTarget = mainInput !== null ? mainInput : defaultResult === POPUP_RESULT.AFFIRMATIVE && okButton !== null ? okButton : defaultResult === POPUP_RESULT.NEGATIVE && cancelButton !== null ? cancelButton : closeButton;
+      if (focusTarget !== null && typeof focusTarget.focus === 'function') {
+        try { focusTarget.focus({ preventScroll: true }); } catch (ignored) { try { focusTarget.focus(); } catch (ignoredAgain) {} }
+      }
+      return promise;
+    } catch (error) {
+      if (popupDialog !== null && popupDialog.parentNode) popupDialog.parentNode.removeChild(popupDialog);
+      recordHostApiCompletion(apiName, 'threw', 0);
+      return NativePromise.reject(error);
+    }
+  }
   function createHostSillyTavern(bus, constants, saveSettings, saveSettingsDebounced) {
-    var target = { eventSource: bus, eventTypes: constants, event_types: constants };
+    var target = { eventSource: bus, eventTypes: constants, event_types: constants, POPUP_TYPE: POPUP_TYPE, POPUP_RESULT: POPUP_RESULT, callGenericPopup: callGenericPopup };
     target.extensionSettings = hostExtensionSettings;
     target.chatMetadata = hostChatMetadata;
     // Fresh ordinary projections: script edits can never reach the frame's frozen read model or the host.
@@ -1600,7 +1787,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       chat: { enumerable: true, configurable: true, get: function () { return projectChat(); } },
       chatId: { enumerable: true, configurable: true, get: function () { return snapshotChatId; } },
       characters: { enumerable: true, configurable: true, get: function () { return [projectCharacter()]; } },
-      groups: { enumerable: true, configurable: true, get: function () { return []; } }
+      groups: { enumerable: true, configurable: true, get: function () { return []; } },
+      this_chid: { enumerable: true, configurable: true, get: function () { return currentCharacterId; } }
     });
     target.getCurrentChatId = function () { return snapshotChatId; };
     target.getContext = function () {
@@ -1608,7 +1796,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         chat: projectChat(), chatId: snapshotChatId, characters: [projectCharacter()], groups: [],
         extensionSettings: hostExtensionSettings, chatMetadata: hostChatMetadata,
         eventSource: bus, eventTypes: constants, event_types: constants,
-        getCurrentChatId: target.getCurrentChatId, saveSettings: saveSettings, saveSettingsDebounced: saveSettingsDebounced
+        getCurrentChatId: target.getCurrentChatId, saveSettings: saveSettings, saveSettingsDebounced: saveSettingsDebounced,
+        callGenericPopup: callGenericPopup, POPUP_TYPE: POPUP_TYPE, POPUP_RESULT: POPUP_RESULT, characterId: currentCharacterId
       };
     };
     var known = ['getRequestHeaders', 'deleteLastMessage', 'stopGeneration', 'stopGenerationById', 'stopAllGeneration', 'generate', 'generateRaw', 'triggerSlash', 'getLastMessageId', 'getChatMessages', 'getLorebookEntries'];

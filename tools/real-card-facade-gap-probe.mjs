@@ -76,6 +76,14 @@ const CLICK_KNOWN_SELECTORS = {
   '#extensionsMenu': '#extensionsMenu', '#guzhenren_v90-menu-item': '#guzhenren_v90-menu-item', '.extension_container.interactable': '.extension_container.interactable',
 };
 const CLICK_ROLE_RE = /^[a-z][a-z0-9_-]{0,31}$/;
+// Optional post-menu popup handling. Only an allowlisted generic CONFIRM is affirmed; sensitive
+// confirmations may be declined. INPUT/TEXT/DISPLAY popups are inspected (lengths/shape only) and left open.
+const POPUP_CONFIRM_ENABLED = process.env.FACADE_PROBE_CONFIRM !== '0';
+const POPUP_CONFIRM_MAX_ACTIONS = Number.isFinite(Number(process.env.FACADE_CONFIRM_MAX)) ? Math.max(0, Math.min(2, Math.floor(Number(process.env.FACADE_CONFIRM_MAX)))) : 2;
+const POPUP_CONFIRM_WAIT_MS = Number.isFinite(Number(process.env.FACADE_CONFIRM_WAIT_MS)) ? Math.max(50, Math.min(3000, Math.floor(Number(process.env.FACADE_CONFIRM_WAIT_MS)))) : 1200;
+const POPUP_CONFIRM_DELAY_MS = Number.isFinite(Number(process.env.FACADE_CONFIRM_DELAY_MS)) ? Math.max(0, Math.min(1000, Math.floor(Number(process.env.FACADE_CONFIRM_DELAY_MS)))) : 150;
+const POPUP_FACADE_TYPES = new Set(['text', 'confirm', 'input', 'display', 'unknown']);
+const POPUP_BLOCKED_CATEGORIES = ['credentials', 'permission', 'destructive', 'external', 'model-cost'];
 // Synthetic, argument-free lifecycle notifications after synchronous execution has acknowledged.
 // These are diagnostics only: they carry no model output, chat data or message content.
 const HOST_LIFECYCLE_SCHEDULE = [
@@ -735,11 +743,166 @@ function selectStageEntryInFrame(args) {
   for (var i = 0; i < fallback.length; i += 1) { if (rendered(fallback[i])) { index = i; break; } }
   return { observed: true, found: index >= 0, strategy: index >= 0 ? 'fallback-visible-container' : null, primaryExists: primaryExists, primaryVisible: primaryVisible, fallbackMatches: fallback.length, target: index >= 0 ? describe(fallback[index]) : null };
 }
+/** Runs in the Playwright frame: classifies the topmost dialog without returning any label or body text. */
+function inspectPopupConfirmInFrame() {
+  function rendered(element) {
+    try {
+      if (!element || element.isConnected !== true) return false;
+      var style = window.getComputedStyle(element);
+      if (!style || style.display === 'none' || style.visibility === 'hidden' || style.visibility === 'collapse') return false;
+      var rect = element.getBoundingClientRect();
+      return rect.width > 0 && rect.height > 0;
+    } catch (ignored) { return false; }
+  }
+  function rawText(element) {
+    try { var value = element && element.textContent; return typeof value === 'string' ? value : ''; } catch (ignored) { return ''; }
+  }
+  function normalizeLabel(element) { return rawText(element).replace(/\s+/g, ' ').trim().toLowerCase(); }
+  var AFFIRMATIVE = ['yes', 'y', 'ok', 'okay', 'confirm', 'continue', 'proceed', 'agree', 'accept', 'initialize', 'init', 'start', 'got it', 'understood', 'i agree', 'i understand', 'yes, continue', '确定', '确认', '继续', '同意', '开始', '初始化', '是的', '好', '好的', '继续吧', '确定继续', 'sí', 'si', 'confirmar', 'continuar', 'aceptar', 'oui', 'confirmer', 'continuer', 'accepter', 'ja', 'bestätigen', 'weiter', 'zustimmen', 'はい', '確認', '続ける', '同意する', '예', '확인', '계속', '동의'];
+  var BLOCKED = {
+    credentials: ['password', 'passphrase', 'passcode', 'credential', 'credentials', 'secret', 'api key', 'api-key', 'apikey', 'api_key', 'access token', 'auth token', 'token', 'login', 'log in', 'sign in', 'authenticate', 'authentication', 'cookie', 'cookies', 'private key', '密码', '口令', '凭据', '凭证', '令牌', '密钥', '私钥', '登录'],
+    permission: ['permission', 'permissions', 'privilege', 'privileges', 'authorize', 'authorization', 'authorise', 'grant access', 'allow access', 'access to', 'trust this', '信任', '授权', '权限', '允许访问', '授予'],
+    destructive: ['delete', 'erase', 'remove', 'overwrite', 'wipe', 'destroy', 'reset', 'uninstall', 'format', 'drop table', 'purge', 'truncate', '删除', '清除', '清空', '覆盖', '重置', '卸载', '销毁', '格式化'],
+    external: ['external', 'network', 'internet', 'upload', 'download', 'install', 'execute', 'run command', 'shell', 'payment', 'purchase', 'credit card', 'bank', '转账', '支付', '付款', '购买', '外部', '网络', '上传', '下载', '安装', '执行', '命令'],
+    'model-cost': ['generate', 'generation', 'model call', 'api call', 'api request', 'cost', 'credits', 'billing', 'spend', 'paid', 'premium', '付费', '费用', '消耗', '扣费', '模型调用', '生成', '收费'],
+  };
+  function hasTerm(text, term) {
+    if (/^[\x20-\x7e]+$/.test(term)) {
+      var escaped = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      return new RegExp('(^|[^a-z0-9_])' + escaped + '([^a-z0-9_]|$)').test(text);
+    }
+    return text.indexOf(term) >= 0;
+  }
+  var allPopups = Array.prototype.slice.call(document.querySelectorAll('.popup'));
+  var visiblePopups = allPopups.filter(rendered);
+  var dialog = null;
+  for (var i = visiblePopups.length - 1; i >= 0; i -= 1) {
+    if (visiblePopups[i].hasAttribute('data-stage-facade-popup')) { dialog = visiblePopups[i]; break; }
+  }
+  if (!dialog) return { observed: false, unmanagedVisible: visiblePopups.length, popupCount: allPopups.length };
+  var typeToken = dialog.getAttribute('data-stage-facade-popup') || '';
+  var facadeType = ['text', 'confirm', 'input', 'display'].indexOf(typeToken) >= 0 ? typeToken : 'unknown';
+  var content = dialog.querySelector('.popup-content');
+  var ok = dialog.querySelector('.popup-button-ok');
+  var cancel = dialog.querySelector('.popup-button-cancel');
+  var close = dialog.querySelector('.popup-button-close');
+  var okLabel = normalizeLabel(ok);
+  var inputs = dialog.querySelectorAll('input, textarea, select');
+  var visibleInputs = Array.prototype.filter.call(inputs, rendered);
+  var rect = dialog.getBoundingClientRect();
+  var text = rawText(dialog).toLowerCase();
+  var blockedCategories = [];
+  Object.keys(BLOCKED).forEach(function (category) {
+    var terms = BLOCKED[category];
+    for (var t = 0; t < terms.length; t += 1) {
+      if (hasTerm(text, terms[t])) { blockedCategories.push(category); break; }
+    }
+  });
+  var rawRole = dialog.getAttribute('role');
+  rawRole = typeof rawRole === 'string' ? rawRole.trim().toLowerCase() : '';
+  return {
+    observed: true, unmanagedVisible: Math.max(0, visiblePopups.length - 1), popupCount: allPopups.length,
+    facadeType: facadeType, tag: dialog.tagName.toLowerCase() === 'dialog' ? 'dialog' : 'other',
+    role: /^[a-z][a-z0-9_-]{0,31}$/.test(rawRole) ? rawRole : null, ariaModal: dialog.getAttribute('aria-modal') === 'true',
+    open: dialog.open === true, rendered: rendered(dialog), rectWidth: Math.round(rect.width), rectHeight: Math.round(rect.height),
+    contentLength: content ? rawText(content).length : 0, contentChildElements: content ? content.childElementCount : 0,
+    ok: { present: !!ok, visible: !!ok && rendered(ok), result: ok ? ok.getAttribute('data-result') : null, labelLength: rawText(ok).length, labelAllowed: AFFIRMATIVE.indexOf(okLabel) >= 0 },
+    cancel: { present: !!cancel, visible: !!cancel && rendered(cancel), result: cancel ? cancel.getAttribute('data-result') : null, labelLength: rawText(cancel).length },
+    close: { present: !!close, visible: !!close && rendered(close) },
+    inputs: { total: inputs.length, visible: visibleInputs.length },
+    blockedCategories: blockedCategories
+  };
+}
+function sanitizePopupInspection(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw) || typeof raw.observed !== 'boolean') return null;
+  const count = (value) => telemetryCount(value) ?? 0;
+  const unmanagedVisible = count(raw.unmanagedVisible);
+  const popupCount = count(raw.popupCount);
+  if (raw.observed !== true) return { observed: false, unmanagedVisible, popupCount };
+  const button = (value) => {
+    const item = value && typeof value === 'object' && !Array.isArray(value) ? value : {};
+    return { present: item.present === true, visible: item.visible === true, result: item.result === '1' || item.result === '0' || item.result === 'null' ? item.result : null, labelLength: count(item.labelLength), ...(item.labelAllowed !== undefined ? { labelAllowed: item.labelAllowed === true } : {}) };
+  };
+  const inputs = raw.inputs && typeof raw.inputs === 'object' && !Array.isArray(raw.inputs) ? raw.inputs : {};
+  const rawBlocked = Array.isArray(raw.blockedCategories) ? raw.blockedCategories : [];
+  return {
+    observed: true, unmanagedVisible, popupCount,
+    facadeType: typeof raw.facadeType === 'string' && POPUP_FACADE_TYPES.has(raw.facadeType) ? raw.facadeType : 'unknown',
+    tag: raw.tag === 'dialog' ? 'dialog' : 'other',
+    role: typeof raw.role === 'string' && CLICK_ROLE_RE.test(raw.role) ? raw.role : null,
+    ariaModal: raw.ariaModal === true, open: raw.open === true, rendered: raw.rendered === true,
+    rectWidth: count(raw.rectWidth), rectHeight: count(raw.rectHeight), contentLength: count(raw.contentLength), contentChildElements: count(raw.contentChildElements),
+    ok: button(raw.ok), cancel: button(raw.cancel), close: { present: !!raw.close && raw.close.present === true, visible: !!raw.close && raw.close.visible === true },
+    inputs: { total: count(inputs.total), visible: count(inputs.visible) },
+    blockedCategories: POPUP_BLOCKED_CATEGORIES.filter((category) => rawBlocked.includes(category)),
+  };
+}
+function decidePopupAction(inspection) {
+  if (!inspection || inspection.observed !== true) return { action: 'stop', reason: inspection && inspection.unmanagedVisible > 0 ? 'unmanaged-popup-visible' : 'no-popup' };
+  if (inspection.unmanagedVisible > 0) return { action: 'stop', reason: 'unmanaged-popup-visible' };
+  if (!inspection.rendered || inspection.open !== true) return { action: 'stop', reason: 'popup-not-rendered' };
+  if (inspection.facadeType !== 'confirm') return { action: 'stop', reason: inspection.facadeType === 'input' ? 'input-popup-not-filled' : inspection.facadeType === 'display' ? 'display-popup-not-dismissed' : inspection.facadeType === 'text' ? 'text-popup-not-dismissed' : 'unknown-popup-type' };
+  if (inspection.inputs.visible > 0 || inspection.inputs.total > 0) return { action: 'stop', reason: 'popup-requests-input' };
+  if (inspection.blockedCategories.length > 0) {
+    if (inspection.cancel.visible) return { action: 'cancel', reason: 'sensitive-confirm-declined' };
+    return { action: 'stop', reason: 'sensitive-confirm-no-cancel-button' };
+  }
+  if (!inspection.ok.visible || inspection.ok.labelAllowed !== true) return { action: 'stop', reason: 'affirmative-label-not-allowlisted' };
+  if (!inspection.cancel.visible) return { action: 'stop', reason: 'cancel-button-not-visible' };
+  return { action: 'confirm', reason: 'generic-initialization-confirm' };
+}
+async function runPopupConfirmations(page, frame) {
+  const evidence = {
+    enabled: true, observed: false, maxActions: POPUP_CONFIRM_MAX_ACTIONS, actionCount: 0, confirmClicks: 0, cancelClicks: 0,
+    waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, reason: null, actions: [],
+    policy: 'Only a rendered facade CONFIRM with an allowlisted affirmative caption, no input, and no credential/permission/destructive/external/model-cost term is affirmed. Sensitive CONFIRMs are declined; INPUT/TEXT/DISPLAY are reported and left untouched. Labels/body are never returned, only lengths, flags and fixed categories.',
+  };
+  const frameLocator = page.frameLocator(CLICK_FRAME_SELECTOR);
+  for (let index = 0; index < POPUP_CONFIRM_MAX_ACTIONS; index += 1) {
+    const deadline = Date.now() + POPUP_CONFIRM_WAIT_MS;
+    let inspection = null;
+    while (Date.now() < deadline) {
+      try { inspection = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { inspection = null; }
+      if (inspection !== null && (inspection.observed || inspection.unmanagedVisible > 0 || inspection.popupCount > 0)) break;
+      await sleep(25);
+    }
+    if (inspection === null || (!inspection.observed && inspection.unmanagedVisible === 0 && inspection.popupCount === 0)) {
+      evidence.reason = index === 0 ? 'no-popup-observed' : 'no-further-popup';
+      return evidence;
+    }
+    evidence.observed = true;
+    const decision = decidePopupAction(inspection);
+    const record = { index, decision: decision.action, reason: decision.reason, executed: false, inspection, click: null };
+    evidence.actions.push(record);
+    if (decision.action !== 'confirm' && decision.action !== 'cancel') {
+      evidence.reason = decision.reason;
+      return evidence;
+    }
+    const buttonSelector = decision.action === 'confirm' ? '.popup-button-ok' : '.popup-button-cancel';
+    const began = Date.now();
+    try {
+      await frameLocator.locator('.popup[data-stage-facade-popup="confirm"] ' + buttonSelector).last().click({ timeout: 2500 });
+      record.executed = true; record.click = { succeeded: true, durationMs: Date.now() - began, trustedPointer: true };
+      evidence.actionCount += 1;
+      if (decision.action === 'confirm') evidence.confirmClicks += 1; else evidence.cancelClicks += 1;
+    } catch (error) {
+      record.executed = true; record.click = { succeeded: false, durationMs: Date.now() - began, trustedPointer: true, error: sanitizeClickError(error) };
+      evidence.reason = 'popup-click-failed';
+      return evidence;
+    }
+    await sleep(POPUP_CONFIRM_DELAY_MS);
+    let after = null;
+    try { after = sanitizePopupInspection(await frame.evaluate(inspectPopupConfirmInFrame)); } catch { after = null; }
+    record.after = after === null ? { observed: null } : { observed: after.observed, popupCount: after.popupCount };
+  }
+  evidence.reason = 'max-actions-reached';
+  return evidence;
+}
 async function runStageClick(page, stateKey) {
   const out = {
     enabled: true, mechanism: 'Playwright frame locator locator.click (trusted browser pointer input, not script evaluation)', ackObserved: false,
     config: { primarySelector: CLICK_PRIMARY_SELECTOR, fallbackSelector: CLICK_FALLBACK_SELECTOR, waitForEntryAfterAckMs: CLICK_WAIT_MS, sampleOffsetsAfterClickMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS },
-    click: { attempted: false, succeeded: false }, samples: [], dialogs: null, loadedTextReturned: false,
+    click: { attempted: false, succeeded: false }, popupConfirmations: null, samples: [], dialogs: null, loadedTextReturned: false,
   };
   try {
     const ackDeadline = Date.now() + TIMEOUT_MS + 1500;
@@ -797,6 +960,12 @@ async function runStageClick(page, stateKey) {
     const clickedEpochMs = Date.now();
     out.clickedAtEpochMs = clickedEpochMs;
     out.ackObservedAtEpochMs = ackObservedEpochMs;
+    if (POPUP_CONFIRM_ENABLED) {
+      if (out.click.attempted && out.click.succeeded) out.popupConfirmations = await runPopupConfirmations(page, frame);
+      else out.popupConfirmations = { enabled: true, observed: false, reason: 'initial-click-not-dispatched', actions: [], actionCount: 0, confirmClicks: 0, cancelClicks: 0 };
+    } else {
+      out.popupConfirmations = { enabled: false, observed: false, reason: 'disabled-by-env', actions: [], actionCount: 0, confirmClicks: 0, cancelClicks: 0 };
+    }
     let lastSnapshot = null;
     for (const offset of CLICK_SAMPLE_OFFSETS_MS) {
       const remaining = clickedEpochMs + offset - Date.now();
@@ -1018,8 +1187,8 @@ const report = {
   startedAt: new Date().toISOString(),
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
-  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
-  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
+  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and known SillyTavern member stubs', 'typed TavernHelper read-only lorebook projections (getCurrentCharPrimaryLorebook/getLorebookEntries)', 'typed SillyTavern read-only projections (chat/chatId/characters/groups/extensionSettings/chatMetadata/getContext)', 'frame-local saveSettings/saveSettingsDebounced/toastr counters (no host persistence)', 'frame-local SillyTavern popup modal with frozen POPUP_TYPE/POPUP_RESULT, callGenericPopup and string this_chid (no native alert/confirm, no host writes)'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
+  click: { enabled: CLICK_ENABLED, mechanism: 'post-ACK Playwright locator.click in the opaque frame; structural DOM snapshots only', waitMs: CLICK_WAIT_MS, sampleOffsetsMs: CLICK_SAMPLE_OFFSETS_MS, observeMs: CLICK_OBSERVE_MS, selectors: { primary: CLICK_PRIMARY_SELECTOR, fallback: CLICK_FALLBACK_SELECTOR }, popupConfirm: { enabled: POPUP_CONFIRM_ENABLED, maxActions: POPUP_CONFIRM_MAX_ACTIONS, waitMs: POPUP_CONFIRM_WAIT_MS, delayMs: POPUP_CONFIRM_DELAY_MS, policy: 'allowlisted generic CONFIRM only; sensitive CONFIRM may be declined; INPUT/TEXT/DISPLAY never auto-clicked; lengths/flags/categories only, never label or body text' }, telemetrySource: 'existing final facade sample at ~3000ms after execution plus independent read-only DOM snapshots after click' },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   snapshotLorebook: null,
@@ -1348,6 +1517,18 @@ async function main() {
       console.log('      visible body ids: listed=' + finalView.visibleBodyIds.length + ' totalSafeIds=' + finalView.visibleBodyIdsTotal + ' omitted=' + finalView.visibleBodyIdsOmitted + ' | bodyChildrenTotal=' + finalView.bodyChildrenTotal);
       for (const entry of finalView.visibleBodyIds) console.log('        visible-body-id: ' + formatClickDescriptor(entry));
       for (const entry of finalView.bodyChildren) console.log('        body-child: ' + formatClickDescriptor(entry));
+    }
+    if (clickEvidence.popupConfirmations) {
+      const popup = clickEvidence.popupConfirmations;
+      console.log('      popup confirmations: enabled=' + popup.enabled + ' observed=' + popup.observed + ' reason=' + popup.reason + ' actions=' + popup.actionCount + ' confirmClicks=' + popup.confirmClicks + ' cancelClicks=' + popup.cancelClicks + ' maxActions=' + popup.maxActions);
+      for (const action of popup.actions) {
+        const inspected = action.inspection;
+        const ok = inspected && inspected.ok ? inspected.ok : null;
+        const cancelInfo = inspected && inspected.cancel ? inspected.cancel : null;
+        console.log('        popup#' + action.index + ' decision=' + action.decision + ' reason=' + action.reason + ' executed=' + action.executed + ' | observed=' + inspected.observed + ' type=' + inspected.facadeType + ' tag=' + inspected.tag + ' role=' + (inspected.role ?? 'none') + ' ariaModal=' + inspected.ariaModal + ' open=' + inspected.open + ' rendered=' + inspected.rendered + ' rect=' + inspected.rectWidth + 'x' + inspected.rectHeight + ' contentLength=' + inspected.contentLength + ' contentChildren=' + inspected.contentChildElements + ' inputs=' + inspected.inputs.visible + '/' + inspected.inputs.total + ' blocked=' + JSON.stringify(inspected.blockedCategories));
+        if (ok) console.log('          ok present=' + ok.present + ' visible=' + ok.visible + ' result=' + (ok.result ?? 'none') + ' labelLength=' + ok.labelLength + ' labelAllowlisted=' + ok.labelAllowed + ' | cancel present=' + (cancelInfo ? cancelInfo.present : false) + ' visible=' + (cancelInfo ? cancelInfo.visible : false) + ' result=' + (cancelInfo ? (cancelInfo.result ?? 'none') : 'none') + ' labelLength=' + (cancelInfo ? cancelInfo.labelLength : 0));
+        if (action.click) console.log('          click: succeeded=' + action.click.succeeded + ' trustedPointer=' + action.click.trustedPointer + ' durationMs=' + action.click.durationMs + (action.click.error ? ' error=' + action.click.error.name + '/' + action.click.error.category : '') + ' | after=' + JSON.stringify(action.after || null));
+      }
     }
     const delta = clickEvidence.telemetryAfterClick?.helperCallsSinceAck;
     if (delta) {
