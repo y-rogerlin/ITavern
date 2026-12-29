@@ -197,7 +197,8 @@ async function main() {
       assert.equal(custom.tag, 'x-synthetic-widget'); assert.equal(custom.display, 'none'); assert.ok(custom.attributeKeys.includes('hidden')); assert.equal(custom.textLength, CUSTOM_TEXT.length);
       assert.ok(structure.bodyChildren.some((entry) => entry.tag === 'main' && entry.id === 'stage' && entry.display === 'flex'));
       assert.deepEqual(Object.keys(structure.selectors).sort(), [...CARD_STAGE_FACADE_STRUCTURE_SELECTORS].sort());
-      for (const selector of CARD_STAGE_FACADE_STRUCTURE_SELECTORS) assert.equal(structure.selectors[selector], false, 'synthetic host exposes no ST root ' + selector);
+      const skeletonSelectors = new Set(['#chat', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '#form_sheld', '#movingDivs', '#movingDivsInner', '#top-settings-holder', '#top-bar', '#extensionsMenu']);
+      for (const selector of CARD_STAGE_FACADE_STRUCTURE_SELECTORS) assert.equal(structure.selectors[selector], skeletonSelectors.has(selector), 'only fixed empty ST roots are present: ' + selector);
       assert.equal(last.windowGlobals.observed, true); assert.ok(last.windowGlobals.baselineCount > 0); assert.ok(last.windowGlobals.added.includes('__syntheticStructureGlobal')); assert.equal(last.windowGlobals.omitted, 0);
     });
 

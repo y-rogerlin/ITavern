@@ -25,7 +25,7 @@ export const CARD_STAGE_FACADE_CHAT_UPDATE_TYPE = 'itavern-stage-chat-update';
 /** Host-to-frame lifecycle delivery is deliberately narrower than the in-frame event bus. */
 export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed', 'generation_ended', 'generation_after_commands'] as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
-export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '.mes', '.mes_block', '.mes_text'] as const;
+export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '#form_sheld', '#movingDivs', '#movingDivsInner', '#top-settings-holder', '#top-bar', '#extensionsMenu', '.mes', '.mes_block', '.mes_text'] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_LIMITS = { elements: 40, bodyChildren: 40, classes: 16, attributeKeys: 16, parentChain: 10, windowGlobals: 64, lastDelays: 8, tokenLength: 64 } as const;
 export const CARD_STAGE_FACADE_PROPERTY_READ_LABELS = ['window', 'document', 'TavernHelper', 'SillyTavern', 'eventTypes'] as const;
 export const CARD_STAGE_FACADE_PROPERTY_READ_KINDS = ['undefined', 'function', 'object', 'string', 'number', 'boolean', 'other'] as const;
@@ -414,6 +414,23 @@ function scriptSafeJson(value: unknown): string {
   return JSON.stringify(value).replace(/[<>&\u2028\u2029]/g, (character) => '\\u' + character.charCodeAt(0).toString(16).padStart(4, '0'));
 }
 
+// Frame-local, empty SillyTavern-shaped roots for card feature detection and UI mounting. They carry
+// no chat rows, handlers or host references; the only interactive default (the textarea) is neutralized
+// and inert, and #chat only reserves a minimal transparent line so cards can mount their own visible UI.
+const FACADE_SKELETON_STYLE = '<style data-stage-facade-skeleton="empty-st-roots">'
+  + '#chat{min-height:24px;}'
+  + '#send_textarea{appearance:none;-webkit-appearance:none;display:block;flex:0 0 0;width:0;height:0;min-height:0;margin:0;padding:0;border:0;background:transparent;color:inherit;font:inherit;line-height:0;opacity:0;overflow:hidden;pointer-events:none;resize:none;}'
+  + '</style>';
+const FACADE_DOM_SKELETON = [
+  '<div id="sheld">',
+  '<div id="chat"></div>',
+  '<div id="form_sheld" inert><div id="send_form"><div id="leftSendForm"></div><textarea id="send_textarea"></textarea><div id="rightSendForm"></div></div></div>',
+  '</div>',
+  '<div id="movingDivs"><div id="movingDivsInner"></div></div>',
+  '<div id="top-settings-holder"><div id="top-bar"></div></div>',
+  '<div id="extensionsMenu"></div>',
+].join('');
+
 /**
  * Extends the fixed inert transport document with a facade executor. The raw executor is removed,
  * so only the facade wrapper receives script text. Sources and snapshot never enter this markup.
@@ -430,12 +447,14 @@ export function buildCardStageFacadeSrcdoc(
   const bodyEnd = base.lastIndexOf('</body>');
   if (rawStart < 0 || bodyEnd <= rawStart) throw new Error('card stage facade could not replace the raw executor');
   const oldBody = '<body data-stage-execution="probe-only">';
-  const newBody = '<body data-stage-execution="facade-experiment" data-stage-facade="memory-shadow">';
+  const newBody = '<body data-stage-execution="facade-experiment" data-stage-facade="memory-shadow">\n' + FACADE_DOM_SKELETON;
   const bootstrap = FACADE_BOOTSTRAP.replace(FACADE_IDENTITY_PLACEHOLDER, () => scriptSafeJson(cardStageFacadeIdentity(snapshot)));
   if (bootstrap === FACADE_BOOTSTRAP) throw new Error('card stage facade identity could not be placed');
   let document = base.slice(0, rawStart) + bootstrap + '\n' + base.slice(bodyEnd);
+  if (!document.includes('</head>')) throw new Error('card stage facade could not extend the document head');
+  document = document.replace('</head>', () => FACADE_SKELETON_STYLE + '\n</head>');
   if (!document.includes(oldBody)) throw new Error('card stage facade could not mark the execution document');
-  document = document.replace(oldBody, newBody);
+  document = document.replace(oldBody, () => newBody);
   return document;
 }
 

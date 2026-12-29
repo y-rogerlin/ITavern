@@ -127,3 +127,9 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - getCurrentCharPrimaryLorebook returns synchronous string|null per upstream typings; getLorebookEntries(name) returns Promise of fresh sanitized safefield entry clones. Only books in current-role snapshot accessible; invalid/missing names reject via structured code. No host write.
 - Synthetic lorebook test passed, TH facade11/11, build passed. Real card temp run: one book 148/148 entries (not truncated); ACK1/1 errors0; all50 helper calls success: primary16/16, entries16/16, lastId9/9, getChatMessages9/9 (18 rows), zero unhandled rejections. Timers165 scheduled/158 fired/7 pending no intervals; DOM44 vs42 baseline only head style+script, mutations14, no visible selectors/shadow roots/custom elements. Data reads are no longer the blocker; UI still does not render.
+
+### 2026-12-29 ST-shaped frame skeleton unlocks first real visible UI (prototype only)
+
+- Frame now renders empty unique ST-style roots before stage baseline: #sheld,#chat,#form_sheld,#send_form,#leftSendForm,#send_textarea,#rightSendForm,#movingDivs,#movingDivsInner,#top-settings-holder,#top-bar,#extensionsMenu. No fake messages or host references; placeholder form inert and neutralized.
+- Synthetic suites: new DOM skeleton5/5 and all12 card-stage suites pass; typecheck/build pass.
+- Real local-card run: ACK1/1 errors0; helper50/50 success (primary16,entries16,lastId9,getChatMessages9 returning18 rows); lifecycle delivered2, chat revision2 applied. Body children7, added6, all12 skeleton selectors present. Card mounted visible extensions-menu entry: div#guzhenren_v90-extensions-menu-container.extension_container.interactable with item div#guzhenren_v90-menu-item.list-group-item.flex-container.flexGap5.interactable, icon and label span. No #chat_history/.mes or main ACU panel appeared. First visible card-originated UI, NOT full playability.
