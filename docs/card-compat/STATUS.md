@@ -241,3 +241,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 - Raised finite trusted bounds: frame/gateway per-message16000->65536 chars; total64000->131072; max32 messages. Daily durable input budget stays200000 chars and output token limits unchanged. Gateway/HTTP/durable85 tests pass; synthetic RPC14/14 incl oversize tests updated.
 - REAL local-card run after build: grant accepted. Host received4 generation requests, each only key messages; first3 metadata:10 messages roles system,user,assistant,user,assistant,user,assistant,assistant,user,assistant; total chars71152. Probe deliberately answered3 synthetic strings,left1 unanswered over its max3 cap. Frame:requests3,succeeded3,rejected0,invalidArguments0,hostErrors0,budgetExceeded0,timeouts0,cancelled0; helper generateRaw count3,succeeded3,rejected0,threw0. windowErrors/unhandledRejections0. Fourth request remained pending due probe response cap, not an observed card error.
 - No real model/network call; values are synthetic host strings ignored only for observing Promise continuation. Variable APIs still not invoked/read; no save/persistence claim. Next wire this RPC host side to actual local-mock HTTP gateway, not synthetic reply, with card handler parse result.
+
+### v1.17.0 release boundary
+
+All experiments above (facade/popup/RPC/generation HTTP) are frozen and not part of the server release: backend/main.py defaults to the v1.16.0 stable baseline plus only verified SSE EOF fix; default frontend build has no facade/RPC/generation binding markers. Experimental generation tests moved under experiments/card-stage-generation/tests and are not part of default unittest discovery. Do not describe any of these prototypes as shipped or playable.
+

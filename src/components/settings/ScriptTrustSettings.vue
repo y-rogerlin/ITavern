@@ -7,10 +7,8 @@ import {
   type CardScriptItem, type CardScriptOverview,
 } from '../../services/api';
 import HelpTip from '../ui/HelpTip.vue';
-import CardGenerationBinding from './CardGenerationBinding.vue';
 
 const CardStageProbe = defineAsyncComponent(() => import('../card-stage/CardStageProbe.vue'));
-const bindingRef = ref<{ reload: () => Promise<void> } | null>(null);
 const previewTarget = ref<CardScriptItem | null>(null);
 function openPreview(item: CardScriptItem) {
   if (!isGranted(item) || !globalEnabled.value || busy[item.characterId] || busy.global) return;
@@ -40,7 +38,6 @@ const HELP_TEXT = '内嵌 TavernHelper 脚本及正则中的内联脚本默认�
 
 const globalEnabled = computed(() => overview.value?.globalEnabled === true);
 const rows = computed<CardScriptItem[]>(() => (overview.value?.items || []).filter((item) => item.eligible === true && (item.scriptCount > 0 || item.inlineScriptCount > 0)));
-const trustedCount = computed(() => rows.value.filter((item) => isGranted(item)).length);
 const loading = computed(() => phase.value === 'loading' && !overview.value);
 
 function errorMessage(err: unknown): string {
@@ -142,7 +139,6 @@ function reload() {
   for (const key of Object.keys(errors)) delete errors[key];
   actionError.value = '';
   void load();
-  void bindingRef.value?.reload();
 }
 
 function onGlobalToggle(event: Event) {
@@ -389,7 +385,6 @@ watch(
           <div v-if="rowError(card.characterId)" class="script-trust-error" role="alert" data-testid="script-trust-error">{{ rowError(card.characterId) }}</div>
         </div>
       </div>
-      <CardGenerationBinding ref="bindingRef" :global-enabled="globalEnabled" :trusted-count="trustedCount" />
     </template>
     <CardStageProbe v-if="previewTarget" :character-id="previewTarget.characterId" :character-name="previewTarget.name" :ttl-seconds="60" @close="closePreview" />
   </section>
