@@ -230,6 +230,7 @@ class GenerationGatewayTests(unittest.TestCase):
         lease = self._open()
         payload = {
             "messages": [
+                {"role": "system", "content": "Card prompt rules"},
                 {"role": "user", "content": "Hi"}, {"role": "assistant", "content": "Hello"},
                 {"role": "user", "content": "Continue"},
             ],
@@ -243,11 +244,13 @@ class GenerationGatewayTests(unittest.TestCase):
         self.assertTrue(result.ok)
         request = self.requests[0]
         self.assertIsNone(request.prompt)
+        self.assertEqual(gen.ALLOWED_MESSAGE_ROLES, ("system", "user", "assistant"))
         self.assertEqual(request.messages, (
+            gen.GenerationMessage("system", "Card prompt rules"),
             gen.GenerationMessage("user", "Hi"), gen.GenerationMessage("assistant", "Hello"),
             gen.GenerationMessage("user", "Continue"),
         ))
-        self.assertEqual(request.input_chars, len("Hi") + len("Hello") + len("Continue"))
+        self.assertEqual(request.input_chars, len("Card prompt rules") + len("Hi") + len("Hello") + len("Continue"))
         self.assertEqual(request.temperature, 0.0)
         self.assertEqual(request.top_p, 0.0)
         self.assertEqual(request.top_k, 1)
@@ -302,7 +305,7 @@ class GenerationGatewayTests(unittest.TestCase):
             ({"messages": [{"role": "user", "content": "x"}] * (gen.MAX_MESSAGES + 1)}, "too_many_messages"),
         ]
         cases.extend(({"messages": [{"role": role, "content": "x"}]}, "role_not_allowed")
-                     for role in ("system", "tool", "developer", "function", "User", "assistant "))
+                     for role in ("tool", "developer", "function", "User", "assistant "))
         for payload, code in cases:
             with self.subTest(code=code):
                 self._assert_rejected(lease, payload, code)

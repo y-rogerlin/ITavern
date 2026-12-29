@@ -54,7 +54,7 @@ const {
   CARD_STAGE_FACADE_STRUCTURE_SELECTORS, CARD_STAGE_FACADE_STRUCTURE_LIMITS,
   CARD_STAGE_FACADE_PROPERTY_READ_LABELS, CARD_STAGE_FACADE_PROPERTY_READ_KINDS,
   CARD_STAGE_FACADE_PROPERTY_READ_LIMITS, CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED,
-  CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS,
+  CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS, CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
@@ -179,8 +179,9 @@ const ONDEMAND_TELEMETRY_RESPONSE_TIMEOUT_MS = 1500;
 const HOST_ARG_TYPES = new Set(['undefined', 'null', 'boolean', 'number', 'string', 'function', 'object', 'array', 'bigint', 'symbol', 'unknown']);
 const GENERATION_REJECTION_KINDS = new Set(['undefined', 'string', 'number', 'boolean', 'object', 'array', 'function', 'other']);
 const GENERATION_REJECTION_SIMPLE_REASONS = new Set(['argumentCount', 'invalidArguments', 'notRecord', 'nonPlainRecord', 'unreadable', 'circular', 'tooManyKeys', 'symbolKey', 'forbiddenKey', 'unsupportedKeyName', 'accessorProperty', 'missingInput', 'conflictingInput', 'invalidMessageFields', 'invalidMessageRole', 'inputTooLarge']);
-const GENERATION_REJECTION_VALUE_SUFFIXES = new Set(['prompt', 'messages', 'temperature', 'top_p', 'max_tokens', 'stop', 'content']);
+const GENERATION_REJECTION_VALUE_SUFFIXES = new Set(['prompt', 'messages', 'ordered_prompts', 'should_stream', 'temperature', 'top_p', 'max_tokens', 'stop', 'content']);
 const GENERATION_REJECTION_EXCLUDED = ['token', 'secret', 'password', 'cookie', 'auth', 'header', 'key', 'url'];
+const GENERATION_REJECTION_LENGTH_BUCKETS = new Set(CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS);
 const HOST_API_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}$/;
 const HOST_EVENT_NAME_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
 const TELEMETRY_GLOBALS = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'toastr', 'Mvu'];
@@ -487,6 +488,33 @@ function sanitizeTelemetry(raw, nonce) {
   };
 }
 
+/** ordered_prompts element schemas are untrusted: rebuild only fixed kinds, length buckets and safe key name/kind pairs. */
+function sanitizeGenerationRejectionElements(raw, limits) {
+  if (!Array.isArray(raw)) return null;
+  const elements = [];
+  for (const entry of raw.slice(0, limits.elements)) {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) continue;
+    if (entry.kind === 'other') { elements.push({ kind: 'other' }); continue; }
+    if (entry.kind === 'string' || entry.kind === 'array') {
+      if (typeof entry.lengthBucket !== 'string' || !GENERATION_REJECTION_LENGTH_BUCKETS.has(entry.lengthBucket)) continue;
+      elements.push({ kind: entry.kind, lengthBucket: entry.lengthBucket });
+      continue;
+    }
+    if (entry.kind !== 'object') continue;
+    const keys = [];
+    const seen = new Set();
+    for (const keyEntry of (Array.isArray(entry.keys) ? entry.keys : []).slice(0, limits.elementKeys)) {
+      if (!keyEntry || typeof keyEntry !== 'object' || Array.isArray(keyEntry)) continue;
+      if (typeof keyEntry.name !== 'string' || keyEntry.name.length > limits.nameLength || !IDENT_RE.test(keyEntry.name)) continue;
+      if (GENERATION_REJECTION_EXCLUDED.some((term) => keyEntry.name.toLowerCase().includes(term))) continue;
+      if (typeof keyEntry.kind !== 'string' || !GENERATION_REJECTION_KINDS.has(keyEntry.kind) || seen.has(keyEntry.name)) continue;
+      seen.add(keyEntry.name);
+      keys.push({ name: keyEntry.name, kind: keyEntry.kind });
+    }
+    elements.push({ kind: 'object', keys });
+  }
+  return elements;
+}
 /** Rejection diagnostics are untrusted: allowlist reason codes, safe key identifiers and value kinds only. */
 function sanitizeGenerationRejections(raw) {
   const entries = [];
@@ -519,7 +547,16 @@ function sanitizeGenerationRejections(raw) {
       keys.push({ name: entry.name, kind: entry.kind });
     }
     if (keys.length > count) continue;
-    entries.push({ reason, keys, count });
+    let length = null;
+    let elements = null;
+    if (Array.isArray(item.elements)) {
+      const rawLength = telemetryCount(item.length);
+      const cleanElements = sanitizeGenerationRejectionElements(item.elements, limits);
+      if (rawLength !== null && cleanElements !== null && rawLength >= cleanElements.length) { length = rawLength; elements = cleanElements; }
+    }
+    const entry = { reason, keys, count };
+    if (elements !== null) { entry.length = length; entry.elements = elements; }
+    entries.push(entry);
   }
   return entries;
 }
@@ -2763,9 +2800,34 @@ function installHost({ fnKey, stateKey }) {
       var hostEventsSent = [];
       var chatUpdateTimer = null;
       var hostChatUpdatesPosted = 0;
-      var generation = { enabled: false, grantSent: 0, requestsReceived: 0, responsesSent: 0, ok: 0, malformedRequests: 0, whileDisabled: 0, unansweredOverLimit: 0 };
+      var generation = { enabled: false, grantSent: 0, requestsReceived: 0, responsesSent: 0, ok: 0, malformedRequests: 0, whileDisabled: 0, unansweredOverLimit: 0, disallowedPayloadKeys: 0, payloadKeysObserved: [], payloadMetadataObserved: [] };
       var mountedAt = performance.now();
-      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryReceived: telemetryReceived.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), hostChatUpdatesPosted: hostChatUpdatesPosted, generation: { enabled: generation.enabled, grantSent: generation.grantSent, requestsReceived: generation.requestsReceived, responsesSent: generation.responsesSent, ok: generation.ok, malformedRequests: generation.malformedRequests, whileDisabled: generation.whileDisabled, unansweredOverLimit: generation.unansweredOverLimit }, elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      // Fixed-shape aggregate only: allowlisted payload key names, role names, counts and total content characters. No values retained.
+      function summarizeGenerationPayload(payload) {
+        var summary = { keys: [], messageCount: null, roleSequence: [], totalContentChars: 0, unknownRoles: 0, unknownKeys: 0, promptChars: null };
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return summary;
+        try {
+          var allowedKeys = ['messages', 'prompt', 'temperature', 'top_p', 'max_tokens', 'stop'];
+          var keys = Object.keys(payload);
+          for (var k = 0; k < keys.length; k += 1) {
+            if (allowedKeys.indexOf(keys[k]) >= 0) summary.keys.push(keys[k]);
+            else summary.unknownKeys += 1;
+          }
+          if (typeof payload.prompt === 'string') summary.promptChars = payload.prompt.length;
+          var messages = payload.messages;
+          if (!Array.isArray(messages)) return summary;
+          summary.messageCount = messages.length;
+          for (var m = 0; m < messages.length; m += 1) {
+            var item = messages[m];
+            if (!item || typeof item !== 'object' || Array.isArray(item)) { summary.roleSequence.push('other'); summary.unknownRoles += 1; continue; }
+            if (item.role === 'system' || item.role === 'user' || item.role === 'assistant') summary.roleSequence.push(item.role);
+            else { summary.roleSequence.push('other'); summary.unknownRoles += 1; }
+            if (typeof item.content === 'string') summary.totalContentChars += item.content.length;
+          }
+        } catch (ignored) {}
+        return summary;
+      }
+      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryReceived: telemetryReceived.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), hostChatUpdatesPosted: hostChatUpdatesPosted, generation: { enabled: generation.enabled, grantSent: generation.grantSent, requestsReceived: generation.requestsReceived, responsesSent: generation.responsesSent, ok: generation.ok, malformedRequests: generation.malformedRequests, whileDisabled: generation.whileDisabled, unansweredOverLimit: generation.unansweredOverLimit, disallowedPayloadKeys: generation.disallowedPayloadKeys, payloadKeysObserved: generation.payloadKeysObserved.slice(), payloadMetadataObserved: generation.payloadMetadataObserved.slice() }, elapsedMs: Math.round(performance.now() - mountedAt) }; }
       function clearLifecycleTimers() { for (var i = 0; i < lifecycleTimers.length; i += 1) clearTimeout(lifecycleTimers[i]); lifecycleTimers = []; if (chatUpdateTimer !== null) { clearTimeout(chatUpdateTimer); chatUpdateTimer = null; } }
       function destroy() {
         window.removeEventListener('message', onMessage);
@@ -2784,9 +2846,15 @@ function installHost({ fnKey, stateKey }) {
         var type = typeof data.type === 'string' ? data.type.slice(0, 80) : '';
         if (/^itavern-stage-[a-z-]+$/.test(type) && events.length < 64) events.push(type);
         if (type === 'itavern-stage-generation-request') {
-          // Synthetic host only: count the request and answer immediately. Never inspect, retain or log its payload.
+          // Synthetic host only: answer immediately. Payload inspection is limited to allowlisted key names, role names, counts and character totals; no value is retained or logged.
           generation.requestsReceived += 1;
           if (typeof data.id !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(data.id)) { generation.malformedRequests += 1; return; }
+          if (generation.payloadMetadataObserved.length < 8) {
+            var payloadSummary = summarizeGenerationPayload(data.payload);
+            generation.payloadMetadataObserved.push(payloadSummary);
+            if (payloadSummary.unknownKeys > 0) generation.disallowedPayloadKeys += 1;
+            generation.payloadKeysObserved.push(payloadSummary.keys.slice().sort());
+          }
           if (!generation.enabled) { generation.whileDisabled += 1; return; }
           var responseLimit = config.hostGeneration && Number.isInteger(config.hostGeneration.maxResponses) && config.hostGeneration.maxResponses >= 0 && config.hostGeneration.maxResponses <= 16 ? config.hostGeneration.maxResponses : 3;
           if (generation.responsesSent >= responseLimit) { generation.unansweredOverLimit += 1; return; }
@@ -3162,10 +3230,26 @@ async function main() {
   const hostChatUpdatesPosted = telemetryCount(rawResult.hostChatUpdatesPosted) ?? 0;
   const rawGeneration = rawResult.generation && typeof rawResult.generation === 'object' && !Array.isArray(rawResult.generation) ? rawResult.generation : {};
   const generationCount = (value) => telemetryCount(value) ?? 0;
+  const generationPayloadKeys = new Set(['messages', 'prompt', 'temperature', 'top_p', 'max_tokens', 'stop']);
+  const generationRoleNames = new Set(['system', 'user', 'assistant', 'other']);
+  const safePayloadKeyList = (value) => (Array.isArray(value) ? value : []).filter((key) => typeof key === 'string' && generationPayloadKeys.has(key)).slice(0, 6);
+  const payloadMetadataObserved = (Array.isArray(rawGeneration.payloadMetadataObserved) ? rawGeneration.payloadMetadataObserved : []).slice(0, 8).map((entry) => {
+    if (!entry || typeof entry !== 'object' || Array.isArray(entry)) return null;
+    const messageCount = entry.messageCount === null ? null : telemetryCount(entry.messageCount);
+    const promptChars = entry.promptChars === null ? null : telemetryCount(entry.promptChars);
+    if (messageCount === undefined || promptChars === undefined) return null;
+    return {
+      keys: safePayloadKeyList(entry.keys), messageCount,
+      roleSequence: (Array.isArray(entry.roleSequence) ? entry.roleSequence : []).filter((role) => typeof role === 'string' && generationRoleNames.has(role)).slice(0, 32),
+      totalContentChars: generationCount(entry.totalContentChars), unknownRoles: generationCount(entry.unknownRoles), unknownKeys: generationCount(entry.unknownKeys), promptChars,
+    };
+  }).filter(Boolean);
+  const payloadKeysObserved = (Array.isArray(rawGeneration.payloadKeysObserved) ? rawGeneration.payloadKeysObserved : []).slice(0, 8).map(safePayloadKeyList);
   const hostGeneration = {
     enabled: rawGeneration.enabled === true, grantSent: generationCount(rawGeneration.grantSent), requestsReceived: generationCount(rawGeneration.requestsReceived),
     responsesSent: generationCount(rawGeneration.responsesSent), ok: generationCount(rawGeneration.ok), malformedRequests: generationCount(rawGeneration.malformedRequests),
     whileDisabled: generationCount(rawGeneration.whileDisabled), unansweredOverLimit: generationCount(rawGeneration.unansweredOverLimit),
+    disallowedPayloadKeys: generationCount(rawGeneration.disallowedPayloadKeys), payloadKeysObserved, payloadMetadataObserved,
   };
   const frameGenerationAtAck = ackHostFacade?.generation || null;
   const frameGenerationLatest = hostFacade?.generation || frameGenerationAtAck;
@@ -3443,6 +3527,9 @@ async function main() {
   report.gates.generationGrantSent = hostGeneration.grantSent === 1;
   report.gates.generationRequestsObserved = hostGeneration.requestsReceived > 0;
   report.gates.generationSyntheticResponsesSent = hostGeneration.responsesSent > 0;
+  report.gates.generationPayloadKeysAllowlisted = hostGeneration.disallowedPayloadKeys === 0;
+  report.gates.generationPayloadMetadataObserved = hostGeneration.payloadMetadataObserved.length;
+  report.gates.generationHelperSucceeded = Number.isInteger(generationHelperCall?.succeeded) && generationHelperCall.succeeded > 0;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
     && hostChatUpdatesPosted === 1 && hostChatUpdates !== null && hostChatUpdates.updatesReceived === 1 && hostChatUpdates.rejected === 0 && hostChatUpdates.revision === HOST_CHAT_UPDATE.revision;

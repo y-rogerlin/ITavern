@@ -17,7 +17,9 @@ _LOGGER = logging.getLogger(__name__)
 GENERATION_MODE = "card_stage"
 PROTOCOL_VERSION = "1"
 
-ALLOWED_MESSAGE_ROLES = ("user", "assistant")
+# A card-supplied system message is prompt content authorized by the trusted card, not a host
+# system instruction. The gateway never injects host prompts, secrets or credentials into messages.
+ALLOWED_MESSAGE_ROLES = ("system", "user", "assistant")
 ALLOWED_SAMPLING_FIELDS = (
     "temperature", "top_p", "top_k", "max_tokens", "presence_penalty", "frequency_penalty", "stop", "stream",
 )
@@ -209,7 +211,7 @@ class LeaseStatus:
 
 @dataclass(frozen=True, slots=True)
 class GenerationMessage:
-    """One card-supplied user or assistant message."""
+    """One card-supplied system, user or assistant message; system is card prompt content only."""
 
     role: str
     content: str
@@ -390,7 +392,7 @@ def _normalize_payload(payload: Any) -> _NormalizedInput:
             if not isinstance(role, str):
                 raise GenerationRejected("invalid_role", "message role must be a string")
             if role not in ALLOWED_MESSAGE_ROLES:
-                raise GenerationRejected("role_not_allowed", "card messages support only user and assistant roles")
+                raise GenerationRejected("role_not_allowed", "card messages support only system, user and assistant roles")
             if not isinstance(content, str):
                 raise GenerationRejected("invalid_message_content", "message content must be a string")
             if len(content) > MAX_MESSAGE_CHARS:

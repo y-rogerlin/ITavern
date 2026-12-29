@@ -36,7 +36,7 @@ registerHooks({
 });
 const {
   CARD_STAGE_FACADE_GENERATION_GRANT_TYPE, CARD_STAGE_FACADE_GENERATION_REQUEST_TYPE, CARD_STAGE_FACADE_GENERATION_RESPONSE_TYPE,
-  CARD_STAGE_FACADE_GENERATION_LIMITS, CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS, buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
+  CARD_STAGE_FACADE_GENERATION_LIMITS, CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS, CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS, buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter((p) => fs.existsSync(p))[0];
@@ -58,7 +58,14 @@ const WRONG_ID_REPLY = 'SYNTHETIC_GEN_WRONG_ID_REPLY';
 const SHAPE_VALUE_SECRET = 'SYNTHETIC_GEN_REJECTED_SHAPE_VALUE_MUST_NOT_LEAVE';
 const SHAPE_NESTED_SECRET = 'SYNTHETIC_GEN_NESTED_SHAPE_VALUE_MUST_NOT_LEAVE';
 const SHAPE_LIST_SECRET = 'SYNTHETIC_GEN_LIST_SHAPE_VALUE_MUST_NOT_LEAVE';
-const FORBIDDEN = [PROMPT_A, PROMPT_B, USER_A, ASSISTANT_A, REPLY_A, REPLY_B, API_KEY_SECRET, BASE_URL_SECRET, ERROR_SECRET, BUDGET_SECRET, WRONG_NONCE_REPLY, WRONG_ID_REPLY, SHAPE_VALUE_SECRET, SHAPE_NESTED_SECRET, SHAPE_LIST_SECRET, 'STOP_SYNTHETIC_A', 'STOP_SYNTHETIC_B'];
+const ORDERED_TEXT_SECRET = 'SYNTHETIC_GEN_ORDERED_TEXT_MUST_NOT_LEAVE';
+const ORDERED_CONTENT_SECRET = 'SYNTHETIC_GEN_ORDERED_CONTENT_MUST_NOT_LEAVE';
+const ORDERED_SENSITIVE_SECRET = 'SYNTHETIC_GEN_ORDERED_SENSITIVE_MUST_NOT_LEAVE';
+const ORDERED_SYSTEM_SECRET = 'SYNTHETIC_GEN_ORDERED_SYSTEM_RULES';
+const ORDERED_USER_SECRET = 'SYNTHETIC_GEN_ORDERED_USER_MESSAGE';
+const ORDERED_ASSISTANT_SECRET = 'SYNTHETIC_GEN_ORDERED_ASSISTANT_MESSAGE';
+const ORDERED_FOLLOWUP_SECRET = 'SYNTHETIC_GEN_ORDERED_FOLLOWUP_MESSAGE';
+const FORBIDDEN = [PROMPT_A, PROMPT_B, USER_A, ASSISTANT_A, REPLY_A, REPLY_B, API_KEY_SECRET, BASE_URL_SECRET, ERROR_SECRET, BUDGET_SECRET, WRONG_NONCE_REPLY, WRONG_ID_REPLY, SHAPE_VALUE_SECRET, SHAPE_NESTED_SECRET, SHAPE_LIST_SECRET, ORDERED_TEXT_SECRET, ORDERED_CONTENT_SECRET, ORDERED_SENSITIVE_SECRET, ORDERED_SYSTEM_SECRET, ORDERED_USER_SECRET, ORDERED_ASSISTANT_SECRET, ORDERED_FOLLOWUP_SECRET, 'STOP_SYNTHETIC_A', 'STOP_SYNTHETIC_B'];
 const results = [];
 const failures = [];
 async function step(name, fn) {
@@ -91,9 +98,50 @@ function installGenerationHost({ fnKey, stateKey }) {
       var lateTimers = [];
       var held = [];
       var seenIds = Object.create(null);
-      var generation = { enabled: false, grantSent: 0, requestsReceived: 0, responsesSent: 0, okStatusResponses: 0, malformedRequests: 0, whileDisabled: 0, distinctRequestIds: 0, disallowedPayloadKeys: 0, payloadKeysObserved: [], outOfOrderSecondFirst: false };
+      var generation = { enabled: false, grantSent: 0, requestsReceived: 0, responsesSent: 0, okStatusResponses: 0, malformedRequests: 0, whileDisabled: 0, distinctRequestIds: 0, disallowedPayloadKeys: 0, payloadKeysObserved: [], payloadsChecked: 0, payloadsMatched: 0, payloadMetadataObserved: [], outOfOrderSecondFirst: false };
       var mountedAt = performance.now();
-      function copyGeneration() { return { enabled: generation.enabled, grantSent: generation.grantSent, requestsReceived: generation.requestsReceived, responsesSent: generation.responsesSent, okStatusResponses: generation.okStatusResponses, malformedRequests: generation.malformedRequests, whileDisabled: generation.whileDisabled, distinctRequestIds: generation.distinctRequestIds, disallowedPayloadKeys: generation.disallowedPayloadKeys, payloadKeysObserved: generation.payloadKeysObserved.slice(), outOfOrderSecondFirst: generation.outOfOrderSecondFirst }; }
+      function copyGeneration() { return { enabled: generation.enabled, grantSent: generation.grantSent, requestsReceived: generation.requestsReceived, responsesSent: generation.responsesSent, okStatusResponses: generation.okStatusResponses, malformedRequests: generation.malformedRequests, whileDisabled: generation.whileDisabled, distinctRequestIds: generation.distinctRequestIds, disallowedPayloadKeys: generation.disallowedPayloadKeys, payloadKeysObserved: generation.payloadKeysObserved.slice(), payloadsChecked: generation.payloadsChecked, payloadsMatched: generation.payloadsMatched, payloadMetadataObserved: generation.payloadMetadataObserved.slice(), outOfOrderSecondFirst: generation.outOfOrderSecondFirst }; }
+      // Synthetic-only exact comparison against fixture values; only booleans and the counts below leave this scope.
+      function payloadMatchesExpected(payload, expected) {
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload) || !expected || typeof expected !== 'object' || Array.isArray(expected)) return false;
+        var payloadKeys = Object.keys(payload).sort();
+        var expectedKeys = Object.keys(expected).sort();
+        if (payloadKeys.length !== expectedKeys.length) return false;
+        for (var k = 0; k < payloadKeys.length; k += 1) if (payloadKeys[k] !== expectedKeys[k]) return false;
+        if (payloadKeys.length !== 1 || payloadKeys[0] !== 'messages') return false;
+        var actualMessages = payload.messages;
+        var expectedMessages = expected.messages;
+        if (!Array.isArray(actualMessages) || !Array.isArray(expectedMessages) || actualMessages.length !== expectedMessages.length) return false;
+        for (var i = 0; i < actualMessages.length; i += 1) {
+          var actual = actualMessages[i];
+          var wanted = expectedMessages[i];
+          if (!actual || typeof actual !== 'object' || Array.isArray(actual) || !wanted || typeof wanted !== 'object') return false;
+          var itemKeys = Object.keys(actual).sort();
+          if (itemKeys.length !== 2 || itemKeys[0] !== 'content' || itemKeys[1] !== 'role') return false;
+          if (actual.role !== wanted.role || actual.content !== wanted.content) return false;
+        }
+        return true;
+      }
+      // Fixed-shape aggregate only: allowlisted payload key names, role names, counts and total content characters.
+      function summarizePayloadMetadata(payload) {
+        var summary = { keys: [], messageCount: null, roleSequence: [], totalContentChars: 0, unknownRoles: 0 };
+        if (!payload || typeof payload !== 'object' || Array.isArray(payload)) return summary;
+        try {
+          var keys = Object.keys(payload);
+          for (var i = 0; i < keys.length; i += 1) if (ALLOWED_KEYS.indexOf(keys[i]) >= 0) summary.keys.push(keys[i]);
+          var messages = payload.messages;
+          if (!Array.isArray(messages)) return summary;
+          summary.messageCount = messages.length;
+          for (var m = 0; m < messages.length; m += 1) {
+            var item = messages[m];
+            if (!item || typeof item !== 'object' || Array.isArray(item)) { summary.roleSequence.push('other'); summary.unknownRoles += 1; continue; }
+            if (item.role === 'system' || item.role === 'user' || item.role === 'assistant') summary.roleSequence.push(item.role);
+            else { summary.roleSequence.push('other'); summary.unknownRoles += 1; }
+            if (typeof item.content === 'string') summary.totalContentChars += item.content.length;
+          }
+        } catch (ignored) {}
+        return summary;
+      }
       function result() { return { state: state, ack: ack, telemetry: telemetry.slice(), events: events.slice(), generation: copyGeneration(), elapsedMs: Math.round(performance.now() - mountedAt) }; }
       function destroy() {
         window.removeEventListener('message', onMessage);
@@ -167,7 +215,12 @@ function installGenerationHost({ fnKey, stateKey }) {
           var keys = Object.keys(payload);
           if (keys.some(function (key) { return ALLOWED_KEYS.indexOf(key) < 0; })) generation.disallowedPayloadKeys += 1;
           if (generation.payloadKeysObserved.length < 12) generation.payloadKeysObserved.push(keys.filter(function (key) { return ALLOWED_KEYS.indexOf(key) >= 0; }).sort());
-          // The payload is deliberately not inspected beyond allowlisted key names; only the synthetic host fixture answers.
+          if (Array.isArray(config.expectedPayloads) && generation.payloadsChecked < config.expectedPayloads.length) {
+            generation.payloadsChecked += 1;
+            if (payloadMatchesExpected(payload, config.expectedPayloads[generation.payloadsChecked - 1])) generation.payloadsMatched += 1;
+          }
+          if (generation.payloadMetadataObserved.length < 8) generation.payloadMetadataObserved.push(summarizePayloadMetadata(payload));
+          // Only allowlisted payload keys, exact fixture-match booleans and fixed-shape aggregate metadata are observed; no content is retained or returned.
           if (!generation.enabled) { generation.whileDisabled += 1; return; }
           respond(data);
           return;
@@ -205,7 +258,7 @@ function installGenerationHost({ fnKey, stateKey }) {
 function probeScript(body) {
   return [
     '(function () {',
-    "  var p = window.__genProbe = { outcomes: {}, done: false, getterCalled: false, pollutedPrototype: false };",
+    "  var p = window.__genProbe = { outcomes: {}, done: false, getterCalled: false, pollutedPrototype: false, orderedGetterCalled: false };",
     "  var PROMPT_A = '" + PROMPT_A + "';",
     "  var PROMPT_B = '" + PROMPT_B + "';",
     "  var USER_A = '" + USER_A + "';",
@@ -238,7 +291,7 @@ const SCRIPT_NO_GRANT = probeScript([
   '  p.done = true;',
 ].join('\n'));
 
-const INVALID_KEYS = ['missing', 'twoArgs', 'functionValue', 'getter', 'cyclic', 'inheritedPrototype', 'pollutedProtoKey', 'apiKey', 'baseUrl', 'systemRole', 'extraMessageKey', 'bothPromptAndMessages', 'oversizePrompt', 'badTopP', 'badMaxTokens', 'symbolKey', 'stopNumber'];
+const INVALID_KEYS = ['missing', 'twoArgs', 'functionValue', 'getter', 'cyclic', 'inheritedPrototype', 'pollutedProtoKey', 'apiKey', 'baseUrl', 'toolRole', 'extraMessageKey', 'bothPromptAndMessages', 'oversizePrompt', 'badTopP', 'badMaxTokens', 'symbolKey', 'stopNumber'];
 const SCRIPT_INVALID_OPTIONS = probeScript([
   "  attempt('missing', function () { return TavernHelper.generateRaw(); });",
   "  attempt('twoArgs', function () { return TavernHelper.generateRaw({ prompt: PROMPT_A }, {}); });",
@@ -255,7 +308,7 @@ const SCRIPT_INVALID_OPTIONS = probeScript([
   "  p.pollutedPrototype = ({}).polluted === true || Object.prototype.polluted === true;",
   "  attempt('apiKey', function () { return TavernHelper.generateRaw({ prompt: PROMPT_A, api_key: '" + API_KEY_SECRET + "' }); });",
   "  attempt('baseUrl', function () { return TavernHelper.generateRaw({ prompt: PROMPT_A, base_url: '" + BASE_URL_SECRET + "' }); });",
-  "  attempt('systemRole', function () { return TavernHelper.generateRaw({ messages: [{ role: 'system', content: PROMPT_A }] }); });",
+  "  attempt('toolRole', function () { return TavernHelper.generateRaw({ messages: [{ role: 'tool', content: PROMPT_A }] }); });",
   "  attempt('extraMessageKey', function () { return TavernHelper.generateRaw({ messages: [{ role: 'user', content: USER_A, name: 'synthetic' }] }); });",
   "  attempt('bothPromptAndMessages', function () { return TavernHelper.generateRaw({ prompt: PROMPT_A, messages: [{ role: 'user', content: USER_A }] }); });",
   "  attempt('oversizePrompt', function () { return TavernHelper.generateRaw({ prompt: 'S'.repeat(262145) }); });",
@@ -276,6 +329,79 @@ const SCRIPT_REJECTION_SHAPES = probeScript([
   "  attempt('manyKeys', function () { return TavernHelper.generateRaw(manyKeys); });",
   "  var kinds = { prompt: PROMPT_A, flag: true, count: 7, missing: undefined, nested: { hidden: '" + SHAPE_NESTED_SECRET + "' }, list: ['" + SHAPE_LIST_SECRET + "'], callback: function () { return '" + SHAPE_VALUE_SECRET + "'; }, nil: null };",
   "  attempt('kinds', function () { return TavernHelper.generateRaw(kinds); });",
+  '  p.done = true;',
+].join('\n'));
+
+const SCRIPT_ORDERED_PROMPTS_SHAPES = probeScript([
+  "  var ORDERED_TEXT = '" + ORDERED_TEXT_SECRET + "';",
+  "  var ORDERED_CONTENT = '" + ORDERED_CONTENT_SECRET + "';",
+  "  var ORDERED_SENSITIVE = '" + ORDERED_SENSITIVE_SECRET + "';",
+  '  var orderedList = [];',
+  '  var orderedLengths = [100, 101, 1000, 1001, 10000, 10001];',
+  "  for (var ol = 0; ol < orderedLengths.length; ol += 1) orderedList.push((ORDERED_TEXT + 'A'.repeat(10050)).slice(0, orderedLengths[ol]));",
+  "  var orderedTrap = { role: 'user', content: ORDERED_CONTENT, api_key: ORDERED_SENSITIVE, access_token: ORDERED_SENSITIVE, password: ORDERED_SENSITIVE, cookie: ORDERED_SENSITIVE, authorization: ORDERED_SENSITIVE, request_headers: { authorization: ORDERED_SENSITIVE }, base_url: ORDERED_SENSITIVE, 'not a name': ORDERED_SENSITIVE };",
+  "  Object.defineProperty(orderedTrap, 'callback', { enumerable: true, get: function () { p.orderedGetterCalled = true; return ORDERED_CONTENT; } });",
+  '  var orderedMany = {};',
+  "  for (var om = 0; om < 25; om += 1) orderedMany['field_' + (om < 10 ? '0' : '') + om] = om;",
+  '  orderedList.push(orderedTrap);',
+  '  orderedList.push([ORDERED_CONTENT, ORDERED_CONTENT, ORDERED_CONTENT]);',
+  '  orderedList.push(7);',
+  '  orderedList.push(true);',
+  '  orderedList.push(orderedMany);',
+  '  orderedList.push(null);',
+  "  orderedList.push(ORDERED_TEXT + '_BEYOND_CAP');",
+  '  orderedList.push(function () { return ORDERED_CONTENT; });',
+  "  attempt('orderedPrompts', function () { return TavernHelper.generateRaw({ ordered_prompts: orderedList }); });",
+  '  p.done = true;',
+].join('\n'));
+
+const SCRIPT_ORDERED_PROMPTS_VALID = probeScript([
+  "  var orderedSystem = '" + ORDERED_SYSTEM_SECRET + "';",
+  "  var orderedUser = '" + ORDERED_USER_SECRET + "';",
+  "  var orderedAssistant = '" + ORDERED_ASSISTANT_SECRET + "';",
+  "  var orderedFollowup = '" + ORDERED_FOLLOWUP_SECRET + "';",
+  '  var orderedPrompts = [',
+  "    { role: 'system', content: orderedSystem },",
+  "    { role: 'user', content: orderedUser },",
+  "    { role: 'assistant', content: orderedAssistant },",
+  "    { role: 'user', content: orderedFollowup }",
+  '  ];',
+  "  attempt('orderedStream', function () { return TavernHelper.generateRaw({ ordered_prompts: orderedPrompts, should_stream: true }); }, REPLY_A);",
+  "  attempt('orderedNoStream', function () { return TavernHelper.generateRaw({ should_stream: false, ordered_prompts: orderedPrompts }); }, REPLY_A);",
+  "  attempt('legacySystem', function () { return TavernHelper.generateRaw({ messages: [{ role: 'system', content: orderedSystem }, { role: 'user', content: orderedUser }], should_stream: true }); }, REPLY_A);",
+  '  p.done = true;',
+].join('\n'));
+
+const SCRIPT_ORDERED_PROMPTS_INVALID = probeScript([
+  "  var OC = '" + ORDERED_CONTENT_SECRET + "';",
+  "  var OS = '" + ORDERED_SENSITIVE_SECRET + "';",
+  "  var OT = '" + ORDERED_TEXT_SECRET + "';",
+  "  var valid = { role: 'user', content: OC };",
+  '  var tooMany = [];',
+  "  for (var i = 0; i < 33; i += 1) tooMany.push({ role: 'user', content: OC });",
+  "  attempt('orderedNotArray', function () { return TavernHelper.generateRaw({ ordered_prompts: OT }); });",
+  "  attempt('orderedEmpty', function () { return TavernHelper.generateRaw({ ordered_prompts: [] }); });",
+  "  attempt('orderedTooMany', function () { return TavernHelper.generateRaw({ ordered_prompts: tooMany }); });",
+  "  attempt('orderedMissingContent', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'user' }] }); });",
+  "  attempt('orderedMissingRole', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ content: OC }] }); });",
+  "  attempt('orderedExtraKey', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'user', content: OC, name: OS }] }); });",
+  "  attempt('orderedInvalidRoleTool', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'tool', content: OC }] }); });",
+  "  attempt('orderedInvalidRoleDeveloper', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'developer', content: OC }] }); });",
+  "  attempt('orderedRoleNumber', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 7, content: OC }] }); });",
+  "  attempt('orderedContentNumber', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'user', content: 7 }] }); });",
+  "  var tooLongContent = (OT + 'L'.repeat(16001)).slice(0, 16001);",
+  "  attempt('orderedContentTooLong', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'user', content: tooLongContent }] }); });",
+  '  var totalTooLong = [];',
+  "  var longPiece = (OT + 'M'.repeat(11000)).slice(0, 11000);",
+  "  for (var j = 0; j < 6; j += 1) totalTooLong.push({ role: 'user', content: longPiece });",
+  "  attempt('orderedTotalTooLong', function () { return TavernHelper.generateRaw({ ordered_prompts: totalTooLong }); });",
+  '  var getterItem = { content: OC };',
+  "  Object.defineProperty(getterItem, 'role', { enumerable: true, get: function () { p.orderedGetterCalled = true; return 'user'; } });",
+  "  attempt('orderedGetter', function () { return TavernHelper.generateRaw({ ordered_prompts: [getterItem] }); });",
+  "  var inheritedItem = Object.create({ role: 'user', content: OC });",
+  "  attempt('orderedNonPlain', function () { return TavernHelper.generateRaw({ ordered_prompts: [inheritedItem] }); });",
+  "  attempt('shouldStreamString', function () { return TavernHelper.generateRaw({ ordered_prompts: [valid], should_stream: 'true' }); });",
+  "  attempt('orderedStreamLegacyField', function () { return TavernHelper.generateRaw({ ordered_prompts: [valid], stream: true }); });",
   '  p.done = true;',
 ].join('\n'));
 
@@ -323,8 +449,9 @@ async function main() {
     assert.equal(CARD_STAGE_FACADE_GENERATION_GRANT_TYPE, 'itavern-stage-generation-grant');
     assert.equal(CARD_STAGE_FACADE_GENERATION_REQUEST_TYPE, 'itavern-stage-generation-request');
     assert.equal(CARD_STAGE_FACADE_GENERATION_RESPONSE_TYPE, 'itavern-stage-generation-response');
-    assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_LIMITS }, { maxPending: 4, maxRequestsPerGrant: 8, defaultMaxOutputChars: 100000, maxOutputChars: 100000, defaultTimeoutMs: 60000, minTimeoutMs: 50, maxTimeoutMs: 60000, maxInputBytes: 262144, maxMessages: 64, maxStopSequences: 4 });
-    assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS }, { records: 16, keys: 40, nameLength: 64, reasonLength: 96 });
+    assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_LIMITS }, { maxPending: 4, maxRequestsPerGrant: 8, defaultMaxOutputChars: 100000, maxOutputChars: 100000, defaultTimeoutMs: 60000, minTimeoutMs: 50, maxTimeoutMs: 60000, maxInputBytes: 262144, maxMessages: 64, maxOrderedPrompts: 32, maxOrderedPromptChars: 16000, maxOrderedPromptTotalChars: 64000, maxStopSequences: 4 });
+    assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS }, { records: 16, keys: 40, nameLength: 64, reasonLength: 96, elements: 12, elementKeys: 20 });
+    assert.deepEqual([...CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS], ['<=100', '<=1000', '<=10000', '>10000']);
     const nonce = randomBytes(32).toString('hex');
     const snapshot = newSnapshot();
     const srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, [{ id: 'synthetic-gen', name: 'SyntheticGeneration', source: SCRIPT_NO_GRANT }]);
@@ -358,7 +485,7 @@ async function main() {
       const scripts = [{ id: 'synthetic-generation-probe', name: 'SyntheticGenerationRpcProbe', source: caseConfig.script }];
       const srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, scripts);
       const packet = buildCardStageFacadePacket(nonce, scripts);
-      const result = await page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: 8000, observeMs: caseConfig.observeMs || 800, grant: caseConfig.grant, behavior: caseConfig.behavior, text: caseConfig.text, texts: caseConfig.texts, response: caseConfig.response, status: caseConfig.status, message: caseConfig.message, lateMs: caseConfig.lateMs } });
+      const result = await page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: 8000, observeMs: caseConfig.observeMs || 800, grant: caseConfig.grant, behavior: caseConfig.behavior, text: caseConfig.text, texts: caseConfig.texts, response: caseConfig.response, status: caseConfig.status, message: caseConfig.message, lateMs: caseConfig.lateMs, expectedPayloads: caseConfig.expectedPayloads } });
       assert.equal(result.state, 'complete', 'host mount completed');
       assert.ok(result.ack, 'facade ACK received');
       assert.deepEqual(result.ack.counts, { received: 1, executed: 1, failed: 0 }, 'synthetic probe script executed without syntax/runtime error');
@@ -461,6 +588,138 @@ async function main() {
       const cleanText = JSON.stringify(clean);
       for (const forbidden of FORBIDDEN) assert.equal(cleanText.includes(forbidden), false, 'sanitized generation diagnostics leaked a synthetic value');
       for (const field of ['"value":', '"raw":', '"note":', '"api_key":', '"access_token":', '"secret-kind"']) assert.equal(cleanText.includes(field), false, 'sanitized generation diagnostics retained an unexpected field: ' + field);
+    });
+
+    await step('ordered_prompts schema: only bounded element kinds, length buckets and safe key name/kind pairs are retained; getters and sensitive names/values stay private', async () => {
+      const run = await runCase({ script: SCRIPT_ORDERED_PROMPTS_SHAPES, grant: { enabled: true }, behavior: 'ok', text: REPLY_A });
+      const outcome = run.frameProbe.outcomes.orderedPrompts;
+      assert.deepEqual({ ok: outcome.ok, isError: outcome.isError, name: outcome.name, code: outcome.code, status: outcome.status }, { ok: false, isError: true, name: 'TavernHelperGenerationError', code: 'ITA_GENERATION_INVALID_ARGUMENTS', status: 'error' });
+      assert.equal(run.frameProbe.orderedGetterCalled, false, 'element getter was never invoked');
+      assert.equal(run.generation.requestsReceived, 0, 'rejected ordered_prompts never reached the host');
+      assert.equal(run.diagnostics.invalidArguments, 1); assert.equal(run.diagnostics.rejected, 0); assert.equal(run.diagnostics.succeeded, 0);
+      const manyKeys = Array.from({ length: 20 }, (_, index) => ({ name: 'field_' + String(index).padStart(2, '0'), kind: 'number' }));
+      const sensitiveElementNames = ['api_key', 'access_token', 'password', 'cookie', 'authorization', 'request_headers', 'base_url', 'not a name'];
+      const expectedRejection = {
+        reason: 'notRecord', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1, length: 14,
+        elements: [
+          { kind: 'string', lengthBucket: '<=100' },
+          { kind: 'string', lengthBucket: '<=1000' },
+          { kind: 'string', lengthBucket: '<=1000' },
+          { kind: 'string', lengthBucket: '<=10000' },
+          { kind: 'string', lengthBucket: '<=10000' },
+          { kind: 'string', lengthBucket: '>10000' },
+          { kind: 'object', keys: [{ name: 'role', kind: 'string' }, { name: 'content', kind: 'string' }, { name: 'callback', kind: 'other' }] },
+          { kind: 'array', lengthBucket: '<=100' },
+          { kind: 'other' },
+          { kind: 'other' },
+          { kind: 'object', keys: manyKeys },
+          { kind: 'other' },
+        ],
+      };
+      assert.deepEqual(run.diagnostics.generateRawRejections, [expectedRejection], 'rejection records only the first ordered_prompts array schema with capped elements and safe element keys');
+      assert.deepEqual(run.sanitizedGeneration.generateRawRejections, [expectedRejection], 'host sanitizer preserves only allowed ordered_prompts schema fields');
+      const rawText = JSON.stringify(run.diagnostics.generateRawRejections);
+      for (const forbidden of FORBIDDEN) assert.equal(rawText.includes(forbidden), false, 'raw rejection schema leaked a synthetic ordered_prompts value');
+      for (const name of sensitiveElementNames) assert.equal(rawText.includes('"' + name + '"'), false, 'raw rejection schema retained a sensitive or non-identifier element key name: ' + name);
+
+      const malicious = structuredClone(run.latestTelemetry);
+      const cappedElementKeys = Array.from({ length: 25 }, (_, index) => ({ name: 'field_' + String(index).padStart(2, '0'), kind: 'number', value: ORDERED_SENSITIVE_SECRET }));
+      malicious.hostFacade.generation.generateRawRejections = [
+        {
+          reason: 'unsupportedKeyName:ordered_prompts', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1, length: 6, note: ORDERED_SENSITIVE_SECRET,
+          elements: [
+            { kind: 'string', lengthBucket: '<=1000', value: ORDERED_TEXT_SECRET },
+            { kind: 'object', value: ORDERED_CONTENT_SECRET, raw: ORDERED_SENSITIVE_SECRET, keys: [
+              { name: 'role', kind: 'string', value: ORDERED_CONTENT_SECRET }, { name: 'api_key', kind: 'string' }, { name: 'access_token', kind: 'string' }, { name: 'password', kind: 'string' }, { name: 'cookie', kind: 'string' }, { name: 'authorization', kind: 'string' }, { name: 'request_headers', kind: 'string' }, { name: 'base_url', kind: 'string' }, { name: 'bad name', kind: 'string' }, { name: 'kind_checked', kind: 'secret-kind' }, { name: 'safe_field', kind: 'object', value: ORDERED_SENSITIVE_SECRET },
+            ] },
+            { kind: 'array', lengthBucket: '>10000', keys: [{ name: 'role', kind: 'string' }], value: ORDERED_TEXT_SECRET },
+            { kind: 'other', lengthBucket: '<=100', keys: [{ name: 'role', kind: 'string' }], value: ORDERED_SENSITIVE_SECRET },
+            { kind: 'number', lengthBucket: '<=100' },
+            { kind: 'string', lengthBucket: '<=999', value: ORDERED_TEXT_SECRET },
+            { kind: 'object', raw: ORDERED_CONTENT_SECRET, keys: [{ name: 'content', kind: 'string', value: ORDERED_CONTENT_SECRET }, { name: 'content', kind: 'number' }, { name: 'api_key', kind: 'string' }, { name: 'bad name', kind: 'string' }, { name: 'role', kind: 'array' }, { name: 'flag', kind: 'boolean' }] },
+          ],
+        },
+        { reason: 'circular', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1, length: 9999999999, elements: [{ kind: 'string', lengthBucket: '<=100' }], value: ORDERED_TEXT_SECRET },
+        { reason: 'unsupportedKeyName:ordered_prompts', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1, elements: [{ kind: 'string', lengthBucket: '<=100' }] },
+        { reason: 'tooManyKeys', keys: [], count: 46, length: 20, value: ORDERED_CONTENT_SECRET, elements: [{ kind: 'object', keys: cappedElementKeys }].concat(Array.from({ length: 15 }, () => ({ kind: 'string', lengthBucket: '<=100', value: ORDERED_TEXT_SECRET }))) },
+      ];
+      const clean = sanitizeTelemetry(malicious, run.nonce);
+      assert.ok(clean && clean.hostFacade && clean.hostFacade.generation);
+      assert.deepEqual(clean.hostFacade.generation.generateRawRejections, [
+        {
+          reason: 'unsupportedKeyName:ordered_prompts', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1, length: 6,
+          elements: [
+            { kind: 'string', lengthBucket: '<=1000' },
+            { kind: 'object', keys: [{ name: 'role', kind: 'string' }, { name: 'safe_field', kind: 'object' }] },
+            { kind: 'array', lengthBucket: '>10000' },
+            { kind: 'other' },
+            { kind: 'object', keys: [{ name: 'content', kind: 'string' }, { name: 'role', kind: 'array' }, { name: 'flag', kind: 'boolean' }] },
+          ],
+        },
+        { reason: 'circular', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1 },
+        { reason: 'unsupportedKeyName:ordered_prompts', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1 },
+        { reason: 'tooManyKeys', keys: [], count: 46, length: 20, elements: [{ kind: 'object', keys: manyKeys }].concat(Array.from({ length: 11 }, () => ({ kind: 'string', lengthBucket: '<=100' }))) },
+      ], 'host sanitizer strips injected fields, drops unknown kinds/buckets, caps elements and element keys and rejects invalid or missing lengths');
+      const cleanText = JSON.stringify(clean);
+      for (const forbidden of FORBIDDEN) assert.equal(cleanText.includes(forbidden), false, 'sanitized ordered_prompts schema leaked a synthetic value');
+      for (const name of sensitiveElementNames) assert.equal(cleanText.includes('"' + name + '"'), false, 'sanitized ordered_prompts schema retained a sensitive or non-identifier element key name: ' + name);
+      for (const field of ['"value":', '"raw":', '"note":', '"secret-kind"']) assert.equal(cleanText.includes(field), false, 'sanitized ordered_prompts schema retained an unexpected field: ' + field);
+    });
+
+    await step('ordered_prompts normalization: system/user/assistant roles and order reach the host as messages only; should_stream is ignored and never forwarded; canaries stay out of diagnostics', async () => {
+      const orderedPrompts = [
+        { role: 'system', content: ORDERED_SYSTEM_SECRET },
+        { role: 'user', content: ORDERED_USER_SECRET },
+        { role: 'assistant', content: ORDERED_ASSISTANT_SECRET },
+        { role: 'user', content: ORDERED_FOLLOWUP_SECRET },
+      ];
+      const expectedOrdered = { messages: orderedPrompts };
+      const run = await runCase({
+        script: SCRIPT_ORDERED_PROMPTS_VALID, grant: { enabled: true }, behavior: 'ok', text: REPLY_A,
+        expectedPayloads: [expectedOrdered, expectedOrdered, { messages: orderedPrompts.slice(0, 2) }],
+      });
+      for (const key of ['orderedStream', 'orderedNoStream', 'legacySystem']) {
+        assert.deepEqual(run.frameProbe.outcomes[key], { ok: true, kind: 'string', length: REPLY_A.length, matched: true }, key + ' resolves the final string');
+      }
+      assert.equal(run.generation.requestsReceived, 3); assert.equal(run.generation.responsesSent, 3); assert.equal(run.generation.responsesSent, run.generation.okStatusResponses);
+      assert.equal(run.generation.disallowedPayloadKeys, 0); assert.equal(run.generation.malformedRequests, 0);
+      assert.equal(run.generation.payloadsChecked, 3); assert.equal(run.generation.payloadsMatched, 3, 'host received exact normalized messages, without ordered_prompts or should_stream');
+      assert.deepEqual(run.generation.payloadKeysObserved, [['messages'], ['messages'], ['messages']]);
+      const orderedChars = ORDERED_SYSTEM_SECRET.length + ORDERED_USER_SECRET.length + ORDERED_ASSISTANT_SECRET.length + ORDERED_FOLLOWUP_SECRET.length;
+      assert.deepEqual(run.generation.payloadMetadataObserved, [
+        { keys: ['messages'], messageCount: 4, roleSequence: ['system', 'user', 'assistant', 'user'], totalContentChars: orderedChars, unknownRoles: 0 },
+        { keys: ['messages'], messageCount: 4, roleSequence: ['system', 'user', 'assistant', 'user'], totalContentChars: orderedChars, unknownRoles: 0 },
+        { keys: ['messages'], messageCount: 2, roleSequence: ['system', 'user'], totalContentChars: ORDERED_SYSTEM_SECRET.length + ORDERED_USER_SECRET.length, unknownRoles: 0 },
+      ]);
+      assert.equal(run.diagnostics.granted, true); assert.equal(run.diagnostics.requests, 3); assert.equal(run.diagnostics.succeeded, 3); assert.equal(run.diagnostics.rejected, 0); assert.equal(run.diagnostics.invalidArguments, 0); assert.equal(run.diagnostics.inFlight, 0);
+      assert.deepEqual(run.diagnostics.generateRawRejections, []);
+      assert.equal(run.helper.count, 3); assert.equal(run.helper.succeeded, 3); assert.equal(run.helper.rejected, 0); assert.equal(run.helper.threw, 0); assert.equal(run.helper.returnedMessageCount, 0);
+      for (const forbidden of FORBIDDEN) assert.equal(run.serialized.includes(forbidden), false, 'normalized ordered/synthetic content never enters diagnostics');
+    });
+
+    await step('ordered_prompts validation: bounds, plain role/content shape, allowed roles and boolean should_stream reject locally with value-free diagnostics', async () => {
+      const run = await runCase({ script: SCRIPT_ORDERED_PROMPTS_INVALID, grant: { enabled: true }, behavior: 'ok', text: REPLY_A });
+      const attempts = ['orderedNotArray', 'orderedEmpty', 'orderedTooMany', 'orderedMissingContent', 'orderedMissingRole', 'orderedExtraKey', 'orderedInvalidRoleTool', 'orderedInvalidRoleDeveloper', 'orderedRoleNumber', 'orderedContentNumber', 'orderedContentTooLong', 'orderedTotalTooLong', 'orderedGetter', 'orderedNonPlain', 'shouldStreamString', 'orderedStreamLegacyField'];
+      for (const key of attempts) {
+        const outcome = run.frameProbe.outcomes[key];
+        assert.deepEqual({ ok: outcome.ok, isError: outcome.isError, name: outcome.name, code: outcome.code, status: outcome.status }, { ok: false, isError: true, name: 'TavernHelperGenerationError', code: 'ITA_GENERATION_INVALID_ARGUMENTS', status: 'error' }, key + ' normalized invalid arguments');
+      }
+      assert.equal(run.frameProbe.orderedGetterCalled, false, 'ordered_prompts element getter was never invoked');
+      assert.equal(run.generation.requestsReceived, 0, 'no invalid ordered_prompts request reached the host'); assert.equal(run.generation.responsesSent, 0);
+      assert.equal(run.diagnostics.requests, 0); assert.equal(run.diagnostics.inFlight, 0); assert.equal(run.diagnostics.succeeded, 0); assert.equal(run.diagnostics.rejected, 0); assert.equal(run.diagnostics.invalidArguments, attempts.length);
+      assert.equal(run.helper.count, attempts.length); assert.equal(run.helper.rejected, attempts.length); assert.equal(run.helper.succeeded, 0); assert.equal(run.helper.threw, 0);
+      const entries = run.diagnostics.generateRawRejections;
+      assert.deepEqual(entries.map((entry) => entry.reason), [
+        'invalidValue:ordered_prompts', 'invalidValue:ordered_prompts', 'invalidValue:ordered_prompts',
+        'invalidMessageFields', 'invalidMessageFields', 'unsupportedKeyName:name',
+        'invalidMessageRole', 'invalidMessageRole', 'invalidMessageRole',
+        'invalidValue:content', 'invalidValue:content', 'inputTooLarge',
+        'accessorProperty:role', 'nonPlainRecord', 'invalidValue:should_stream', 'unsupportedKeyName:stream',
+      ]);
+      assert.deepEqual(run.sanitizedGeneration.generateRawRejections, entries, 'host sanitizer preserves the new value-free rejection codes');
+      const rawText = JSON.stringify(entries);
+      for (const forbidden of FORBIDDEN) assert.equal(rawText.includes(forbidden), false, 'ordered_prompts rejection diagnostics leaked a synthetic content value');
+      for (const field of ['"value":', '"raw":', '"note":']) assert.equal(rawText.includes(field), false, 'ordered_prompts rejection diagnostics retained an unexpected field: ' + field);
     });
 
     await step('granted success + concurrency: two out-of-order responses resolve the matching strings; only TavernHelper.generateRaw is enabled and the forwarded payload uses whitelisted keys', async () => {

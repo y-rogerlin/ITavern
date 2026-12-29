@@ -45,9 +45,14 @@ export const CARD_STAGE_FACADE_GENERATION_LIMITS = {
   maxTimeoutMs: 60000,
   maxInputBytes: 256 * 1024,
   maxMessages: 64,
+  maxOrderedPrompts: 32,
+  // Matches the gateway's existing per-message character bound (backend.card_stage_generation.MAX_MESSAGE_CHARS).
+  maxOrderedPromptChars: 16000,
+  maxOrderedPromptTotalChars: 64000,
   maxStopSequences: 4,
 } as const;
-export const CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS = { records: 16, keys: 40, nameLength: 64, reasonLength: 96 } as const;
+export const CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS = { records: 16, keys: 40, nameLength: 64, reasonLength: 96, elements: 12, elementKeys: 20 } as const;
+export const CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS = ['<=100', '<=1000', '<=10000', '>10000'] as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '#form_sheld', '#movingDivs', '#movingDivsInner', '#top-settings-holder', '#top-bar', '#extensionsMenu', '.mes', '.mes_block', '.mes_text'] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_LIMITS = { elements: 40, bodyChildren: 40, classes: 16, attributeKeys: 16, parentChain: 10, windowGlobals: 64, lastDelays: 8, tokenLength: 64 } as const;
@@ -206,11 +211,27 @@ export interface CardStageFacadeGenerationRejectionKey {
   kind: CardStageFacadeGenerationValueKind;
 }
 
+export type CardStageFacadeGenerationRejectionLengthBucket = typeof CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS[number];
+
+export interface CardStageFacadeGenerationRejectionElementKey {
+  name: string;
+  kind: CardStageFacadeGenerationValueKind;
+}
+
+export type CardStageFacadeGenerationRejectionElement =
+  | { kind: 'string'; lengthBucket: CardStageFacadeGenerationRejectionLengthBucket }
+  | { kind: 'array'; lengthBucket: CardStageFacadeGenerationRejectionLengthBucket }
+  | { kind: 'object'; keys: CardStageFacadeGenerationRejectionElementKey[] }
+  | { kind: 'other' };
+
 /** Rejected argument shape only: bounded safe key names and value kinds, never values or nested contents. */
 export interface CardStageFacadeGenerationRejection {
   reason: string;
   keys: CardStageFacadeGenerationRejectionKey[];
   count: number;
+  /** First rejected ordered_prompts array only; capped element count and schema-only element kinds. */
+  length?: number;
+  elements?: CardStageFacadeGenerationRejectionElement[];
 }
 
 /** Fixed counters and rejected-shape codes only: request ids, prompts, messages, replies and host error text are never retained. */
@@ -1702,22 +1723,28 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var GENERATION_MAX_TIMEOUT = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxTimeoutMs};
   var GENERATION_MAX_INPUT_BYTES = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxInputBytes};
   var GENERATION_MAX_MESSAGES = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxMessages};
+  var GENERATION_MAX_ORDERED_PROMPTS = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxOrderedPrompts};
+  var GENERATION_MAX_ORDERED_PROMPT_CHARS = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxOrderedPromptChars};
+  var GENERATION_MAX_ORDERED_TOTAL_CHARS = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxOrderedPromptTotalChars};
   var GENERATION_MAX_STOP = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxStopSequences};
-  var GENERATION_OPTION_KEYS = ['prompt', 'messages', 'temperature', 'top_p', 'max_tokens', 'stop'];
+  var GENERATION_OPTION_KEYS = ['prompt', 'messages', 'ordered_prompts', 'should_stream', 'temperature', 'top_p', 'max_tokens', 'stop'];
   var GENERATION_MESSAGE_KEYS = ['role', 'content'];
   var GENERATION_GRANT_KEYS = ['type', 'nonce', 'enabled', 'maxOutputChars', 'timeoutMs'];
   var GENERATION_OK_KEYS = ['type', 'nonce', 'id', 'status', 'text'];
   var GENERATION_FAILURE_KEYS = ['type', 'nonce', 'id', 'status', 'message'];
   var GENERATION_REJECTION_MAX_RECORDS = ${CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS.records};
   var GENERATION_REJECTION_MAX_KEYS = ${CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS.keys};
+  var GENERATION_REJECTION_MAX_ELEMENTS = ${CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS.elements};
+  var GENERATION_REJECTION_MAX_ELEMENT_KEYS = ${CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS.elementKeys};
   var GENERATION_REJECTION_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
-  var GENERATION_REJECTION_REASON_RE = /^(?:argumentCount|invalidArguments|notRecord|nonPlainRecord|unreadable|circular|tooManyKeys|symbolKey|forbiddenKey|unsupportedKeyName(?::[A-Za-z_$][A-Za-z0-9_$]{0,63})?|accessorProperty(?::[A-Za-z_$][A-Za-z0-9_$]{0,63})?|missingInput|conflictingInput|invalidValue:(?:prompt|messages|temperature|top_p|max_tokens|stop|content)|invalidMessageFields|invalidMessageRole|inputTooLarge)$/;
+  var GENERATION_REJECTION_REASON_RE = /^(?:argumentCount|invalidArguments|notRecord|nonPlainRecord|unreadable|circular|tooManyKeys|symbolKey|forbiddenKey|unsupportedKeyName(?::[A-Za-z_$][A-Za-z0-9_$]{0,63})?|accessorProperty(?::[A-Za-z_$][A-Za-z0-9_$]{0,63})?|missingInput|conflictingInput|invalidValue:(?:prompt|messages|ordered_prompts|should_stream|temperature|top_p|max_tokens|stop|content)|invalidMessageFields|invalidMessageRole|inputTooLarge)$/;
   var GENERATION_REJECTION_EXCLUDED = ['token', 'secret', 'password', 'cookie', 'auth', 'header', 'key', 'url'];
   var generationGrant = null;
   var generationPending = new Map();
   var generationIssued = 0;
   var generationIdCounter = 0;
   var generationRejections = [];
+  var generationOrderedPromptsCaptured = false;
   var generationReadReason = 'invalidArguments';
   var generationStats = {
     grantsReceived: 0, grantsRejected: 0, revocations: 0, requests: 0, succeeded: 0, rejected: 0,
@@ -1783,12 +1810,87 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     } catch (ignored) {}
     return shape;
   }
+  function generationRejectionArrayLength(value) {
+    try {
+      var descriptor = Object.getOwnPropertyDescriptor(value, 'length');
+      if (!descriptor || !('value' in descriptor)) return null;
+      var length = descriptor.value;
+      if (typeof length !== 'number' || length !== length || length < 0 || length > 4294967295 || Math.floor(length) !== length) return null;
+      return length;
+    } catch (ignored) { return null; }
+  }
+  function generationRejectionLengthBucket(length) {
+    if (length <= 100) return '<=100';
+    if (length <= 1000) return '<=1000';
+    if (length <= 10000) return '<=10000';
+    return '>10000';
+  }
+  // Schema-only element inspection: primitives are never stringified, property values are never kept and accessors are never invoked.
+  function generationRejectionElementShape(value) {
+    if (typeof value === 'string') return { kind: 'string', lengthBucket: generationRejectionLengthBucket(value.length) };
+    if (value === null || typeof value !== 'object') return { kind: 'other' };
+    var isArray = false;
+    try { isArray = Array.isArray(value); } catch (ignored) { return { kind: 'other' }; }
+    if (isArray) {
+      var arrayLength = generationRejectionArrayLength(value);
+      return arrayLength === null ? { kind: 'other' } : { kind: 'array', lengthBucket: generationRejectionLengthBucket(arrayLength) };
+    }
+    var keys = [];
+    try {
+      var names = Object.keys(value);
+      var limit = Math.min(names.length, GENERATION_REJECTION_MAX_ELEMENT_KEYS);
+      for (var i = 0; i < limit; i += 1) {
+        var name = generationDiagnosticName(names[i]);
+        if (name === null) continue;
+        var kind = 'other';
+        try {
+          var descriptor = Object.getOwnPropertyDescriptor(value, name);
+          if (descriptor && descriptor.enumerable === true && 'value' in descriptor) kind = generationDiagnosticKind(descriptor.value);
+        } catch (ignored) {}
+        keys.push({ name: name, kind: kind });
+      }
+    } catch (ignored) {}
+    return { kind: 'object', keys: keys };
+  }
+  // Only the first rejected own enumerable data property named ordered_prompts is summarized, never its text.
+  function readGenerationOrderedPromptsShape(raw) {
+    try {
+      if (raw === null || (typeof raw !== 'object' && typeof raw !== 'function')) return null;
+      var descriptor = Object.getOwnPropertyDescriptor(raw, 'ordered_prompts');
+      if (!descriptor || descriptor.enumerable !== true || !('value' in descriptor)) return null;
+      var list = descriptor.value;
+      if (!Array.isArray(list)) return null;
+      var arrayLength = generationRejectionArrayLength(list);
+      if (arrayLength === null) return null;
+      var elements = [];
+      var limit = Math.min(arrayLength, GENERATION_REJECTION_MAX_ELEMENTS);
+      for (var i = 0; i < limit; i += 1) {
+        var child = null;
+        try {
+          var childDescriptor = Object.getOwnPropertyDescriptor(list, String(i));
+          if (childDescriptor && 'value' in childDescriptor) child = childDescriptor.value;
+          else { elements.push({ kind: 'other' }); continue; }
+        } catch (ignored) { elements.push({ kind: 'other' }); continue; }
+        elements.push(generationRejectionElementShape(child));
+      }
+      return { length: Math.min(arrayLength, MAX_COUNTER), elements: elements };
+    } catch (ignored) { return null; }
+  }
   function recordGenerationRejection(reason, raw) {
     try {
       if (generationRejections.length >= GENERATION_REJECTION_MAX_RECORDS) return;
       if (typeof reason !== 'string' || !GENERATION_REJECTION_REASON_RE.test(reason)) reason = 'invalidArguments';
       var shape = readGenerationRejectionShape(raw);
-      generationRejections.push({ reason: reason, keys: shape.keys, count: shape.count });
+      var entry = { reason: reason, keys: shape.keys, count: shape.count };
+      if (!generationOrderedPromptsCaptured) {
+        var orderedPrompts = readGenerationOrderedPromptsShape(raw);
+        if (orderedPrompts !== null) {
+          generationOrderedPromptsCaptured = true;
+          entry.length = orderedPrompts.length;
+          entry.elements = orderedPrompts.elements;
+        }
+      }
+      generationRejections.push(entry);
     } catch (ignored) {}
   }
   function generationHasCycle(raw) {
@@ -1880,7 +1982,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       timeoutMs: grant === null ? null : grant.timeoutMs,
       requestBudgetRemaining: grant === null ? 0 : Math.max(0, GENERATION_MAX_REQUESTS - generationIssued),
       generateRawRejections: generationRejections.map(function (entry) {
-        return { reason: entry.reason, keys: entry.keys.map(function (key) { return { name: key.name, kind: key.kind }; }), count: entry.count };
+        var output = { reason: entry.reason, keys: entry.keys.map(function (key) { return { name: key.name, kind: key.kind }; }), count: entry.count };
+        if (entry.elements) {
+          output.length = entry.length;
+          output.elements = entry.elements.map(function (element) {
+            if (element.kind === 'object') return { kind: 'object', keys: element.keys.map(function (key) { return { name: key.name, kind: key.kind }; }) };
+            if (element.kind === 'array') return { kind: 'array', lengthBucket: element.lengthBucket };
+            if (element.kind === 'string') return { kind: 'string', lengthBucket: element.lengthBucket };
+            return { kind: 'other' };
+          });
+        }
+        return output;
       })
     };
   }
@@ -1922,8 +2034,13 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     generationReadReason = typeof reason === 'string' && GENERATION_REJECTION_REASON_RE.test(reason) ? reason : 'invalidArguments';
     return null;
   }
+  function isGenerationMessageRole(role) {
+    return role === 'system' || role === 'user' || role === 'assistant';
+  }
   // Copies only primitive values into fresh plain objects. Unknown keys (including API keys or base URLs),
   // accessors, wrong prototypes, symbols, holes and cyclic structures are rejected before any postMessage.
+  // ordered_prompts is normalized into messages; should_stream is accepted as a boolean hint only.
+  // generateRaw is unary here: should_stream is never forwarded and the Promise always resolves to the final string.
   function readGenerationOptions(raw) {
     generationReadReason = 'invalidArguments';
     if (!hasOnlyGenerationDataKeys(raw, GENERATION_OPTION_KEYS)) {
@@ -1934,8 +2051,10 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var totalBytes = 0;
     var hasPrompt = Object.prototype.hasOwnProperty.call(raw, 'prompt');
     var hasMessages = Object.prototype.hasOwnProperty.call(raw, 'messages');
-    if (!hasPrompt && !hasMessages) return generationReadFailure('missingInput');
-    if (hasPrompt && hasMessages) return generationReadFailure('conflictingInput');
+    var hasOrderedPrompts = Object.prototype.hasOwnProperty.call(raw, 'ordered_prompts');
+    if (!hasPrompt && !hasMessages && !hasOrderedPrompts) return generationReadFailure('missingInput');
+    if ((hasPrompt ? 1 : 0) + (hasMessages ? 1 : 0) + (hasOrderedPrompts ? 1 : 0) > 1) return generationReadFailure('conflictingInput');
+    if (Object.prototype.hasOwnProperty.call(raw, 'should_stream') && typeof raw.should_stream !== 'boolean') return generationReadFailure('invalidValue:should_stream');
     if (hasPrompt) {
       if (typeof raw.prompt !== 'string') return generationReadFailure('invalidValue:prompt');
       totalBytes += utf8ByteLength(raw.prompt);
@@ -1952,12 +2071,38 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
           return generationReadFailure(itemFailure === null ? 'invalidMessageFields' : itemFailure);
         }
         if (!Object.prototype.hasOwnProperty.call(item, 'role') || !Object.prototype.hasOwnProperty.call(item, 'content')) return generationReadFailure('invalidMessageFields');
-        if (item.role !== 'user' && item.role !== 'assistant') return generationReadFailure('invalidMessageRole');
+        if (!isGenerationMessageRole(item.role)) return generationReadFailure('invalidMessageRole');
         if (typeof item.content !== 'string') return generationReadFailure('invalidValue:content');
         totalBytes += utf8ByteLength(item.content);
         messages.push({ role: item.role, content: item.content });
       }
       payload.messages = messages;
+    }
+    if (hasOrderedPrompts) {
+      var orderedPrompts = readGenerationArray(raw.ordered_prompts, GENERATION_MAX_ORDERED_PROMPTS);
+      if (orderedPrompts === null || orderedPrompts.length === 0) return generationReadFailure('invalidValue:ordered_prompts');
+      var orderedMessages = [];
+      var orderedChars = 0;
+      for (var o = 0; o < orderedPrompts.length; o += 1) {
+        var orderedItem = orderedPrompts[o];
+        if (!hasOnlyGenerationDataKeys(orderedItem, GENERATION_MESSAGE_KEYS)) {
+          var orderedFailure = generationRecordFailure(orderedItem, GENERATION_MESSAGE_KEYS);
+          return generationReadFailure(orderedFailure === null ? 'invalidMessageFields' : orderedFailure);
+        }
+        var orderedKeys;
+        try { orderedKeys = Object.keys(orderedItem); } catch (ignored) { return generationReadFailure('invalidMessageFields'); }
+        if (orderedKeys.length !== GENERATION_MESSAGE_KEYS.length
+          || !Object.prototype.hasOwnProperty.call(orderedItem, 'role')
+          || !Object.prototype.hasOwnProperty.call(orderedItem, 'content')) return generationReadFailure('invalidMessageFields');
+        if (!isGenerationMessageRole(orderedItem.role)) return generationReadFailure('invalidMessageRole');
+        if (typeof orderedItem.content !== 'string') return generationReadFailure('invalidValue:content');
+        if (orderedItem.content.length > GENERATION_MAX_ORDERED_PROMPT_CHARS) return generationReadFailure('invalidValue:content');
+        orderedChars += orderedItem.content.length;
+        if (orderedChars > GENERATION_MAX_ORDERED_TOTAL_CHARS) return generationReadFailure('inputTooLarge');
+        totalBytes += utf8ByteLength(orderedItem.content);
+        orderedMessages.push({ role: orderedItem.role, content: orderedItem.content });
+      }
+      payload.messages = orderedMessages;
     }
     if (Object.prototype.hasOwnProperty.call(raw, 'temperature')) {
       var temperature = raw.temperature;

@@ -519,6 +519,7 @@ class CardStageGenerationHttpTests(unittest.TestCase):
         fx = self.setup_stage()
         self.bind(bound["config"]["id"])
         messages = [
+            {"role": "system", "content": "card prompt rules"},
             {"role": "user", "content": "first user message"},
             {"role": "assistant", "content": "prior assistant message"},
             {"role": "user", "content": "final user message"},
@@ -572,15 +573,36 @@ class CardStageGenerationHttpTests(unittest.TestCase):
         status, obj = self.generate(token, {"temperature": 0.5})
         self.assertEqual(status, 400, obj)
         self.assertEqual(obj["code"], "missing_prompt")
-        status, obj = self.generate(token, {"messages": [{"role": "system", "content": "not allowed"}]})
+        status, obj = self.generate(token, {"messages": [{"role": "tool", "content": "not allowed"}]})
         self.assertEqual(status, 400, obj)
         self.assertEqual(obj["code"], "role_not_allowed")
         self.assertEqual(len(_MockChatUpstream.requests), 0)
+        # A trusted card may supply system prompt content; it is forwarded as an ordinary message,
+        # never merged with host instructions or credentials.
+        card_messages = [
+            {"role": "system", "content": "card prompt rules"},
+            {"role": "user", "content": "card user message"},
+            {"role": "assistant", "content": "card assistant message"},
+            {"role": "user", "content": "card follow-up"},
+        ]
+        status, obj = self.generate(token, {"messages": card_messages})
+        self.assertEqual(status, 200, obj)
+        self.assertEqual(obj["status"], "ok")
+        self.assertEqual(len(_MockChatUpstream.requests), 1)
+        upstream = _MockChatUpstream.requests[0]["body"]
+        self.assertEqual(upstream["messages"], card_messages)
+        self.assertEqual(upstream["model"], "bound-model")
+        self.assertNotIn("apiKey", upstream)
+        self.assertNotIn("sk-bound-secret", json.dumps(upstream))
         self.assertEqual(self.ok("GET", "/api/card-stage/generation-binding")["binding"]["configId"], bound["config"]["id"])
         rows = self.calls(fx["sid"])
-        self.assertEqual(len(rows), len(overrides) + 4)
-        self.assertTrue(all(row["mode"] == "card_stage" and row["status"] == "error" for row in rows))
+        self.assertEqual(len(rows), len(overrides) + 5)
+        self.assertTrue(all(row["mode"] == "card_stage" for row in rows))
         self.assertTrue(all(row["configId"] == bound["config"]["id"] for row in rows))
+        accepted_rows = [row for row in rows if row["status"] == "ok"]
+        self.assertEqual(len(accepted_rows), 1)
+        self.assertEqual(accepted_rows[0]["error"], "")
+        self.assertTrue(all(row["status"] == "error" for row in rows if row is not accepted_rows[0]))
         codes = {row["error"] for row in rows}
         self.assertIn("forbidden_override", codes)
         self.assertIn("ambiguous_prompt", codes)
@@ -588,8 +610,8 @@ class CardStageGenerationHttpTests(unittest.TestCase):
         self.assertIn("role_not_allowed", codes)
         status, obj = self.generate(token, {"prompt": "valid after rejections", "max_tokens": 16})
         self.assertEqual(status, 200, obj)
-        self.assertEqual(len(_MockChatUpstream.requests), 1)
-        self.assertEqual(_MockChatUpstream.requests[0]["body"]["model"], "bound-model")
+        self.assertEqual(len(_MockChatUpstream.requests), 2)
+        self.assertEqual(_MockChatUpstream.requests[1]["body"]["model"], "bound-model")
 
     def test_09_deleted_or_unavailable_bound_config_returns_409_and_ledgers_without_upstream(self):
         other, bound = self.bound_stack()
@@ -1094,7 +1116,9 @@ class CardStageGenerationHttpTests(unittest.TestCase):
                 for worker in workers:
                     worker.start()
                 deadline = time.monotonic() + 8
-                while time.monotonic() < deadline and sum(result is not None for result in results) < 3:
+                # Rejected calls settle immediately; the two admitted calls must also have reached
+                # the gated upstream before asserting the request count, or this observes a race.
+                while time.monotonic() < deadline and (sum(result is not None for result in results) < 3 or len(cls.requests) < 2):
                     time.sleep(0.01)
                 self.assertEqual(sum(result is not None for result in results), 3, results)
                 self.assertEqual(len(cls.requests), 2, "only the two reserved calls may reach upstream")
