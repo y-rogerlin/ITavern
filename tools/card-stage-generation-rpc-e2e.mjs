@@ -389,11 +389,11 @@ const SCRIPT_ORDERED_PROMPTS_INVALID = probeScript([
   "  attempt('orderedInvalidRoleDeveloper', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'developer', content: OC }] }); });",
   "  attempt('orderedRoleNumber', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 7, content: OC }] }); });",
   "  attempt('orderedContentNumber', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'user', content: 7 }] }); });",
-  "  var tooLongContent = (OT + 'L'.repeat(16001)).slice(0, 16001);",
+  "  var tooLongContent = (OT + 'L'.repeat(65537)).slice(0, 65537);",
   "  attempt('orderedContentTooLong', function () { return TavernHelper.generateRaw({ ordered_prompts: [{ role: 'user', content: tooLongContent }] }); });",
   '  var totalTooLong = [];',
-  "  var longPiece = (OT + 'M'.repeat(11000)).slice(0, 11000);",
-  "  for (var j = 0; j < 6; j += 1) totalTooLong.push({ role: 'user', content: longPiece });",
+  "  var longPiece = (OT + 'M'.repeat(34000)).slice(0, 34000);",
+  "  for (var j = 0; j < 4; j += 1) totalTooLong.push({ role: 'user', content: longPiece });",
   "  attempt('orderedTotalTooLong', function () { return TavernHelper.generateRaw({ ordered_prompts: totalTooLong }); });",
   '  var getterItem = { content: OC };',
   "  Object.defineProperty(getterItem, 'role', { enumerable: true, get: function () { p.orderedGetterCalled = true; return 'user'; } });",
@@ -449,9 +449,9 @@ async function main() {
     assert.equal(CARD_STAGE_FACADE_GENERATION_GRANT_TYPE, 'itavern-stage-generation-grant');
     assert.equal(CARD_STAGE_FACADE_GENERATION_REQUEST_TYPE, 'itavern-stage-generation-request');
     assert.equal(CARD_STAGE_FACADE_GENERATION_RESPONSE_TYPE, 'itavern-stage-generation-response');
-    assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_LIMITS }, { maxPending: 4, maxRequestsPerGrant: 8, defaultMaxOutputChars: 100000, maxOutputChars: 100000, defaultTimeoutMs: 60000, minTimeoutMs: 50, maxTimeoutMs: 60000, maxInputBytes: 262144, maxMessages: 64, maxOrderedPrompts: 32, maxOrderedPromptChars: 16000, maxOrderedPromptTotalChars: 64000, maxStopSequences: 4 });
+    assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_LIMITS }, { maxPending: 4, maxRequestsPerGrant: 8, defaultMaxOutputChars: 100000, maxOutputChars: 100000, defaultTimeoutMs: 60000, minTimeoutMs: 50, maxTimeoutMs: 60000, maxInputBytes: 262144, maxMessages: 64, maxOrderedPrompts: 32, maxOrderedPromptChars: 65536, maxOrderedPromptTotalChars: 131072, maxStopSequences: 4 });
     assert.deepEqual({ ...CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS }, { records: 16, keys: 40, nameLength: 64, reasonLength: 96, elements: 12, elementKeys: 20 });
-    assert.deepEqual([...CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS], ['<=100', '<=1000', '<=10000', '>10000']);
+    assert.deepEqual([...CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS], ['<=100', '<=1000', '<=10000', '>10000', '<=16000', '<=20000', '<=24000', '<=28000', '<=32000', '<=36000', '<=40000', '<=48000', '<=56000', '<=64000', '>64000']);
     const nonce = randomBytes(32).toString('hex');
     const snapshot = newSnapshot();
     const srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, [{ id: 'synthetic-gen', name: 'SyntheticGeneration', source: SCRIPT_NO_GRANT }]);
@@ -608,7 +608,7 @@ async function main() {
           { kind: 'string', lengthBucket: '<=10000' },
           { kind: 'string', lengthBucket: '<=10000' },
           { kind: 'string', lengthBucket: '>10000' },
-          { kind: 'object', keys: [{ name: 'role', kind: 'string' }, { name: 'content', kind: 'string' }, { name: 'callback', kind: 'other' }] },
+          { kind: 'object', keys: [{ name: 'role', kind: 'string' }, { name: 'content', kind: 'string', lengthBucket: '<=100' }, { name: 'callback', kind: 'other' }] },
           { kind: 'array', lengthBucket: '<=100' },
           { kind: 'other' },
           { kind: 'other' },
@@ -653,7 +653,7 @@ async function main() {
             { kind: 'object', keys: [{ name: 'role', kind: 'string' }, { name: 'safe_field', kind: 'object' }] },
             { kind: 'array', lengthBucket: '>10000' },
             { kind: 'other' },
-            { kind: 'object', keys: [{ name: 'content', kind: 'string' }, { name: 'role', kind: 'array' }, { name: 'flag', kind: 'boolean' }] },
+            { kind: 'object', keys: [{ name: 'role', kind: 'array' }, { name: 'flag', kind: 'boolean' }] },
           ],
         },
         { reason: 'circular', keys: [{ name: 'ordered_prompts', kind: 'array' }], count: 1 },

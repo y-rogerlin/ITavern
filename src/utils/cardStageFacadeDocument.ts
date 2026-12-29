@@ -47,12 +47,12 @@ export const CARD_STAGE_FACADE_GENERATION_LIMITS = {
   maxMessages: 64,
   maxOrderedPrompts: 32,
   // Matches the gateway's existing per-message character bound (backend.card_stage_generation.MAX_MESSAGE_CHARS).
-  maxOrderedPromptChars: 16000,
-  maxOrderedPromptTotalChars: 64000,
+  maxOrderedPromptChars: 65536,
+  maxOrderedPromptTotalChars: 131072,
   maxStopSequences: 4,
 } as const;
 export const CARD_STAGE_FACADE_GENERATION_REJECTION_LIMITS = { records: 16, keys: 40, nameLength: 64, reasonLength: 96, elements: 12, elementKeys: 20 } as const;
-export const CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS = ['<=100', '<=1000', '<=10000', '>10000'] as const;
+export const CARD_STAGE_FACADE_GENERATION_REJECTION_LENGTH_BUCKETS = ['<=100', '<=1000', '<=10000', '>10000', '<=16000', '<=20000', '<=24000', '<=28000', '<=32000', '<=36000', '<=40000', '<=48000', '<=56000', '<=64000', '>64000'] as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '#form_sheld', '#movingDivs', '#movingDivsInner', '#top-settings-holder', '#top-bar', '#extensionsMenu', '.mes', '.mes_block', '.mes_text'] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_LIMITS = { elements: 40, bodyChildren: 40, classes: 16, attributeKeys: 16, parentChain: 10, windowGlobals: 64, lastDelays: 8, tokenLength: 64 } as const;
@@ -216,6 +216,7 @@ export type CardStageFacadeGenerationRejectionLengthBucket = typeof CARD_STAGE_F
 export interface CardStageFacadeGenerationRejectionElementKey {
   name: string;
   kind: CardStageFacadeGenerationValueKind;
+  lengthBucket?: CardStageFacadeGenerationRejectionLengthBucket;
 }
 
 export type CardStageFacadeGenerationRejectionElement =
@@ -1825,6 +1826,19 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     if (length <= 10000) return '<=10000';
     return '>10000';
   }
+  function generationRejectionContentBucket(length) {
+    if (length <= 100) return '<=100';
+    if (length <= 1000) return '<=1000';
+    if (length <= 10000) return '<=10000';
+    if (length <= 16000) return '<=16000';
+    if (length <= 32000) return '<=32000';
+    if (length <= 36000) return '<=36000';
+    if (length <= 40000) return '<=40000';
+    if (length <= 48000) return '<=48000';
+    if (length <= 56000) return '<=56000';
+    if (length <= 64000) return '<=64000';
+    return '>64000';
+  }
   // Schema-only element inspection: primitives are never stringified, property values are never kept and accessors are never invoked.
   function generationRejectionElementShape(value) {
     if (typeof value === 'string') return { kind: 'string', lengthBucket: generationRejectionLengthBucket(value.length) };
@@ -1846,6 +1860,10 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         try {
           var descriptor = Object.getOwnPropertyDescriptor(value, name);
           if (descriptor && descriptor.enumerable === true && 'value' in descriptor) kind = generationDiagnosticKind(descriptor.value);
+          if (name === 'content' && descriptor && 'value' in descriptor && typeof descriptor.value === 'string') {
+            keys.push({ name: name, kind: kind, lengthBucket: generationRejectionContentBucket(descriptor.value.length) });
+            continue;
+          }
         } catch (ignored) {}
         keys.push({ name: name, kind: kind });
       }
@@ -1982,11 +2000,11 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       timeoutMs: grant === null ? null : grant.timeoutMs,
       requestBudgetRemaining: grant === null ? 0 : Math.max(0, GENERATION_MAX_REQUESTS - generationIssued),
       generateRawRejections: generationRejections.map(function (entry) {
-        var output = { reason: entry.reason, keys: entry.keys.map(function (key) { return { name: key.name, kind: key.kind }; }), count: entry.count };
+        var output = { reason: entry.reason, keys: entry.keys.map(function (key) { return key.lengthBucket ? { name: key.name, kind: key.kind, lengthBucket: key.lengthBucket } : { name: key.name, kind: key.kind }; }), count: entry.count };
         if (entry.elements) {
           output.length = entry.length;
           output.elements = entry.elements.map(function (element) {
-            if (element.kind === 'object') return { kind: 'object', keys: element.keys.map(function (key) { return { name: key.name, kind: key.kind }; }) };
+            if (element.kind === 'object') return { kind: 'object', keys: element.keys.map(function (key) { return key.lengthBucket ? { name: key.name, kind: key.kind, lengthBucket: key.lengthBucket } : { name: key.name, kind: key.kind }; }) };
             if (element.kind === 'array') return { kind: 'array', lengthBucket: element.lengthBucket };
             if (element.kind === 'string') return { kind: 'string', lengthBucket: element.lengthBucket };
             return { kind: 'other' };

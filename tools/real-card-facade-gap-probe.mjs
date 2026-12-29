@@ -509,7 +509,10 @@ function sanitizeGenerationRejectionElements(raw, limits) {
       if (GENERATION_REJECTION_EXCLUDED.some((term) => keyEntry.name.toLowerCase().includes(term))) continue;
       if (typeof keyEntry.kind !== 'string' || !GENERATION_REJECTION_KINDS.has(keyEntry.kind) || seen.has(keyEntry.name)) continue;
       seen.add(keyEntry.name);
-      keys.push({ name: keyEntry.name, kind: keyEntry.kind });
+      if (keyEntry.name === 'content' && keyEntry.kind === 'string') {
+        if (typeof keyEntry.lengthBucket !== 'string' || !GENERATION_REJECTION_LENGTH_BUCKETS.has(keyEntry.lengthBucket)) continue;
+        keys.push({ name: keyEntry.name, kind: keyEntry.kind, lengthBucket: keyEntry.lengthBucket });
+      } else keys.push({ name: keyEntry.name, kind: keyEntry.kind });
     }
     elements.push({ kind: 'object', keys });
   }
