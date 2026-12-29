@@ -47,6 +47,7 @@ registerHooks({
 });
 const {
   CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER, CARD_STAGE_FACADE_TELEMETRY_TYPE,
+  CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, CARD_STAGE_FACADE_LIFECYCLE_EVENTS,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
@@ -55,6 +56,10 @@ const CARD = process.env.REAL_CARD_PATH || ''; if (!CARD) throw new Error('Set R
 const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
 const TIMEOUT_MS = Math.max(1000, Number(process.env.FACADE_PROBE_TIMEOUT_MS) || 8000);
 const OBSERVE_MS = Number.isFinite(Number(process.env.FACADE_OBSERVE_MS)) ? Math.max(0, Math.min(15000, Math.floor(Number(process.env.FACADE_OBSERVE_MS)))) : 3500;
+// One authenticated, argument-free lifecycle notification after synchronous execution has acknowledged.
+const HOST_LIFECYCLE_EVENT = 'chat_id_changed';
+const HOST_LIFECYCLE_DELAY_MS = 300;
+assert.ok(CARD_STAGE_FACADE_LIFECYCLE_EVENTS.includes(HOST_LIFECYCLE_EVENT));
 const HOST_FN = '__cardStageFacadeGapMount';
 const HOST_STATE = '__cardStageFacadeGapState';
 const AUTH_USER = 'facade-gap-temp';
@@ -116,6 +121,11 @@ const integerInRange = (value, minimum, maximum) => typeof value === 'number' &&
 const telemetryCount = (value) => integerInRange(value, 0, 1000000000);
 const telemetryDelta = (value) => integerInRange(value, -1000000000, 1000000000);
 const telemetryFlag = (value) => value === true;
+function sanitizeHostEdits(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const hostEventsReceived = telemetryCount(raw.hostEventsReceived);
+  return hostEventsReceived === null ? null : { hostEventsReceived };
+}
 /** Frame telemetry is untrusted input: keep only fixed-shape aggregates and redacted error identifiers. */
 function sanitizeTelemetry(raw, nonce) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -168,6 +178,7 @@ function sanitizeTelemetry(raw, nonce) {
     globals,
     jquery: { active: telemetryFlag(j.active), version: typeof j.version === 'string' && /^\d+\.\d+\.\d+$/.test(j.version) ? j.version : null, ready: telemetryFlag(j.ready) },
     hostFacade: sanitizeHostFacade(raw.hostFacade),
+    hostEdits: sanitizeHostEdits(raw.hostEdits),
   };
 }
 
@@ -250,15 +261,20 @@ function installHost({ fnKey, stateKey }) {
       var snapshotSent = false;
       var executionSent = false;
       var timer = null;
+      var lifecycleTimer = null;
+      var hostEventsPosted = 0;
+      var hostEventsSent = [];
       var mountedAt = performance.now();
-      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      function clearLifecycleTimer() { if (lifecycleTimer !== null) { clearTimeout(lifecycleTimer); lifecycleTimer = null; } }
       function destroy() {
         window.removeEventListener('message', onMessage);
         if (timer !== null) { clearTimeout(timer); timer = null; }
+        clearLifecycleTimer();
         if (iframe.parentNode) iframe.remove();
         if (window[stateKey] && window[stateKey].destroy === destroy) window[stateKey] = null;
       }
-      function finish() { if (settled) return; settled = true; if (timer !== null) { clearTimeout(timer); timer = null; } resolve(result()); }
+      function finish() { if (settled) return; settled = true; if (timer !== null) { clearTimeout(timer); timer = null; } clearLifecycleTimer(); resolve(result()); }
       function post(message) { if (iframe.contentWindow) iframe.contentWindow.postMessage(message, '*'); }
       function onMessage(event) {
         if (!iframe.contentWindow || event.source !== iframe.contentWindow) return;
@@ -279,6 +295,17 @@ function installHost({ fnKey, stateKey }) {
         } else if (type === 'itavern-stage-facade-result' && ack === null && !settled) {
           ack = data; ackAt = performance.now(); state = 'observing';
           if (timer !== null) { clearTimeout(timer); timer = null; }
+          var lifecycle = config.lifecycle;
+          if (lifecycle && typeof lifecycle === 'object' && typeof lifecycle.type === 'string' && typeof lifecycle.event === 'string' && lifecycleTimer === null) {
+            var lifecycleDelay = typeof lifecycle.delayMs === 'number' && isFinite(lifecycle.delayMs) && lifecycle.delayMs >= 0 ? lifecycle.delayMs : 300;
+            lifecycleTimer = setTimeout(function () {
+              lifecycleTimer = null;
+              if (settled) return;
+              hostEventsPosted += 1;
+              hostEventsSent.push(lifecycle.event);
+              post({ type: lifecycle.type, nonce: config.nonce, event: lifecycle.event });
+            }, lifecycleDelay);
+          }
           var observeMs = typeof config.observeMs === 'number' && isFinite(config.observeMs) && config.observeMs >= 0 ? config.observeMs : 3500;
           if (observeMs === 0) { state = 'complete'; finish(); }
           else timer = setTimeout(function () { if (settled) return; timer = null; if (state === 'observing') state = 'complete'; finish(); }, observeMs);
@@ -357,7 +384,7 @@ const report = {
   startedAt: new Date().toISOString(),
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
-  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS },
+  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', event: HOST_LIFECYCLE_EVENT, args: 'omitted', delayMs: HOST_LIFECYCLE_DELAY_MS } },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
@@ -483,9 +510,9 @@ async function main() {
   const started = Date.now();
   let hostUnresponsive = false;
   const rawResult = await withTimeout(
-    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS } }),
+    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, lifecycle: { type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: HOST_LIFECYCLE_EVENT, delayMs: HOST_LIFECYCLE_DELAY_MS } } }),
     TIMEOUT_MS + OBSERVE_MS + 2500,
-    () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], elapsedMs: Date.now() - started }; },
+    () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, telemetry: [], telemetryMessages: 0, events: [], sent: [], hostEventsPosted: 0, hostEventsSent: [], elapsedMs: Date.now() - started }; },
   );
   const wallMs = Date.now() - started;
   let errors = [];
@@ -494,6 +521,7 @@ async function main() {
   let facadeStats = null;
   let vendorStats = null;
   let ackHostFacade = null;
+  let ackHostEdits = null;
   let ackShapeValid = false;
   if (rawResult.ack && typeof rawResult.ack === 'object') {
     const ack = rawResult.ack;
@@ -522,11 +550,13 @@ async function main() {
     const version = (value) => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
     vendorStats = { requestedVersion: version(v.requestedVersion), loadedVersion: version(v.loadedVersion), loaded: v.loaded === true };
     ackHostFacade = sanitizeHostFacade(ack.hostFacade);
+    ackHostEdits = sanitizeHostEdits(ack.hostEdits);
   }
   const telemetrySnapshots = (Array.isArray(rawResult.telemetry) ? rawResult.telemetry : []).slice(0, HOST_LIMITS.retainedSamples).map((entry) => sanitizeTelemetry(entry, nonce)).filter(Boolean);
   const telemetryReport = { messagesReceived: telemetryCount(rawResult.telemetryMessages) ?? 0, snapshots: telemetrySnapshots };
   const latestTelemetry = telemetrySnapshots.at(-1);
   const hostFacade = latestTelemetry?.hostFacade || ackHostFacade;
+  const hostEdits = latestTelemetry?.hostEdits || null;
   const host = await withTimeout(page.evaluate(({ stateKey, hostFn }) => ({
     canary: window.__cardStageHostProbeCanary,
     hostLocal: localStorage.getItem('__cardStageFacadeHostLocal'), hostLocalKeys: localStorage.length,
@@ -540,7 +570,11 @@ async function main() {
     ackLatencyMs: telemetryCount(rawResult.ackLatencyMs),
     elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
     handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution'), ackSeen: !!rawResult.ack, ackShapeValid },
-    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, telemetry: telemetryReport,
+    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, hostEditsAtAck: ackHostEdits, hostEdits, telemetry: telemetryReport,
+    hostLifecycle: {
+      mode: 'post-ACK', event: HOST_LIFECYCLE_EVENT, args: 'omitted', delayMs: HOST_LIFECYCLE_DELAY_MS,
+      posted: telemetryCount(rawResult.hostEventsPosted) ?? 0, sent: (Array.isArray(rawResult.hostEventsSent) ? rawResult.hostEventsSent : []).filter((name) => CARD_STAGE_FACADE_LIFECYCLE_EVENTS.includes(name)).slice(0, 1),
+    },
     hostEvidence: {
       canaryUnchanged: host.canary === 'host-canary-original', hostLocalUnchanged: host.hostLocal === 'host-original' && host.hostLocalKeys === 1,
       hostSessionUnchanged: host.hostSession === 'host-session-original' && host.hostSessionKeys === 1, bodyChildren: typeof host.bodyChildren === 'number' ? host.bodyChildren : null,
@@ -550,6 +584,7 @@ async function main() {
   report.gates.externalRequestsBlocked = externalHosts.length;
   report.gates.dialogsDismissed = dialogs.length;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
+  report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === 1;
   console.log('  facade-host-diagnostic-single-run: state=' + report.scenario.state + ' | jquery=' + (vendorStats && vendorStats.loaded ? vendorStats.loadedVersion : 'not-loaded') + ' | ack=' + (ackCounts ? ackCounts.executed + '/' + ackCounts.received + ' executed, ' + ackCounts.failed + ' failed' : 'none') + ' | elapsed=' + report.scenario.elapsedMs + 'ms');
   for (const error of errors) console.log('  error[' + error.index + '] ' + error.name + ': ' + error.message + (error.line !== null ? ' @' + error.line + ':' + error.column : ''));
   console.log('  telemetry: messages=' + telemetryReport.messagesReceived + ' valid=' + telemetrySnapshots.length + ' observeMs=' + OBSERVE_MS + ' ackLatencyMs=' + report.scenario.ackLatencyMs);
@@ -568,6 +603,7 @@ async function main() {
     for (const event of events.names) console.log('      event ' + event.name + ' on=' + event.on + ' once=' + event.once + ' emit=' + event.emit + ' removed=' + event.removed + ' active=' + event.active);
     for (const entry of events.unknownConstants) console.log('      missing event constant ' + entry.name + ' x' + entry.count);
   } else console.log('    hostFacade unavailable or malformed in telemetry');
+  console.log('    hostEdits: atAck=' + JSON.stringify(ackHostEdits) + ' latest=' + JSON.stringify(hostEdits) + ' | lifecycle ' + report.scenario.hostLifecycle.event + ' posted=' + report.scenario.hostLifecycle.posted + ' args=' + report.scenario.hostLifecycle.args);
 }
 
 const startedAt = Date.now();
@@ -594,4 +630,4 @@ catch (error) {
 }
 console.log('\n=== facade real-card diagnostic summary (aggregates only) ===');
 console.log(JSON.stringify(report, null, 2));
-if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true || report.gates.hostFacadeDiagnosticsValid !== true) process.exitCode = 1;
+if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true || report.gates.hostFacadeDiagnosticsValid !== true || report.gates.hostLifecycleEventDelivered !== true) process.exitCode = 1;

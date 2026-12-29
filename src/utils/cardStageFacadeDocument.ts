@@ -20,6 +20,9 @@ export const CARD_STAGE_FACADE_MARKER = 'facade-experiment';
 export const CARD_STAGE_FACADE_PACKET_TYPE = 'itavern-stage-facade-execution';
 export const CARD_STAGE_FACADE_ACK_TYPE = 'itavern-stage-facade-result';
 export const CARD_STAGE_FACADE_TELEMETRY_TYPE = 'itavern-stage-telemetry';
+export const CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE = 'itavern-stage-lifecycle-event';
+/** Host-to-frame lifecycle delivery is deliberately narrower than the in-frame event bus. */
+export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed'] as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 
 export interface CardStageFacadeChatReadMessage {
@@ -129,6 +132,10 @@ export interface CardStageFacadeHostDiagnostics {
   };
 }
 
+export interface CardStageFacadeHostEdits {
+  hostEventsReceived: number;
+}
+
 export interface CardStageFacadeResultAck {
   type: typeof CARD_STAGE_FACADE_ACK_TYPE;
   protocolVersion: typeof CARD_STAGE_FACADE_PROTOCOL_VERSION;
@@ -141,6 +148,7 @@ export interface CardStageFacadeResultAck {
   facade: CardStageFacadeMemoryStats;
   vendor: CardStageFacadeVendorStats;
   hostFacade: CardStageFacadeHostDiagnostics;
+  hostEdits: CardStageFacadeHostEdits;
 }
 
 export type CardStageFacadeTelemetryErrorCode =
@@ -214,6 +222,7 @@ export interface CardStageFacadeTelemetry {
   globals: Record<string, boolean>;
   jquery: { active: boolean; version: string | null; ready: boolean };
   hostFacade: CardStageFacadeHostDiagnostics;
+  hostEdits: CardStageFacadeHostEdits;
 }
 
 function assertNonce(nonce: string): void {
@@ -546,6 +555,13 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var MAX_HOST_CALL_ARGS = 16;
   var MAX_HOST_UNKNOWN_CONSTANTS = 32;
   var MAX_HOST_RANGE_CATEGORIES = 24;
+  var MAX_LIFECYCLE_EVENT_ARGS = 8;
+  var MAX_LIFECYCLE_STRING_LENGTH = 512;
+  var LIFECYCLE_EVENTS = Object.create(null);
+  for (var lifecycleEventIndex = 0; lifecycleEventIndex < ${JSON.stringify(CARD_STAGE_FACADE_LIFECYCLE_EVENTS)}.length; lifecycleEventIndex += 1) {
+    LIFECYCLE_EVENTS[${JSON.stringify(CARD_STAGE_FACADE_LIFECYCLE_EVENTS)}[lifecycleEventIndex]] = true;
+  }
+  var hostEditStats = { hostEventsReceived: 0 };
   var MAX_CHAT_READ_MESSAGES = 512;
   var MAX_SAFE_INTEGER = 9007199254740991;
   var HOST_INVALID_ARGUMENTS_CODE = 'ITA_HOST_API_INVALID_ARGUMENTS';
@@ -1492,7 +1508,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         version: jqueryLoadedVersion,
         ready: jqueryRuntime !== null && jqueryRuntime.isReady === true
       },
-      hostFacade: hostFacadeDiagnostics()
+      hostFacade: hostFacadeDiagnostics(),
+      hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived }
     };
   }
   function scheduleTelemetry() {
@@ -1585,7 +1602,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
             loaded: jqueryRuntime !== null && jqueryLoadedVersion === JQUERY_VERSION
           }
         },
-        hostFacade: hostFacadeDiagnostics()
+        hostFacade: hostFacadeDiagnostics(),
+        hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived }
       });
       scheduleTelemetry();
     }
@@ -1616,8 +1634,37 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     run(data.scripts);
   }
 
+  function isBoundedLifecycleArgument(value) {
+    if (value === null || typeof value === 'boolean') return true;
+    if (typeof value === 'number') return isFinite(value);
+    if (typeof value === 'string') return value.length <= MAX_LIFECYCLE_STRING_LENGTH;
+    return false;
+  }
+  // The only host-to-frame channel: authenticated lifecycle names, delivered to the frame-local bus.
+  // It cannot select a helper, set a global or carry objects/functions into the frame.
+  function acceptHostLifecycleEvent(data) {
+    if (!isRecord(data) || data.type !== 'itavern-stage-lifecycle-event') return false;
+    if (data.nonce !== expectedNonce || !started) return false;
+    var name = data.event;
+    if (typeof name !== 'string' || LIFECYCLE_EVENTS[name] !== true) return false;
+    var incoming = data.args;
+    var args = [];
+    if (incoming !== undefined) {
+      if (!Array.isArray(incoming) || incoming.length > MAX_LIFECYCLE_EVENT_ARGS) return false;
+      for (var i = 0; i < incoming.length; i += 1) {
+        if (!isBoundedLifecycleArgument(incoming[i])) return false;
+        args.push(incoming[i]);
+      }
+    }
+    bump(hostEditStats, 'hostEventsReceived');
+    var emit = hostProvisions.eventSource.emit;
+    emit.apply(hostProvisions.eventSource, [name].concat(args));
+    return true;
+  }
+
   nativeWindow.addEventListener('message', function (event) {
     if (event.source !== nativeParent) return;
+    if (acceptHostLifecycleEvent(event.data)) return;
     accept(event.data);
   });
   var stageNode = nativeWindow.document.getElementById('stage');

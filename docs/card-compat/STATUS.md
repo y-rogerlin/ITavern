@@ -88,3 +88,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - Authorization snapshot read model feeds getLastMessageId/getChatMessages with cloned bounded messages. Critical semantic fix: getLastMessageId is synchronous like upstream; returning a Promise produced `[object Promise]` range. Literal `${lastMessageId}` template placeholder is normalized without interpolation by host.
 - Synthetic chat-read proof 7/7. Real local diagnostic: getLastMessageId 3/3 succeeded; getChatMessages('0-0') 3/3 succeeded returning one message each; zero errors/rejections; DOM unchanged beyond initial 43 elements. Script now awaits host lifecycle events; no generation API invoked yet. Prototype only, production unchanged.
+
+### v1.16.0 follow-up: host lifecycle event into facade (prototype only)
+
+- Nonce-authenticated host lifecycle messages restricted to chat_id_changed + bounded primitive args emit into frame-local bus. Synthetic proof 6/6; invalid deliveries ignored, callback errors captured, host untouched.
+- Real local card after one chat_id_changed: event accepted/emitted once, five active listeners retained, read API calls 6→10 all succeeded (getLastMessageId/getChatMessages), zero errors/rejections/network/dialogs. DOM stayed 43 elements/+984 text; timers 50 scheduled/49 fired/1 pending. Script entered polling/waiting; no new rendered panel and no generate APIs yet. Prototype only, prod unchanged.
