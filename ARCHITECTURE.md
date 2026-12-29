@@ -80,3 +80,8 @@ flowchart LR
 2. 给原生插件定义版本化窄接口、权限声明与脱离核心 helper 的 SDK，而不是机械拆文件。
 3. ST 兼容按真实入口扩展逐项适配，先窄 host API 与用户确认，不做主页面全局注入。
 4. 增加 Linux/Android Chromium 真机自动化与完整备份恢复脚本；未完成前不宣称全平台验证。
+
+## 1.0 架构收敛方向（阶段二 RFC）
+
+服务器版下一阶段以 [RFC-001：统一角色卡引擎](<docs/rfc/RFC-001-unified-card-engine.md>) 为设计基线：Card Document/Renderer/Macro/World Info/State 形成纯领域核心，应用层拥有事务、Generation Gateway 与信任策略；任意第三方脚本运行时冻结，不作为服务器版默认交付。该 RFC 为 Proposed，阶段三按安全、数据一致性优先小步实施；现有运行架构仍以本文及阶段一审计为准。
+
