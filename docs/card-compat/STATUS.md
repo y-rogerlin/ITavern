@@ -63,3 +63,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - New `cardStageExecutionDocument.ts` transports authorized synthetic scripts only inside opaque-origin iframe via nonce-checked postMessage and `script.textContent`; strict CSP remains. Real Edge proof 8/8: two probes execute, disabled source absent, errors isolated, wrong nonce ignored, parent/global/storage/cookie blocked, no external requests, host removes unacknowledged iframe.
 - **Not mounted in production UI and not TavernHelper compatible.** No ST/TavernHelper API, event bus, DOM adapter, host write commands or generation bridge exist yet. Frame ack probes are self-reported; host-side assertions supplement them.
+
+### v1.16.0 follow-up: isolated window facade experiment (not shipped UI)
+
+- Facade prototype wraps only transported code in opaque iframe with shadow `window/parent/top/self/globalThis`, bounded per-frame memory Storage, blocked IndexedDB, local frame document. Synthetic Edge proof 7/7: native parent/storage/cookie remain blocked, host DOM unchanged, eval blocked, wrong nonce ignored.
+- Real local V3 diagnostic advanced from native cross-origin SecurityError to `ReferenceError: $ is not defined` at 7764:3. No jQuery/TavernHelper API/stub or production execution. Facade is compatibility shadowing, not a new security boundary; document.body.ownerDocument.defaultView remains native frame window.

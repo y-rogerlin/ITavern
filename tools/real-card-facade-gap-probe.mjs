@@ -1,0 +1,416 @@
+#!/usr/bin/env node
+/**
+ * Local-only, single-run diagnostic of the opaque Card Stage window facade.
+ *
+ * The local card is imported into a throwaway backend data directory and read in place only.
+ * Its lease-gated runtime bundle is passed in memory to a fresh sandboxed srcdoc iframe mounted on
+ * a minimal localhost host page. No stubs are installed. Nothing is written to the repository or
+ * card; stdout contains only counts, booleans, timings and redacted error shapes (never script
+ * source, script names, bundle text, snapshot text or raw error messages).
+ *
+ * Run: node tools/real-card-facade-gap-probe.mjs
+ */
+import assert from 'node:assert/strict';
+import crypto from 'node:crypto';
+import fs from 'node:fs';
+import http from 'node:http';
+import os from 'node:os';
+import path from 'node:path';
+import net from 'node:net';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { registerHooks } from 'node:module';
+import { chromium } from 'playwright-core';
+
+registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if ((specifier.startsWith('./') || specifier.startsWith('../')) && !/\.[a-z]+$/.test(specifier)) {
+      try { return nextResolve(specifier + '.ts', context); } catch { /* fall through */ }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+const {
+  CARD_STAGE_FACADE_ACK_TYPE, CARD_STAGE_FACADE_MARKER,
+  buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
+} = await import('../src/utils/cardStageFacadeDocument.ts');
+
+const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+const CARD = process.env.REAL_CARD_PATH || ''; if (!CARD) throw new Error('Set REAL_CARD_PATH to an unmodified local validation card');
+const EDGE = [process.env.BROWSER_PATH, 'C:\\Program Files (x86)\\Microsoft\\Edge\\Application\\msedge.exe', 'C:\\Program Files\\Microsoft\\Edge\\Application\\msedge.exe'].filter(Boolean).find((candidate) => fs.existsSync(candidate));
+const TIMEOUT_MS = Math.max(1000, Number(process.env.FACADE_PROBE_TIMEOUT_MS) || 8000);
+const HOST_FN = '__cardStageFacadeGapMount';
+const HOST_STATE = '__cardStageFacadeGapState';
+const AUTH_USER = 'facade-gap-temp';
+const AUTH_PASSWORD = 'Facade-Gap-' + crypto.randomBytes(18).toString('base64url');
+const IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sha256 = (bytes) => crypto.createHash('sha256').update(bytes).digest('hex');
+
+let backend = null;
+let originalBytes = null;
+let server = null;
+let browser = null;
+let base = '';
+let hostOrigin = '';
+let tempDir = '';
+let nodeCookies = '';
+let nodeCsrf = '';
+let snapshot = null;
+let scripts = null;
+
+/** Reports only an API-shaped identifier or a length/digest; raw messages never leave this function. */
+function sanitizeError(rawName, rawMessage) {
+  let name = typeof rawName === 'string' ? rawName : 'Error';
+  let message = typeof rawMessage === 'string' ? rawMessage.slice(0, 2000) : '';
+  const prefix = /^([A-Za-z_$][A-Za-z0-9_$]{0,40}):\s+([\s\S]*)$/.exec(message);
+  if (prefix) { name = prefix[1]; message = prefix[2]; }
+  if (!/^[A-Za-z_$][A-Za-z0-9_$]{0,40}$/.test(name)) name = 'Error';
+  let match;
+  if ((match = /^([A-Za-z_$][A-Za-z0-9_$]*) is not defined$/.exec(message))) return { name, message: match[1] + ' is not defined' };
+  if ((match = /^Cannot read properties of (undefined|null) \(reading '([^']+)'\)$/.exec(message))) return { name, message: 'Cannot read properties of ' + match[1] + " (reading '" + (IDENT_RE.test(match[2]) ? match[2] : '<identifier>') + "')" };
+  if ((match = /^Cannot read property '([^']+)' of (undefined|null)$/.exec(message))) return { name, message: "Cannot read property '" + (IDENT_RE.test(match[1]) ? match[1] : '<identifier>') + "' of " + match[2] };
+  if ((match = /^Cannot set properties of (undefined|null) \(setting '([^']+)'\)$/.exec(message))) return { name, message: 'Cannot set properties of ' + match[1] + " (setting '" + (IDENT_RE.test(match[2]) ? match[2] : '<identifier>') + "')" };
+  if ((match = /^Cannot destructure property '([^']+)' of '?[^']*'? as it is (undefined|null)/.exec(message))) return { name, message: "Cannot destructure property '" + (IDENT_RE.test(match[1]) ? match[1] : '<identifier>') + "' as it is " + match[2] };
+  if ((match = /^([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,5}) is not a (function|constructor)$/.exec(message))) return { name, message: match[1] + ' is not a ' + match[2] };
+  if ((match = /^([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,5}) is not iterable$/.exec(message))) return { name, message: match[1] + ' is not iterable' };
+  if (message === 'Cannot convert undefined or null to object' || message === 'Assignment to constant variable.') return { name, message };
+  if (name === 'SecurityError' || name === 'DOMException') return { name, message: '<redacted:security:length=' + message.length + ';digest=' + sha256(message).slice(0, 8) + '>' };
+  let kind = 'other';
+  if (/is not a function$/.test(message)) kind = 'not-a-function';
+  else if (/is not iterable$/.test(message)) kind = 'not-iterable';
+  else if (/^Cannot access .* before initialization$/.test(message)) kind = 'tdz-access';
+  else if (/^Cannot read propert/.test(message)) kind = 'property-read';
+  else if (/^Cannot destructure/.test(message)) kind = 'destructure';
+  else if (name === 'SyntaxError') kind = 'syntax';
+  return { name, message: '<redacted:' + kind + ':' + message.length + ':' + sha256(message).slice(0, 8) + '>' };
+}
+
+function installHost({ fnKey, stateKey }) {
+  window[fnKey] = function mountFacade(config) {
+    try { if (window[stateKey] && typeof window[stateKey].destroy === 'function') window[stateKey].destroy(); } catch (ignored) {}
+    return new Promise(function (resolve) {
+      var iframe = document.createElement('iframe');
+      iframe.setAttribute('data-testid', 'card-stage-facade-gap-probe');
+      iframe.setAttribute('data-stage-facade', 'experiment');
+      iframe.setAttribute('sandbox', 'allow-scripts');
+      iframe.setAttribute('title', 'Local-only isolated facade diagnostic');
+      iframe.style.cssText = 'position:fixed;right:16px;bottom:16px;width:520px;height:360px;border:2px solid #e7a56b;z-index:2147483647;';
+      var events = [];
+      var sent = [];
+      var state = 'mounting';
+      var ack = null;
+      var settled = false;
+      var snapshotSent = false;
+      var executionSent = false;
+      var timer = null;
+      var mountedAt = performance.now();
+      function result() { return { state: state, ack: ack, events: events.slice(), sent: sent.slice(), elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      function destroy() {
+        window.removeEventListener('message', onMessage);
+        if (timer !== null) { clearTimeout(timer); timer = null; }
+        if (iframe.parentNode) iframe.remove();
+        if (window[stateKey] && window[stateKey].destroy === destroy) window[stateKey] = null;
+      }
+      function finish() { if (settled) return; settled = true; if (timer !== null) { clearTimeout(timer); timer = null; } resolve(result()); }
+      function post(message) { if (iframe.contentWindow) iframe.contentWindow.postMessage(message, '*'); }
+      function onMessage(event) {
+        if (!iframe.contentWindow || event.source !== iframe.contentWindow) return;
+        var data = event.data;
+        if (!data || typeof data !== 'object') return;
+        if (data.nonce !== config.nonce) return;
+        var type = typeof data.type === 'string' ? data.type.slice(0, 80) : '';
+        if (/^itavern-stage-[a-z-]+$/.test(type) && events.length < 64) events.push(type);
+        if (type === 'itavern-stage-ready' && !snapshotSent) {
+          snapshotSent = true; sent.push('snapshot');
+          post({ type: 'itavern-stage-snapshot', nonce: config.nonce, snapshot: config.snapshot });
+        } else if (type === 'itavern-stage-rendered' && !executionSent) {
+          executionSent = true; sent.push('facade-execution');
+          post(config.packet);
+        } else if (type === 'itavern-stage-facade-result' && !settled) {
+          ack = data; state = 'complete'; finish();
+        }
+      }
+      window.addEventListener('message', onMessage);
+      window[stateKey] = { destroy: destroy };
+      timer = setTimeout(function () {
+        if (settled) return;
+        settled = true; state = 'timeout'; var output = result(); destroy(); resolve(output);
+      }, config.timeoutMs || 8000);
+      iframe.setAttribute('srcdoc', config.srcdoc);
+      document.body.appendChild(iframe);
+    });
+  };
+}
+
+async function freePort() {
+  return await new Promise((resolve, reject) => {
+    const probe = net.createServer();
+    probe.on('error', reject);
+    probe.listen(0, '127.0.0.1', () => { const port = probe.address().port; probe.close(() => resolve(port)); });
+  });
+}
+async function waitUntil(fn, timeout = 15000, interval = 80, label = 'condition') {
+  const end = Date.now() + timeout; let last;
+  while (Date.now() < end) {
+    try { last = await fn(); if (last) return last; } catch (error) { last = error; }
+    await sleep(interval);
+  }
+  throw new Error('Timeout waiting for ' + label);
+}
+async function api(pathname, options = {}) {
+  const method = String(options.method || 'GET').toUpperCase();
+  const headers = { ...(options.headers || {}) };
+  if (nodeCookies) headers.Cookie = nodeCookies;
+  if (nodeCsrf && !['GET', 'HEAD', 'OPTIONS'].includes(method)) headers['X-CSRF-Token'] = nodeCsrf;
+  if (typeof options.body === 'string' && !headers['Content-Type']) headers['Content-Type'] = 'application/json';
+  const response = await fetch(base + pathname, { ...options, headers });
+  const text = await response.text(); let data = null;
+  try { data = text ? JSON.parse(text) : {}; } catch { /* non-JSON */ }
+  if (!response.ok) throw new Error('API ' + pathname.split('?')[0] + ' -> HTTP ' + response.status + (data && typeof data.code === 'string' ? ' ' + data.code.slice(0, 60) : ''));
+  if (data === null) throw new Error('API ' + pathname.split('?')[0] + ' returned non-JSON');
+  return data;
+}
+async function harnessLogin() {
+  await waitUntil(async () => { try { return (await fetch(base + '/api/health')).ok; } catch { return false; } }, 20000, 120, 'temp backend health');
+  const response = await fetch(base + '/login', {
+    method: 'POST', redirect: 'manual',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded', Origin: base },
+    body: new URLSearchParams({ username: AUTH_USER, password: AUTH_PASSWORD, next: '/' }).toString(),
+  });
+  assert.equal(response.status, 303, 'harness login accepted');
+  const pairs = response.headers.getSetCookie().map((value) => value.split(';')[0]);
+  nodeCookies = pairs.join('; ');
+  const csrfPair = pairs.find((value) => value.startsWith('lin_csrf='));
+  assert.ok(csrfPair && nodeCookies.includes('lin_session='), 'temp authenticated session issued');
+  nodeCsrf = decodeURIComponent(csrfPair.slice('lin_csrf='.length));
+}
+async function directStage(pathname, leaseToken) {
+  const headers = { Cookie: nodeCookies };
+  if (leaseToken !== undefined) headers['X-Card-Stage-Lease'] = leaseToken;
+  const response = await fetch(base + pathname, { headers });
+  const text = await response.text(); let body = {};
+  try { body = text ? JSON.parse(text) : {}; } catch { /* non-JSON */ }
+  return { status: response.status, body, text };
+}
+async function withTimeout(promise, ms, fallback) {
+  let timer;
+  try { return await Promise.race([promise, new Promise((resolve) => { timer = setTimeout(() => resolve(fallback()), ms); })]); }
+  finally { if (timer !== undefined) clearTimeout(timer); }
+}
+
+const report = {
+  artifactKind: 'local-only opaque Card Stage window facade diagnostic',
+  startedAt: new Date().toISOString(),
+  finishedAt: null,
+  environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text or raw errors persisted' },
+  config: { stubs: [], rounds: 1, hostTimeoutMs: TIMEOUT_MS },
+  card: { bytes: null, sha256Before: null, unchanged: null },
+  bundle: null,
+  gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
+  scenario: null,
+};
+
+async function main() {
+  if (!EDGE) throw new Error('No Edge executable found; set BROWSER_PATH');
+  if (!fs.existsSync(CARD)) throw new Error('validation card not found at REAL_CARD_PATH');
+  originalBytes = fs.readFileSync(CARD);
+  const beforeHash = sha256(originalBytes);
+  report.card = { bytes: originalBytes.length, sha256Before: beforeHash, unchanged: null };
+
+  tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'lin-tavern-card-facade-'));
+  const authFile = path.join(tempDir, 'auth.json');
+  const salt = crypto.randomBytes(32);
+  const iterations = 120000;
+  fs.writeFileSync(authFile, JSON.stringify({ username: AUTH_USER, salt: salt.toString('hex'), iterations, password_hash: crypto.pbkdf2Sync(AUTH_PASSWORD, salt, iterations, 32, 'sha256').toString('hex') }), { mode: 0o600 });
+  const port = await freePort();
+  base = 'http://127.0.0.1:' + port;
+  backend = spawn(process.env.PYTHON || 'python', ['-m', 'backend.main', '--host', '127.0.0.1', '--port', String(port), '--data-dir', path.join(tempDir, 'data'), '--site-dir', path.join(ROOT, 'dist')], {
+    cwd: ROOT,
+    env: { ...process.env, LIN_TAVERN_AUTH_REQUIRED: '1', LIN_TAVERN_AUTH_FILE: authFile, LIN_TAVERN_SESSION_TTL: '3600', LIN_TAVERN_CHAT_MEDIA_WORKER: '0', LIN_TAVERN_STAGE_MAINTENANCE: '0', PYTHONIOENCODING: 'utf-8' },
+    stdio: ['ignore', 'ignore', 'ignore'],
+  });
+  await harnessLogin();
+
+  console.log('importing local validation card into throwaway temp data dir (read in place only)');
+  const form = new FormData();
+  form.append('files', new Blob([originalBytes], { type: 'image/png' }), path.basename(CARD));
+  const preview = await api('/api/import/preview', { method: 'POST', body: form });
+  assert.ok(Array.isArray(preview.rows) && preview.rows.length === 1, 'import preview returned one row');
+  const row = preview.rows[0];
+  assert.match(String(row.status || ''), /ready/i, 'preview row is ready');
+  const committed = await api('/api/import/commit', { method: 'POST', body: JSON.stringify({ ids: [row.id] }) });
+  const imported = committed.results?.[0] || {};
+  assert.equal(imported.ok, true, 'import commit succeeded');
+  assert.equal(imported.kind, 'character', 'import committed as character');
+  const characterId = String(imported.entityId || '');
+  assert.ok(characterId, 'character id returned');
+  report.gates.importedInTempDataOnly = true;
+
+  const session = await api('/api/sessions', { method: 'POST', body: JSON.stringify({ charId: characterId, title: 'Synthetic facade diagnostic session' }) });
+  assert.ok(session.id, 'synthetic session created');
+  await api('/api/sessions/' + encodeURIComponent(session.id) + '/messages', { method: 'POST', body: JSON.stringify({ role: 'user', content: 'Synthetic facade diagnostic message only.' }) });
+
+  await api('/api/card-scripts/settings', { method: 'PUT', body: JSON.stringify({ enabled: true, confirm: true }) });
+  const state = await api('/api/card-scripts');
+  const item = (state.items || []).find((entry) => entry.characterId === characterId);
+  assert.ok(item && typeof item.fingerprint === 'string' && item.fingerprint, 'imported card script inventory available');
+  const granted = await api('/api/card-scripts/' + encodeURIComponent(characterId) + '/grant', { method: 'POST', body: JSON.stringify({ fingerprint: item.fingerprint, scope: 'isolated', confirm: true }) });
+  assert.equal(granted.item?.active, true, 'isolated consent active in temp backend');
+  report.gates.isolatedConsentGranted = true;
+
+  const issued = await api('/api/card-stage/leases', { method: 'POST', body: JSON.stringify({ characterId, sessionId: session.id, ttlSeconds: 300 }) });
+  const leaseToken = issued.leaseToken;
+  assert.match(leaseToken, /^[A-Za-z0-9_-]{43}$/, 'short-lived lease issued');
+  report.gates.shortLeaseIssued = true;
+
+  const snap = await directStage('/api/card-stage/snapshot', leaseToken);
+  assert.equal(snap.status, 200, 'lease-gated snapshot available');
+  snapshot = snap.body;
+  assert.equal(snapshot.kind, 'card-stage.snapshot'); assert.equal(snapshot.readOnly, true);
+  const denied = await directStage('/api/card-stage/runtime-bundle');
+  assert.equal(denied.status, 403, 'bundle refused without lease header');
+  const raw = await directStage('/api/card-stage/runtime-bundle', leaseToken);
+  assert.equal(raw.status, 200, 'bundle available with authenticated lease header');
+  const bundle = raw.body;
+  assert.equal(bundle.kind, 'card-stage.runtime-bundle'); assert.equal(bundle.protocolVersion, '1'); assert.equal(bundle.scope, 'isolated');
+  assert.ok(Array.isArray(bundle.scripts) && bundle.scripts.length > 0, 'bundle delivered enabled scripts');
+  for (const script of bundle.scripts) {
+    assert.equal(typeof script.source, 'string');
+    assert.equal(script.size, Buffer.byteLength(script.source, 'utf8'), 'bundle byte length matches delivered script');
+    assert.equal(script.sha256, sha256(Buffer.from(script.source, 'utf8')), 'bundle hash matches delivered script');
+  }
+  scripts = bundle.scripts.map((script) => ({ id: script.id, name: script.name, source: script.source }));
+  report.gates.bundleFetchedWithLeaseHeader = true;
+  report.bundle = {
+    kind: bundle.kind, protocolVersion: bundle.protocolVersion, scope: bundle.scope,
+    executionEnabled: bundle.executionEnabled === true, scriptCount: scripts.length, totalBytes: bundle.totalBytes,
+    omittedDisabledScripts: bundle.omittedDisabledScripts, inlineScriptsOmitted: bundle.inlineScriptsOmitted === true,
+    deniedWithoutLease: { status: denied.status, code: typeof denied.body.code === 'string' ? denied.body.code : null }, sourcePersisted: false,
+  };
+  assert.ok(!raw.text.includes(leaseToken), 'bundle response does not echo raw lease token');
+  console.log('temp bundle: ' + report.bundle.scriptCount + ' script(s), ' + report.bundle.totalBytes + ' bytes, executionEnabled=' + report.bundle.executionEnabled + ', scope=' + report.bundle.scope);
+
+  server = http.createServer((request, response) => {
+    if (request.method === 'GET' && request.url === '/') {
+      response.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store' });
+      response.end('<!doctype html><html><head><meta charset="utf-8"><title>Synthetic facade diagnostic host</title></head><body><main id="host-root">Synthetic host only.</main></body></html>');
+    } else { response.writeHead(404); response.end(); }
+  });
+  await new Promise((resolve, reject) => { server.once('error', reject); server.listen(0, '127.0.0.1', resolve); });
+  const hostBase = 'http://127.0.0.1:' + server.address().port;
+  hostOrigin = new URL(hostBase).origin;
+
+  const nonce = crypto.randomBytes(32).toString('hex');
+  const srcdoc = buildCardStageFacadeSrcdoc(nonce, snapshot, scripts);
+  const packet = buildCardStageFacadePacket(nonce, scripts);
+  assert.ok(!srcdoc.includes(leaseToken), 'lease token never enters srcdoc');
+  assert.ok(!srcdoc.includes('data-stage-execution-bootstrap'), 'raw executor is absent');
+
+  browser = await chromium.launch({ headless: true, executablePath: EDGE, args: ['--disable-gpu', '--disable-background-networking'] });
+  const context = await browser.newContext({ viewport: { width: 1200, height: 800 }, deviceScaleFactor: 1 });
+  const externalHosts = [];
+  await context.route('**/*', async (route) => {
+    const url = route.request().url(); let parsed;
+    try { parsed = new URL(url); } catch { try { await route.continue(); } catch { /* page closed */ } return; }
+    if (parsed.origin === hostOrigin) { try { await route.continue(); } catch { /* page closed */ } return; }
+    externalHosts.push(parsed.hostname);
+    try { await route.abort('blockedbyclient'); } catch { /* page closed */ }
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(15000);
+  const dialogs = [];
+  page.on('dialog', (dialog) => { dialogs.push(dialog.type()); dialog.dismiss().catch(() => {}); });
+  // Raw console/pageerror text is deliberately not collected: an untrusted failure could quote source.
+  await page.goto(hostBase + '/', { waitUntil: 'domcontentloaded' });
+  await page.evaluate(() => { localStorage.setItem('__cardStageFacadeHostLocal', 'host-original'); sessionStorage.setItem('__cardStageFacadeHostSession', 'host-session-original'); window.__cardStageHostProbeCanary = 'host-canary-original'; });
+  await page.evaluate(installHost, { fnKey: HOST_FN, stateKey: HOST_STATE });
+
+  console.log('running one facade pass (no stubs) inside opaque sandboxed frame with host timeout');
+  const started = Date.now();
+  let hostUnresponsive = false;
+  const rawResult = await withTimeout(
+    page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS } }),
+    TIMEOUT_MS + 9000,
+    () => { hostUnresponsive = true; return { state: 'host-unresponsive', ack: null, events: [], sent: [], elapsedMs: Date.now() - started }; },
+  );
+  const wallMs = Date.now() - started;
+  let errors = [];
+  let ackCounts = null;
+  let probes = null;
+  let facadeStats = null;
+  let ackShapeValid = false;
+  if (rawResult.ack && typeof rawResult.ack === 'object') {
+    const ack = rawResult.ack;
+    assert.equal(ack.type, CARD_STAGE_FACADE_ACK_TYPE, 'ack type is facade experiment');
+    assert.equal(ack.marker, CARD_STAGE_FACADE_MARKER, 'ack marker is facade experiment');
+    assert.equal(ack.protocolVersion, '1');
+    assert.equal(ack.nonce, nonce);
+    ackShapeValid = true;
+    const counts = ack.counts || {};
+    ackCounts = { received: Number(counts.received) || 0, executed: Number(counts.executed) || 0, failed: Number(counts.failed) || 0 };
+    errors = (Array.isArray(ack.errors) ? ack.errors : []).slice(0, 32).map((entry) => {
+      const safe = sanitizeError(entry && entry.name, entry && entry.message);
+      return {
+        index: Number.isInteger(entry?.index) ? entry.index : null,
+        name: safe.name, message: safe.message,
+        line: Number.isInteger(entry?.line) && entry.line >= 0 ? entry.line : null,
+        column: Number.isInteger(entry?.column) && entry.column >= 0 ? entry.column : null,
+      };
+    });
+    const p = ack.probes && typeof ack.probes === 'object' ? ack.probes : {};
+    probes = { originOpaque: p.originOpaque === true, parentDocumentBlocked: p.parentDocumentBlocked === true, parentGlobalReadBlocked: p.parentGlobalReadBlocked === true, localStorageBlocked: p.localStorageBlocked === true, sessionStorageBlocked: p.sessionStorageBlocked === true, cookieVisible: p.cookieVisible === true };
+    const f = ack.facade && typeof ack.facade === 'object' ? ack.facade : {};
+    const count = (value) => Number.isInteger(value) && value >= 0 && value <= 1000000000 ? value : null;
+    facadeStats = { localStorageEntries: count(f.localStorageEntries), localStorageBytes: count(f.localStorageBytes), sessionStorageEntries: count(f.sessionStorageEntries), sessionStorageBytes: count(f.sessionStorageBytes), blockedIndexedDB: f.blockedIndexedDB === true };
+  }
+  const host = await withTimeout(page.evaluate(({ stateKey, hostFn }) => ({
+    canary: window.__cardStageHostProbeCanary,
+    hostLocal: localStorage.getItem('__cardStageFacadeHostLocal'), hostLocalKeys: localStorage.length,
+    hostSession: sessionStorage.getItem('__cardStageFacadeHostSession'), hostSessionKeys: sessionStorage.length,
+    bodyChildren: document.body.children.length,
+    hostUnrelatedNodes: document.querySelectorAll('body > :not(main):not(iframe)').length,
+    statePresent: window[stateKey] !== undefined,
+  }), { stateKey: HOST_STATE, hostFn: HOST_FN }), 4000, () => ({ unavailable: true })).catch(() => ({ unavailable: true }));
+  report.scenario = {
+    id: 'facade-no-stubs-single-run', instrumented: false, stubbedGlobals: [], hostTimeoutMs: TIMEOUT_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive,
+    elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
+    handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution'), ackSeen: !!rawResult.ack, ackShapeValid },
+    ackCounts, errors, probes, facadeStats,
+    hostEvidence: {
+      canaryUnchanged: host.canary === 'host-canary-original', hostLocalUnchanged: host.hostLocal === 'host-original' && host.hostLocalKeys === 1,
+      hostSessionUnchanged: host.hostSession === 'host-session-original' && host.hostSessionKeys === 1, bodyChildren: typeof host.bodyChildren === 'number' ? host.bodyChildren : null,
+      hostUnrelatedNodes: typeof host.hostUnrelatedNodes === 'number' ? host.hostUnrelatedNodes : null, diagnosticsUnavailable: host.unavailable === true,
+    },
+  };
+  report.gates.externalRequestsBlocked = externalHosts.length;
+  report.gates.dialogsDismissed = dialogs.length;
+  console.log('  facade-no-stubs-single-run: state=' + report.scenario.state + ' | ack=' + (ackCounts ? ackCounts.executed + '/' + ackCounts.received + ' executed, ' + ackCounts.failed + ' failed' : 'none') + ' | elapsed=' + report.scenario.elapsedMs + 'ms');
+  for (const error of errors) console.log('  error[' + error.index + '] ' + error.name + ': ' + error.message + (error.line !== null ? ' @' + error.line + ':' + error.column : ''));
+}
+
+const startedAt = Date.now();
+try { await main(); }
+catch (error) {
+  report.gates.fatal = String(error?.message || error).replace(/[\u0000-\u001f\u007f]/g, ' ').slice(0, 240);
+  console.error('FATAL ' + report.gates.fatal);
+} finally {
+  if (browser) {
+    try { await Promise.race([browser.close(), sleep(3500)]); } catch { /* ignore */ }
+    try { browser.process?.()?.kill(); } catch { /* already closed */ }
+  }
+  if (backend) { try { backend.kill(); } catch { /* ignore */ } }
+  if (server) { try { await Promise.race([new Promise((resolve) => server.close(resolve)), sleep(1500)]); } catch { /* ignore */ } }
+  await sleep(300);
+  try {
+    const afterBytes = fs.readFileSync(CARD);
+    const afterStat = fs.statSync(CARD);
+    report.card.unchanged = afterBytes.equals(originalBytes) && sha256(afterBytes) === report.card.sha256Before && afterStat.size === afterBytes.length && afterBytes.length === report.card.bytes;
+  } catch { report.card.unchanged = false; }
+  if (tempDir) { try { fs.rmSync(tempDir, { recursive: true, force: true }); report.gates.tempDataCleaned = !fs.existsSync(tempDir); } catch { report.gates.tempDataCleaned = false; } }
+  report.finishedAt = new Date().toISOString();
+  report.elapsedMs = Date.now() - startedAt;
+}
+console.log('\n=== facade real-card diagnostic summary (aggregates only) ===');
+console.log(JSON.stringify(report, null, 2));
+if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true) process.exitCode = 1;
