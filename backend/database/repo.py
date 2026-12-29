@@ -641,9 +641,8 @@ class Repo:
     def _migrate_session_titles(self, conn):
         """One-time: old auto titles came from placeholders/first user text; default them to character names."""
         columns = {r[1] for r in conn.execute("PRAGMA table_info(sessions)").fetchall()}
-        if "title_locked" in columns:
-            return
-        conn.execute("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0")
+        if "title_locked" not in columns:
+            conn.execute("ALTER TABLE sessions ADD COLUMN title_locked INTEGER NOT NULL DEFAULT 0")
         rows = conn.execute("SELECT s.id, s.title, c.name AS character_name FROM sessions s LEFT JOIN characters c ON c.id=s.character_id").fetchall()
         for row in rows:
             title = str(row["title"] or "")
@@ -658,8 +657,11 @@ class Repo:
                 if len(auto_title) > 12:
                     auto_title = auto_title[:11] + "…"
             auto_generated = title in ("", "新会话") or (bool(auto_title) and title == auto_title)
+            if name and title == name:
+                # Already migrated (or already named after the character); never re-lock automatic titles.
+                continue
             if name and auto_generated:
-                conn.execute("UPDATE sessions SET title=? WHERE id=?", (name, row["id"]))
+                conn.execute("UPDATE sessions SET title=?, title_locked=0 WHERE id=?", (name, row["id"]))
             else:
                 conn.execute("UPDATE sessions SET title_locked=1 WHERE id=?", (row["id"],))
 

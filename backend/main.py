@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from server import auth as legacy_auth, upstream
 from backend import native_auth as native_auth_mode
-from backend import card_regex_store, card_script_grants, card_stage_bundle, card_stage_gateway, card_widget_runtime
+from backend import card_regex_store, card_script_grants, card_stage_bundle, card_stage_gateway, card_stage_generation, card_stage_generation_http, card_widget_runtime
 from backend.database.repo import Repo, backfill_character_regexes
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
@@ -444,7 +444,11 @@ class Handler(BaseHTTPRequestHandler):
         # In native mode every route has already passed _native_preflight; browser cookies/CSRF do not apply.
         if getattr(self.server, "native_auth", None) is not None:
             return True
-        return AUTH.guard(self, is_api=is_api)
+        allowed = AUTH.guard(self, is_api=is_api)
+        if not allowed:
+            # Windows resets a loopback socket closed with unread request bytes, which can hide the 401/403 response.
+            self._drain_rejected_body()
+        return allowed
 
     # ---------- dispatch ----------
     def do_HEAD(self):
@@ -515,6 +519,8 @@ class Handler(BaseHTTPRequestHandler):
                 self._json(200, state); return
             if path == "/api/card-stage/snapshot":
                 self._handle_card_stage_snapshot(); return
+            if path == "/api/card-stage/generation-binding":
+                self._json(200, {"binding": self._card_stage_generation_service().binding_state()}, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"}); return
             if path == "/api/card-stage/runtime-bundle":
                 token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
                 try:
@@ -794,6 +800,12 @@ class Handler(BaseHTTPRequestHandler):
     def _card_script_error(self, exc: card_script_grants.GrantError):
         self._error(exc.status, exc.message, code=exc.code)
 
+    def _card_stage_generation_service(self) -> card_stage_generation_http.CardStageGenerationService:
+        service = getattr(self.server, "card_stage_generation", None)
+        if service is None:
+            service = card_stage_generation_http.for_repo(REPO)
+        return service
+
     def _handle_card_script_settings(self):
         data = self._json_body(16 * 1024)
         try:
@@ -801,6 +813,8 @@ class Handler(BaseHTTPRequestHandler):
                 policy = card_script_grants.set_global(conn, data.get("enabled"), confirm=data.get("confirm") is True)
         except card_script_grants.GrantError as exc:
             self._card_script_error(exc); return
+        if not policy.get("globalEnabled"):
+            self._card_stage_generation_service().revoke_all()
         self._json(200, {"ok": True, **policy})
 
     def _handle_card_script_action(self, character_id: str, action: str):
@@ -815,6 +829,7 @@ class Handler(BaseHTTPRequestHandler):
                 card_stage_gateway.revoke_leases(conn, character_id)
         except card_script_grants.GrantError as exc:
             self._card_script_error(exc); return
+        self._card_stage_generation_service().revoke_for_character(character_id)
         self._json(200, {"ok": True, "item": item})
 
     def _handle_card_stage_issue(self):
@@ -827,7 +842,38 @@ class Handler(BaseHTTPRequestHandler):
                 )
         except card_stage_gateway.StageLeaseError as exc:
             self._error(exc.status, exc.message, code=exc.code); return
+        if isinstance(issued, dict) and isinstance(issued.get("lease"), dict):
+            self._card_stage_generation_service().revoke_for_session(
+                issued["lease"].get("characterId"), issued["lease"].get("sessionId")
+            )
         self._json(200, issued, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
+
+    def _handle_card_stage_generate(self):
+        try:
+            payload = self._json_body(card_stage_generation_http.MAX_REQUEST_BYTES)
+        except ValueError:
+            self._error(400, "request body must be a JSON object within the size limit", code="invalid_request"); return
+        token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
+        try:
+            status, body = self._card_stage_generation_service().generate(token, payload)
+        except card_stage_gateway.StageLeaseError as exc:
+            self._error(exc.status, exc.message, code=exc.code); return
+        except card_stage_generation.GenerationRejected as exc:
+            self._error(exc.status, exc.message, code=exc.code); return
+        except card_stage_generation_http.CardStageGenerationError as exc:
+            self._error(exc.status, exc.message, code=exc.code, **exc.extra); return
+        self._json(status, body, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
+
+    def _handle_card_stage_generation_binding(self):
+        try:
+            data = self._json_body(card_stage_generation_http.MAX_SETTING_BYTES)
+        except ValueError:
+            self._error(400, "request body must be a JSON object within the size limit", code="invalid_generation_binding"); return
+        try:
+            result = self._card_stage_generation_service().set_binding(data)
+        except card_stage_generation_http.CardStageGenerationError as exc:
+            self._error(exc.status, exc.message, code=exc.code, **exc.extra); return
+        self._json(200, result, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
 
     def _handle_card_stage_snapshot(self):
         token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
@@ -856,8 +902,13 @@ class Handler(BaseHTTPRequestHandler):
             token = self.headers.get(card_stage_gateway.LEASE_HEADER) or ""
             with REPO.db() as conn:
                 changed = card_stage_gateway.revoke_lease(conn, token)
+            self._card_stage_generation_service().revoke_for_stage_token(token)
             self._json(200, {"ok": True, "revoked": bool(changed)}, {"Cache-Control": "no-store, max-age=0", "Pragma": "no-cache"})
             return
+        if path == "/api/card-stage/generate":
+            self._handle_card_stage_generate(); return
+        if path == "/api/card-stage/generation-binding":
+            self._handle_card_stage_generation_binding(); return
         if path == "/api/auth/change-password":
             AUTH.handle_change_password(self); return
         if path == "/api/import":
@@ -1184,6 +1235,8 @@ class Handler(BaseHTTPRequestHandler):
             else: self._json(200, item)
             return
         if path == "/api/settings":
+            if isinstance(data, dict) and card_stage_generation_http.SETTINGS_SECTION in data:
+                self._error(400, "card stage generation binding must be changed through the dedicated card-stage endpoint", code="generation_binding_requires_dedicated_endpoint"); return
             before = bool(REPO.get_settings().get("stage", {}).get("enabled"))
             saved = REPO.save_settings(data)
             after = bool(saved.get("stage", {}).get("enabled"))
@@ -1234,7 +1287,9 @@ class Handler(BaseHTTPRequestHandler):
         if m:
             removed = REPO.delete_config(m.group(1))
             if not removed: self._error(404, "config not found")
-            else: self._json(200, {"removed": removed, "settings": REPO.get_settings()})
+            else:
+                self._card_stage_generation_service().on_config_deleted(m.group(1))
+                self._json(200, {"removed": removed, "settings": REPO.get_settings()})
             return
         m = re.fullmatch(r"/api/memory/([^/]+)", path)
         if m:
@@ -1667,6 +1722,7 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | Non
     STAGE = None
     server = (PluginHTTPServerV6 if host == "::1" else PluginHTTPServer)((host, port), Handler)
     server.native_auth = native_gate  # type: ignore[attr-defined]
+    server.card_stage_generation = card_stage_generation_http.CardStageGenerationService(REPO)  # type: ignore[attr-defined]
     server.daemon_threads = True
     cert = tls_cert or os.environ.get("LIN_TAVERN_TLS_CERT") or ""
     key = tls_key or os.environ.get("LIN_TAVERN_TLS_KEY") or ""
@@ -1693,7 +1749,12 @@ def create_server(host: str = "127.0.0.1", port: int = 8765, site_dir: str | Non
             try:
                 if CHAT_MEDIA is not None: CHAT_MEDIA.shutdown()
             finally:
-                raw_server_close()
+                try:
+                    service = getattr(server, "card_stage_generation", None)
+                    if service is not None:
+                        service.close(wait_timeout=0.2)
+                finally:
+                    raw_server_close()
 
     server.server_close = close_server_and_plugins  # type: ignore[method-assign]
     try:

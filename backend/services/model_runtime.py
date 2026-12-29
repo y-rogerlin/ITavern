@@ -718,6 +718,73 @@ def invoke_tts(resolved: dict[str, Any], payload: dict[str, Any]) -> dict[str, A
     return {"ok": True, "kind": "tts", "configId": resolved.get("configId"), "model": resolved["model"], "audioBase64": audio_b64, "dataUrl": f"data:{mime};base64,{audio_b64}", "mime": mime, "format": fmt, "bytes": len(raw), "latencyMs": int((time.perf_counter() - started) * 1000)}
 
 
+def invoke_chat(resolved: dict[str, Any], payload: dict[str, Any], *, timeout: int | None = None) -> dict[str, Any]:
+    """Run one non-streaming chat completion against a live resolved configuration."""
+    if resolved.get("kind") != "chat":
+        raise ModelRuntimeError("只有对话类型的配置可以用于对话调用。", 400)
+    if not isinstance(payload, dict):
+        raise ModelRuntimeError("请求体必须是 JSON 对象。", 400)
+    raw_messages = payload.get("messages")
+    if not isinstance(raw_messages, list) or not raw_messages:
+        raise ModelRuntimeError("发送给模型的消息为空。", 400)
+    messages: list[dict[str, str]] = []
+    for item in raw_messages:
+        if not isinstance(item, dict):
+            continue
+        role = item.get("role")
+        content = item.get("content")
+        if role not in ("system", "user", "assistant", "tool") or not isinstance(content, str) or not content.strip():
+            continue
+        messages.append({"role": role, "content": content})
+    if not messages:
+        raise ModelRuntimeError("发送给模型的消息为空。", 400)
+    typed = resolved.get("params") or {}
+    body: dict[str, Any] = {"model": resolved["model"], "messages": messages, "stream": False}
+    for key in ("temperature", "top_p", "frequency_penalty", "presence_penalty", "max_tokens", "stop", "top_k", "seed", "response_format"):
+        if key in typed and typed[key] is not None:
+            body[key] = typed[key]
+    for key, value in (resolved.get("extraParams") or {}).items():
+        if str(key) not in ("model", "messages", "stream", "stream_options"):
+            body[str(key)] = value
+    overrides = payload.get("params") if isinstance(payload.get("params"), dict) else {}
+    for key, value in overrides.items():
+        if key in ("model", "messages", "stream", "stream_options") or value is None:
+            continue
+        body[str(key)] = value
+    body["model"] = resolved["model"]
+    body["messages"] = messages
+    body["stream"] = False
+    headers, resolved_timeout, proxy = _base_call(resolved)
+    effective_timeout = resolved_timeout if timeout is None else max(1, min(int(resolved_timeout), int(timeout)))
+    started = time.perf_counter()
+    _, _, raw = _json_call("POST", _endpoint(resolved["baseUrl"], "/v1/chat/completions"), headers, body, effective_timeout, proxy)
+    obj = _parse_json(raw, "chat")
+    _check_error(obj)
+    text = ""
+    finish_reason: str | None = None
+    choices = obj.get("choices") if isinstance(obj, dict) else None
+    if isinstance(choices, list) and choices and isinstance(choices[0], dict):
+        first = choices[0]
+        message = first.get("message") if isinstance(first.get("message"), dict) else {}
+        content = message.get("content")
+        if isinstance(content, str):
+            text = content
+        elif isinstance(content, list):
+            text = "".join(str(x.get("text", "")) for x in content if isinstance(x, dict))
+        else:
+            delta_content, _reasoning, _usage = upstream.extract_delta(obj)
+            text = delta_content
+        finish = first.get("finish_reason")
+        if isinstance(finish, str):
+            finish_reason = finish
+    elif isinstance(obj, dict):
+        delta_content, _reasoning, _usage = upstream.extract_delta(obj)
+        text = delta_content
+    usage = obj.get("usage") if isinstance(obj, dict) and isinstance(obj.get("usage"), dict) else {}
+    model = obj.get("model") if isinstance(obj, dict) and obj.get("model") else resolved["model"]
+    return {"ok": True, "kind": "chat", "configId": resolved.get("configId"), "model": str(model), "text": text, "finishReason": finish_reason, "usage": usage, "latencyMs": int((time.perf_counter() - started) * 1000)}
+
+
 def invoke_model(repo, config_id: str, kind: str, payload: dict[str, Any]) -> dict[str, Any]:
     k = normalize_kind(kind)
     if k == "chat":
