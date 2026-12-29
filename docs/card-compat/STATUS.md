@@ -1,4 +1,4 @@
-# Card compatibility status (v1.8.2)
+# Card compatibility status (v1.11.0)
 
 This matrix records what is wired into the running product. A passing pure module is not counted as a user-facing feature until its runtime path is tested.
 
@@ -17,7 +17,7 @@ This matrix records what is wired into the running product. A passing pure modul
 | `depth_prompt` | **Implemented** | V3 extension prompt/depth/role injected on history copy after macro render; empty prompt injects nothing. |
 | V3 metadata | **Read-only exposed** | `nickname`, bounded `talkativeness`, `groupOnlyGreetings` exposed; group greetings excluded from solo swipes. Group-reply probability behaviour not implemented in classic solo chat. |
 | Embedded scripts / TavernHelper | **Not executed** | Import warns with count/bytes. Arbitrary JS needs a separately consented privileged runtime; deterministic regex does not execute it. Opt-in declarative widgets now support set/inc/delete/roll, text bindings, form models and restricted show/hide conditions. Scripts are not automatically rewritten.
-| Declarative card widgets | **Implemented** | Validated atomic session-variable actions, authoritative server echo, per-card lock/rollback, inputs and conditions; no arbitrary expressions. True V3 card does not yet use these attributes. | |
+| Declarative card widgets | **Implemented** | Validated atomic session-variable set/inc/delete/roll, server echo text bindings, per-card lock/rollback; text/textarea/number/range/checkbox/radio/select model binding; restricted show-if/hide-if comparisons. No arbitrary expressions. True V3 card does not yet use these attributes. | |
 | Real V3 card | **Partial compatibility** | Local validation-only `蛊真人 v3.0` (SHA-256 a2eeefb7…61d2): 11/11 isolated smoke checks. Static welcome page renders ~949×2680 in closed Shadow DOM; prompt-only rules apply at depth; revoke restores raw. ~795KB TavernHelper bundle, inline interaction scripts, remote fonts/icons, clipped layout and inert controls mean it is NOT fully playable. Card content is not redistributed. |
 | Native Android / Windows clients | **Scaffold only** | Debug Compose APK and desktop app image were built in a separate exploratory track; Chaquopy offline backend, Python sidecar packaging, EXE installer and full native UI remain unfinished and are not part of this release. |
 
@@ -36,3 +36,8 @@ This matrix records what is wired into the running product. A passing pure modul
 2. Prompt-affecting regex requires explicit per-card trust and fingerprint match.
 3. Script-driven interactions are not called compatible until a real pinned bundle completes documented actions through a separately approved capability layer.
 4. Native clients must pass the same rule/state contract tests before claiming parity.
+
+## v1.11.0 addendum
+
+- Storage/engine/UI substituteRegex modes and static secondary macros are implemented and tested; dynamic macros remain literal.
+- The privileged JavaScript runtime is **not implemented**. Before building it, the product owner must approve its origin, network policy, exposed host RPCs, revocation UX, storage and incident handling. Until then, existing TavernHelper cards receive static/prompt compatibility only.
