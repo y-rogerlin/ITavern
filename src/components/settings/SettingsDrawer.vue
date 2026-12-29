@@ -9,6 +9,7 @@ import { useToastStore } from '../../stores/toast';
 import { usePluginsStore } from '../../stores/plugins';
 import { csrfHeaders, get, post, redirectIfUnauthorized } from '../../services/api';
 import { clearChatCache } from '../../composables/useChatPersistence';
+import RegexTrustSettings from './RegexTrustSettings.vue';
 
 const app = useAppStore();
 const settings = useSettingsStore();
@@ -101,6 +102,7 @@ async function doReset() {
               <label class="setting-switch-row compact" data-testid="html-render-setting"><span class="setting-switch-copy"><strong>HTML 渲染</strong></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.htmlRender" aria-label="HTML 渲染" @change="toggleFeature('htmlRender', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.htmlRender ? '开' : '关' }}</span></label>
               <label class="setting-switch-row compact" data-testid="reply-options-setting"><span class="setting-switch-copy"><strong>回复选项</strong><small>回复后生成 · 仅填入</small></span><input class="switch-input" type="checkbox" role="switch" :checked="!!settings.prefs.replyOptions" aria-label="回复选项" @change="toggleFeature('replyOptions', ($event.target as HTMLInputElement).checked)" /><span class="switch-state mono">{{ settings.prefs.replyOptions ? '开' : '关' }}</span></label>
             </div>
+            <RegexTrustSettings />
           </div>
           <div v-else-if="activeTab === 'data'" class="settings-section">
             <div class="settings-section-title">数据与备份</div>

@@ -1,3 +1,6 @@
+import { markRaw, reactive } from 'vue';
+import { normalizeRegexRules, type StRegexRule } from '../utils/stRegex';
+
 export class ApiError extends Error {
   status: number;
   body: unknown;
@@ -122,4 +125,173 @@ export async function streamChat(payload: unknown, handlers: SSEHandlers, signal
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
   if (!finished) handlers.onDone?.({});
+}
+
+// ---------- Character-card regex compatibility (display-only trust + rules cache) ----------
+export type CardRegexPhase = 'idle' | 'loading' | 'ready' | 'error' | 'unavailable';
+
+export interface CardRegexState {
+  phase: CardRegexPhase;
+  trusted: boolean;
+  effective: boolean;
+  count: number;
+  fingerprint: string | null;
+  rules: StRegexRule[];
+  rejected: number;
+  missingRules: boolean;
+  error: string;
+}
+
+/** Per-character reactive summary; rule payloads are kept raw to avoid deep proxying large replacements. */
+export const cardRegexStates = reactive(new Map<string, CardRegexState>());
+const regexRuleCache = new Map<string, { rules: StRegexRule[]; rejected: number }>();
+const regexInflight = new Map<string, Promise<CardRegexState>>();
+const regexTokens = new Map<string, number>();
+
+function regexDefaultState(phase: CardRegexPhase = 'idle', count = 0): CardRegexState {
+  return { phase, trusted: false, effective: false, count, fingerprint: null, rules: markRaw([]), rejected: 0, missingRules: false, error: '' };
+}
+function asRecord(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : {};
+}
+function firstDefined(source: Record<string, unknown>, keys: string[]): unknown {
+  for (const key of keys) if (source[key] !== undefined && source[key] !== null) return source[key];
+  return undefined;
+}
+function regexCountOf(source: Record<string, unknown>): number | undefined {
+  const raw = firstDefined(source, ['count', 'regexCount', 'regex_count', 'rules_count', 'rulesCount']);
+  if (typeof raw === 'number' && Number.isFinite(raw) && raw >= 0) return Math.floor(raw);
+  const rules = firstDefined(source, ['rules', 'items', 'regexRules', 'regex_rules']);
+  if (Array.isArray(rules)) return rules.length;
+  const nested = firstDefined(source, ['regex', 'cardRegex', 'card_regex']);
+  if (nested && typeof nested === 'object' && !Array.isArray(nested)) return regexCountOf(nested as Record<string, unknown>);
+  return undefined;
+}
+/** Catalog rows may expose the embedded rule count under camelCase or snake_case. */
+export function characterRegexCount(character: unknown): number | undefined {
+  return regexCountOf(asRecord(character));
+}
+function adaptRegexRule(raw: unknown): unknown {
+  const item = asRecord(raw);
+  if (item.findRegex !== undefined || item.find_regex === undefined) return raw;
+  const bool = (value: unknown) => value === true || value === 1;
+  return {
+    id: item.id,
+    name: item.name,
+    scriptName: item.scriptName,
+    findRegex: item.find_regex,
+    replaceString: item.replace_string ?? '',
+    trimStrings: item.trim_strings ?? [],
+    placement: item.placement ?? [],
+    markdownOnly: bool(item.markdown_only),
+    promptOnly: bool(item.prompt_only),
+    runOnEdit: bool(item.run_on_edit),
+    minDepth: item.min_depth ?? null,
+    maxDepth: item.max_depth ?? null,
+    substituteRegex: item.substitute_regex ?? 0,
+    disabled: bool(item.disabled),
+  };
+}
+function settleRegexState(characterId: string, raw: unknown, token: number): CardRegexState {
+  const data = asRecord(raw);
+  const trusted = firstDefined(data, ['trusted', 'effective']) === true;
+  const effectiveRaw = firstDefined(data, ['effective', 'trusted']);
+  const effective = trusted && effectiveRaw === true;
+  // `rules` may be log-safe summaries; executable data is served separately as `effectiveRules`.
+  const summaryOrRules = firstDefined(data, ['rules', 'items', 'regexRules', 'regex_rules']);
+  const effectiveRules = firstDefined(data, ['effectiveRules', 'effective_rules']);
+  const count = regexCountOf(data) ?? (Array.isArray(summaryOrRules) ? summaryOrRules.length : 0);
+  const fingerprintRaw = firstDefined(data, ['fingerprint', 'current_fingerprint', 'currentFingerprint']);
+  const fingerprint = typeof fingerprintRaw === 'string' && fingerprintRaw ? fingerprintRaw : null;
+  let rules: StRegexRule[] = [];
+  let rejected = 0;
+  let missingRules = false;
+  if (effective) {
+    const looksExecutable = (list: unknown[]) => list.length === 0 || list.some((entry) => {
+      const item = asRecord(entry);
+      return typeof item.findRegex === 'string' || typeof item.find_regex === 'string';
+    });
+    // Prefer backend-approved effectiveRules; accept full `rules` only from older/simple API variants.
+    const executable = Array.isArray(effectiveRules) ? effectiveRules : (Array.isArray(summaryOrRules) && looksExecutable(summaryOrRules) ? summaryOrRules : null);
+    if (executable && (executable.length > 0 || count === 0)) {
+      const cacheKey = `${characterId}\u0000${fingerprint ?? 'rules'}\u0000${executable.length}`;
+      const cached = regexRuleCache.get(cacheKey);
+      if (cached) { rules = cached.rules; rejected = cached.rejected; }
+      else {
+        const normalized = normalizeRegexRules(executable.map(adaptRegexRule));
+        rules = normalized.rules;
+        rejected = normalized.rejected.length;
+        regexRuleCache.set(cacheKey, { rules, rejected });
+      }
+    } else if (count > 0) {
+      missingRules = true;
+    }
+  }
+  const state: CardRegexState = {
+    phase: 'ready', trusted, effective, count, fingerprint,
+    rules: markRaw(rules), rejected, missingRules, error: '',
+  };
+  if (regexTokens.get(characterId) === token) cardRegexStates.set(characterId, state);
+  return state;
+}
+/** Lazily fetch one character's trust/rules. Results stay in memory per character/fingerprint. */
+export function ensureCharacterRegex(characterId: string | null | undefined, options: { force?: boolean } = {}): Promise<CardRegexState> {
+  const id = String(characterId || '');
+  if (!id) return Promise.resolve(regexDefaultState('ready'));
+  const existing = cardRegexStates.get(id) as CardRegexState | undefined;
+  if (!options.force) {
+    if (existing && (existing.phase === 'ready' || existing.phase === 'unavailable')) return Promise.resolve(existing);
+    const pending = regexInflight.get(id);
+    if (pending) return pending;
+  }
+  const token = (regexTokens.get(id) || 0) + 1;
+  regexTokens.set(id, token);
+  cardRegexStates.set(id, regexDefaultState('loading', existing?.count ?? 0));
+  const request = get<unknown>(`/api/characters/${encodeURIComponent(id)}/regex`).then((raw) => settleRegexState(id, raw, token)).catch((err: unknown) => {
+    const status = err instanceof ApiError ? err.status : 0;
+    const state = regexDefaultState(status === 404 || status === 405 || status === 501 ? 'unavailable' : 'error', existing?.count ?? 0);
+    state.error = err instanceof Error ? err.message : String(err);
+    // A pending/older request must not overwrite a newer trust transition.
+    if (regexTokens.get(id) !== token) return (cardRegexStates.get(id) as CardRegexState) || state;
+    cardRegexStates.set(id, state);
+    return state;
+  });
+  regexInflight.set(id, request);
+  void request.finally(() => { if (regexInflight.get(id) === request) regexInflight.delete(id); });
+  return request;
+}
+/**
+ * Explicit per-card trust decision. Granting requires confirm=true; the backend re-evaluates the fingerprint.
+ * After success the effective state is reloaded so messages only ever render backend-approved rules.
+ */
+export async function setCharacterRegexTrust(characterId: string, trusted: boolean): Promise<CardRegexState> {
+  const id = String(characterId || '');
+  if (!id) throw new ApiError('缺少角色 ID', 400);
+  const raw = await post<unknown>(`/api/characters/${encodeURIComponent(id)}/regex/trust`, trusted ? { trusted: true, confirm: true } : { trusted: false });
+  const data = asRecord(raw);
+  const completeState = typeof data.trusted === 'boolean' || typeof data.effective === 'boolean';
+  if (completeState) {
+    // Prefer the POST response (same shape as GET); bump the token so an older in-flight GET cannot overwrite it.
+    const token = (regexTokens.get(id) || 0) + 1;
+    regexTokens.set(id, token);
+    regexInflight.delete(id);
+    return settleRegexState(id, raw, token);
+  }
+  if (!trusted) {
+    const previous = cardRegexStates.get(id);
+    regexTokens.set(id, (regexTokens.get(id) || 0) + 1);
+    regexInflight.delete(id);
+    const revoked: CardRegexState = {
+      phase: 'ready', trusted: false, effective: false, count: previous?.count ?? 0, fingerprint: null,
+      rules: markRaw([]), rejected: 0, missingRules: false, error: '',
+    };
+    cardRegexStates.set(id, revoked);
+    return revoked;
+  }
+  return ensureCharacterRegex(id, { force: true });
+}
+/** Forget cached rule payloads (e.g. after a card re-import changed the fingerprint). */
+export function invalidateCharacterRegex(characterId?: string | null): void {
+  if (!characterId) { regexRuleCache.clear(); return; }
+  for (const key of Array.from(regexRuleCache.keys())) if (key.startsWith(characterId + '\u0000')) regexRuleCache.delete(key);
 }

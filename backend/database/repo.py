@@ -15,6 +15,7 @@ from ..models.defaults import default_settings
 from ..security import REDACTED as _REDACTED, SecretBox, SecretError, is_encrypted as _is_encrypted, is_sensitive_key, redact_export_headers, redact_export_params, sanitize_url_credentials
 from ..services import model_runtime as mr
 from ..entity_kind import classify_world_entry, normalize_entity_kind
+from .. import card_regex_engine, card_regex_store, st_macro_engine
 
 CONTINUE_NUDGE = "请从最后一条助手回复的结尾自然续写下一段，只输出新续写的文字，不要重复已有内容。"
 CONTINUE_NUDGE_PLAIN = "请从最后一条助手回复的结尾自然续写下一段，只输出新续写的文字，不要重复已有内容或角色名。"
@@ -182,6 +183,38 @@ def render_st_macros(text, char: dict, last_message: str = "") -> str:
     return s.strip()
 
 
+def render_card_macros(text, char: dict, *, persona=None, context=None, variables=None):
+    """Engine-backed macro rendering for prompts; returns (rendered_text, variable_operations).
+
+    ``render_st_macros`` above is kept as the legacy direct-call API for callers/tests that depend on
+    its unknown-macro stripping. Callers that receive operations must persist them if variable mutation
+    is expected to survive the call (build_context currently passes no persisted variables).
+    """
+    return st_macro_engine.render_macros(text, char=char, persona=persona, context=context, variables=variables)
+
+
+def _literalize_macro_braces(value):
+    """Escape macro openers inside substituted field values so they are not re-expanded (legacy prompt parity)."""
+    if isinstance(value, str):
+        return value.replace("{{", "\\{\\{").replace("}}", "\\}\\}")
+    if isinstance(value, dict):
+        return {key: _literalize_macro_braces(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [_literalize_macro_braces(item) for item in value]
+    return value
+
+
+def _macro_persona_from_settings(settings: dict) -> dict:
+    settings = settings if isinstance(settings, dict) else {}
+    flat = settings.get("settings") if isinstance(settings.get("settings"), dict) else {}
+    top = settings.get("persona") if isinstance(settings.get("persona"), dict) else {}
+    name = (top.get("name") or flat.get("personaName") or flat.get("userName") or flat.get("user_name")
+            or settings.get("personaName") or settings.get("userName") or "旅人")
+    description = (top.get("description") or flat.get("personaDescription") or flat.get("persona")
+                   or settings.get("personaDescription") or "")
+    return {"name": str(name).strip() or "旅人", "description": str(description or "")}
+
+
 # ---------------- memory scoring (legacy deterministic keyword + placeholder vector) ----------------
 def _hash_str(s: str) -> int:
     h = 0
@@ -220,6 +253,50 @@ def _important_chars(q: str) -> list[str]:
                 seen.add(low)
                 out.append(low)
     return out
+
+
+def _raw_card_regex_scripts(raw, extensions) -> list[dict]:
+    """Find extensions.regex_scripts in a preserved character card archive."""
+    for candidate in (raw, extensions):
+        if not isinstance(candidate, dict):
+            continue
+        inner = candidate.get("data") if isinstance(candidate.get("data"), dict) else candidate
+        for holder in (inner, candidate):
+            ext = holder.get("extensions") if isinstance(holder, dict) else None
+            if isinstance(ext, dict) and isinstance(ext.get("regex_scripts"), list):
+                return [item for item in ext["regex_scripts"] if isinstance(item, dict)]
+        if isinstance(holder, dict) and isinstance(holder.get("regex_scripts"), list):
+            return [item for item in holder["regex_scripts"] if isinstance(item, dict)]
+    return []
+
+
+def backfill_character_regexes(conn, character_id: str | None = None) -> dict:
+    """Import raw card regex scripts into the store without granting trust.
+
+    Only characters with no stored script rows are touched, so existing grants,
+    manual rules and previously imported cards are never overwritten or revoked.
+    """
+    card_regex_store.ensure_schema(conn)
+    if character_id is not None:
+        rows = conn.execute("SELECT id, raw_json, extensions_json FROM characters WHERE id=?", (str(character_id),)).fetchall()
+        if not rows:
+            raise KeyError("character not found")
+    else:
+        rows = conn.execute("SELECT id, raw_json, extensions_json FROM characters ORDER BY created_at, id").fetchall()
+    result = {"checked": len(rows), "imported": 0, "skipped": 0, "rules": 0}
+    for row in rows:
+        cid = row["id"]
+        if conn.execute("SELECT 1 FROM character_regex_scripts WHERE character_id=? LIMIT 1", (cid,)).fetchone():
+            result["skipped"] += 1
+            continue
+        scripts = _raw_card_regex_scripts(_loads(row["raw_json"], {}), _loads(row["extensions_json"], {}))
+        if not scripts:
+            result["skipped"] += 1
+            continue
+        imported = card_regex_store.import_character_regexes(conn, cid, scripts)
+        result["imported"] += 1
+        result["rules"] += int(imported.get("count") or 0)
+    return result
 
 
 class Repo:
@@ -330,6 +407,12 @@ class Repo:
             with transaction(conn):
                 self._ensure_model_catalog(conn)
                 self._migrate_session_titles(conn)
+                card_regex_store.ensure_schema(conn)
+
+    def backfill_character_regexes(self, character_id: str | None = None) -> dict:
+        """Lazily import stored card regex scripts for characters that have no rule rows yet."""
+        with self.db() as conn:
+            return backfill_character_regexes(conn, character_id)
 
     def _migrate_session_titles(self, conn):
         """One-time: old auto titles came from placeholders/first user text; default them to character names."""
@@ -2026,6 +2109,24 @@ class Repo:
             else:
                 char = {"name": "通用助手", "description": "", "personality": "", "scenario": "", "firstMes": "", "alternateGreetings": [], "mesExample": "", "systemPrompt": "", "postHistoryInstructions": "", "creatorNotes": "", "tags": [], "bookIds": []}
             char_name = char.get("name") or "通用助手"
+            macro_persona = _macro_persona_from_settings(settings)
+            regex_rules: list[dict] = []
+            regex_state: dict = {"trusted": False, "effective": False, "reason": "no_rules", "rules_count": 0,
+                                 "fingerprint": None, "current_fingerprint": None}
+            if char_row is not None:
+                cid = char_row["id"]
+                try:
+                    if not conn.execute("SELECT 1 FROM character_regex_scripts WHERE character_id=? LIMIT 1", (cid,)).fetchone():
+                        backfill_character_regexes(conn, cid)
+                except Exception:
+                    pass
+                try:
+                    regex_state = card_regex_store.trusted_rules(conn, cid)
+                    regex_rules = list(regex_state.get("rules") or []) if regex_state.get("trusted") else []
+                except Exception:
+                    regex_rules = []
+                    regex_state = {"trusted": False, "effective": False, "reason": "unavailable", "rules_count": 0,
+                                   "fingerprint": None, "current_fingerprint": None}
             preset_row = None
             active_config = None
             resolved_config = None
@@ -2106,7 +2207,44 @@ class Repo:
                 return tokens
 
             def content_of(value) -> str:
-                return render_st_macros(value or "", char, last_user_text).strip()
+                source = value or ""
+                try:
+                    rendered, _operations = render_card_macros(
+                        source,
+                        _literalize_macro_braces(char),
+                        persona=_literalize_macro_braces(macro_persona),
+                        context={"lastMessage": _literalize_macro_braces(last_user_text)},
+                    )
+                except st_macro_engine.MacroLimitError:
+                    return render_st_macros(source, char, last_user_text).strip()
+                # Legacy prompt parity: macros introduced by substituted values and unknown tokens are stripped.
+                rendered = re.sub(r"\{\{[^{}]*\}\}", "", rendered)
+                return rendered.strip()
+
+            compat_regex_report: dict = {
+                "trusted": bool(regex_state.get("trusted")),
+                "effective": bool(regex_state.get("effective")),
+                "reason": regex_state.get("reason"),
+                "scope": regex_state.get("scope"),
+                "fingerprint": regex_state.get("current_fingerprint"),
+                "trustedFingerprint": regex_state.get("fingerprint") if regex_state.get("trusted") else None,
+                "rulesTotal": len(regex_rules),
+                "applied": [],
+                "appliedRules": 0,
+                "replacements": 0,
+                "messagesChanged": 0,
+                "skipped": {} if regex_rules else ({"untrusted": int(regex_state.get("rules_count") or 0)} if regex_state.get("rules_count") else {}),
+                "errors": [],
+            }
+
+            def apply_prompt_regex(items: list[dict]) -> list[dict]:
+                """Rewrite a copy of the history only; stored raw messages are never touched."""
+                nonlocal compat_regex_report
+                if not regex_rules:
+                    return items
+                rewritten, report = card_regex_engine.apply_prompt_rules(items, regex_rules)
+                compat_regex_report.update(report)
+                return rewritten
 
             history: list[dict] = []
             history_tokens = 0
@@ -2136,6 +2274,7 @@ class Repo:
                 if continue_generation:
                     used += token_estimate(CONTINUE_NUDGE)
                 history, history_tokens = self._take_history(conn, sid, exclude, used, context_window)
+                history = apply_prompt_regex(history)
                 for kind, label, text in fallback_parts:
                     add_block(kind, label, text)
                 hist_text = "\n\n".join(("[assistant] " if h["role"] == "assistant" else "[user] ") + h["content"] for h in history)
@@ -2191,6 +2330,7 @@ class Repo:
                 if continue_generation:
                     used += token_estimate(CONTINUE_NUDGE_PLAIN)
                 history, history_tokens = self._take_history(conn, sid, exclude, used, context_window)
+                history = apply_prompt_regex(history)
                 for kind, label, text in pre_parts:
                     add_block(kind, label, text)
                 hist_text = "\n".join(f"[{char_name if h['role'] == 'assistant' else '旅人'}] {h['content']}" for h in history)
@@ -2314,6 +2454,7 @@ class Repo:
                 # non-history tokens first, then stream the newest rows until the window is exceeded
                 used = sum(b["tokens"] for b in blocks if not b.get("_history"))
                 history, history_tokens = self._take_history(conn, sid, exclude, used, context_window)
+                history = apply_prompt_regex(history)
                 for b in blocks:
                     if b.get("_history"):
                         b.pop("_history", None)
@@ -2358,6 +2499,7 @@ class Repo:
                 "directProviderId": direct_provider_id if direct_requested else None,
                 "presetId": preset.get("id") if preset else None,
                 "resolvedConfig": mr.public_resolved(resolved_config["resolved"]) if resolved_config and resolved_config.get("resolved") else None,
+                "compat": {"regex": compat_regex_report},
             }
 
     # ---------------- redacted export / import ----------------

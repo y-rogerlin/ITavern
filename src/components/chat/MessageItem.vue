@@ -8,7 +8,7 @@ import { useChatMediaStore, type ChatMediaBlock } from '../../stores/chatMedia';
 import MessageContent from './MessageContent.vue';
 import MessageMediaBlock from './MessageMediaBlock.vue';
 
-const props = defineProps<{ message: Message; extraBlocks?: ChatMediaBlock[] }>();
+const props = defineProps<{ message: Message; extraBlocks?: ChatMediaBlock[]; regexCharacterId?: string | null; regexDepth?: number | null }>();
 const emit = defineEmits<{ (e: 'media-layout'): void }>();
 const chat = useChatStore();
 const session = useSessionStore();
@@ -186,7 +186,14 @@ async function speak() {
     </template>
     <div v-else class="v-msg-body">
       <template v-for="piece in layout" :key="piece.key">
-        <MessageContent v-if="piece.type === 'text'" :text="piece.text" :streaming="piece.streaming" />
+        <MessageContent
+          v-if="piece.type === 'text'"
+          :text="piece.text"
+          :streaming="piece.streaming"
+          :character-id="isAssistant ? regexCharacterId : null"
+          :depth="isAssistant ? regexDepth : null"
+          @layout="emit('media-layout')"
+        />
         <div v-else class="v-msg-media-group" :class="{ 'is-extra': piece.key === 'extra', 'is-start': piece.key === 'start', 'is-end': piece.key === 'end' }">
           <MessageMediaBlock v-for="block in piece.blocks" :key="block.id" :block="block" @layout="emit('media-layout')" />
         </div>

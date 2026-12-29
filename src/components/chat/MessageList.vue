@@ -23,6 +23,23 @@ const extraMediaIndex = computed(() => {
   for (let i = list.length - 1; i >= 0; i -= 1) if (list[i].role === 'assistant') return i;
   return list.length - 1;
 });
+// Display regex runs only for assistant AI_OUTPUT; depth counts visible non-system messages after the message (newest = 0).
+const regexCharacterId = computed(() => {
+  // While a session switch is still loading, keep using the character that owns the messages on screen.
+  const owner = session.messagesSessionId ? session.sessions.find((item) => item.id === session.messagesSessionId) : session.activeSession;
+  return owner?.charId || null;
+});
+const regexDepthById = computed(() => {
+  const depths = new Map<string, number>();
+  let depth = 0;
+  for (let i = session.messages.length - 1; i >= 0; i -= 1) {
+    const message = session.messages[i];
+    if (message.role === 'system') continue;
+    if (message.role === 'assistant') depths.set(message.id, depth);
+    depth += 1;
+  }
+  return depths;
+});
 const virtualizer = useVirtualList(count, scroller, 150, 6, (index) => session.messages[index]?.id ?? index);
 const virtualItems = computed(() => virtualizer.value.getVirtualItems());
 const totalSize = computed(() => virtualizer.value.getTotalSize());
@@ -114,6 +131,8 @@ onBeforeUnmount(() => { loadingOlderInProgress = false; });
             <MessageItem
               :message="session.messages[vi.index]"
               :extra-blocks="vi.index === extraMediaIndex ? extraMediaBlocks : undefined"
+              :regex-character-id="regexCharacterId"
+              :regex-depth="regexDepthById.get(session.messages[vi.index].id) ?? null"
               @media-layout="keepMediaInView"
             />
           </div>

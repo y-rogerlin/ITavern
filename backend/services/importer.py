@@ -4,6 +4,7 @@ from __future__ import annotations
 from server import importers as legacy
 from ..database.connection import now_iso, new_id, transaction
 from ..database.repo import Repo, jdumps, _loads, _str_items, _to_int
+from .. import card_regex_store
 
 
 def _unique(existing: set[str], name: str) -> str:
@@ -156,9 +157,12 @@ def commit_payloads(repo: Repo, ids: list[str]) -> list[dict]:
                         if payload.get("worldbook"):
                             bid, _book_name = _insert_worldbook(conn, payload["worldbook"], cid)
                             conn.execute("INSERT OR IGNORE INTO character_books(character_id,book_id) VALUES(?,?)", (cid, bid))
-                        for r in payload.get("regexScripts") or []:
-                            if isinstance(r, dict):
-                                conn.execute("INSERT INTO archive_items(id,kind,name,raw_json,created_at) VALUES(?,?,?,?,?)", (new_id("regex"), "regex", str(r.get("scriptName") or r.get("name") or "正则脚本"), jdumps(r), now))
+                        regex_scripts = [r for r in payload.get("regexScripts") or [] if isinstance(r, dict)]
+                        if regex_scripts:
+                            # Stored untrusted: importing must never grant execution without explicit trust.
+                            card_regex_store.import_character_regexes(conn, cid, regex_scripts)
+                        for r in regex_scripts:
+                            conn.execute("INSERT INTO archive_items(id,kind,name,raw_json,created_at) VALUES(?,?,?,?,?)", (new_id("regex"), "regex", str(r.get("scriptName") or r.get("name") or "正则脚本"), jdumps(r), now))
                         for e in payload.get("jsExtensions") or []:
                             if isinstance(e, dict):
                                 conn.execute("INSERT INTO archive_items(id,kind,name,raw_json,created_at) VALUES(?,?,?,?,?)", (new_id("ext"), "extension", str(e.get("name") or "扩展"), jdumps(e), now))

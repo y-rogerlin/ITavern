@@ -23,7 +23,8 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from server import auth as legacy_auth, upstream
 from backend import native_auth as native_auth_mode
-from backend.database.repo import Repo
+from backend import card_regex_store
+from backend.database.repo import Repo, backfill_character_regexes
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
 from backend.chat_media import ChatMediaError, ChatMediaManager
@@ -51,6 +52,67 @@ AUTH = legacy_auth.AuthGate(
     session_ttl=int(os.environ.get("LIN_TAVERN_SESSION_TTL", str(7 * 24 * 3600)) or 7 * 24 * 3600),
 )
 PING = "\u4e00"
+
+
+def _character_regex_payload(character_id: str) -> dict:
+    """Compact, log-safe regex trust state for one character (rule content is never returned)."""
+    cid = str(character_id)
+    with REPO.db() as conn:
+        backfill_character_regexes(conn, cid)
+        state = card_regex_store.get_trust(conn, cid)
+        masked = card_regex_store.list_rules(conn, cid, mask=True)
+        # Full executable rules are released only for an effectively trusted character.
+        effective_rules = card_regex_store.list_rules(conn, cid, mask=False) if state.get("trusted") else []
+    enabled = [r for r in masked if not r.get("disabled")]
+    prompt_only = [r for r in enabled if r.get("prompt_only")]
+    ordinary = [r for r in enabled if not r.get("prompt_only") and not r.get("markdown_only")]
+    display_only = [r for r in enabled if r.get("markdown_only") and not r.get("prompt_only")]
+    both = [r for r in enabled if r.get("markdown_only") and r.get("prompt_only")]
+    counts = {
+        "total": len(masked),
+        "enabled": len(enabled),
+        "promptOnly": len(prompt_only),
+        "ordinary": len(ordinary),
+        "displayOnly": len(display_only),
+        "displayAndPrompt": len(both),
+        "promptCapable": len(prompt_only) + len(ordinary),
+    }
+    current = state.get("current_fingerprint")
+    executable = [{
+        "id": r["id"], "name": r["name"], "findRegex": r["find_regex"], "replaceString": r["replace_string"],
+        "trimStrings": list(r["trim_strings"]), "placement": list(r["placement"]),
+        "markdownOnly": bool(r["markdown_only"]), "promptOnly": bool(r["prompt_only"]),
+        "runOnEdit": bool(r["run_on_edit"]), "minDepth": r["min_depth"], "maxDepth": r["max_depth"],
+        "disabled": bool(r["disabled"]), "position": r["position"], "source": r["source"],
+    } for r in effective_rules]
+    return {
+        "characterId": cid,
+        # Trusted: full executable rules (camelCase, ready for normalizeRegexRules); untrusted: masked summaries only.
+        "rules": executable if state.get("trusted") else masked,
+        "effectiveRules": executable,
+        "count": len(masked),
+        "counts": counts,
+        "trusted": bool(state.get("trusted")),
+        "effective": bool(state.get("effective")),
+        "fingerprint": current,
+        "currentFingerprint": current,
+        "trustedFingerprint": state.get("fingerprint") if state.get("trusted") else None,
+        "scope": state.get("scope"),
+        "reason": state.get("reason"),
+        "trustedAt": state.get("trusted_at"),
+        "revokedAt": state.get("revoked_at"),
+        "status": {
+            "trusted": bool(state.get("trusted")),
+            "effective": bool(state.get("effective")),
+            "reason": state.get("reason"),
+            "fingerprint": current,
+            "trustedFingerprint": state.get("fingerprint") if state.get("trusted") else None,
+            "trustedAt": state.get("trusted_at"),
+            "revokedAt": state.get("revoked_at"),
+            "rulesCount": state.get("rules_count"),
+            "counts": counts,
+        },
+    }
 
 
 def _json_bytes(obj) -> bytes:
@@ -398,9 +460,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.6.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.7.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.6.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.7.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -433,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.6.0"
+                data["version"] = "1.7.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -608,6 +670,10 @@ class Handler(BaseHTTPRequestHandler):
                 item = REPO.get_memory_source(m.group(1))
                 if not item: self._error(404, "memory source not found")
                 else: self._json(200, item)
+                return
+            m = re.fullmatch(r"/api/characters/([^/]+)/regex", path)
+            if m:
+                self._json(200, _character_regex_payload(m.group(1)))
                 return
             m = re.fullmatch(r"/api/characters/([^/]+)", path)
             if m:
@@ -812,6 +878,18 @@ class Handler(BaseHTTPRequestHandler):
                 self._error(400, "ids is required"); return
             results = import_service.commit_payloads(REPO, [str(x) for x in ids[:80]])
             self._json(200, {"ok": True, "results": results, "bootstrap": REPO.bootstrap()}); return
+        m = re.fullmatch(r"/api/characters/([^/]+)/regex/trust", path)
+        if m:
+            data = self._json_body(16 * 1024)
+            if not isinstance(data.get("trusted"), bool):
+                raise ValueError("trusted must be a boolean")
+            if data["trusted"] and data.get("confirm") is not True:
+                raise ValueError("confirm must be true to trust card regex rules")
+            snapshot = data.get("fingerprint") if isinstance(data.get("fingerprint"), str) else None
+            with REPO.db() as conn:
+                backfill_character_regexes(conn, m.group(1))
+                card_regex_store.set_trust(conn, m.group(1), data["trusted"], rules_snapshot=snapshot)
+            self._json(200, _character_regex_payload(m.group(1))); return
         if path == "/api/characters":
             self._json(200, REPO.create_character(self._json_body())); return
         if path == "/api/characters/restore":
