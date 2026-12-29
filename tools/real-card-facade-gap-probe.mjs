@@ -482,6 +482,20 @@ function sanitizeTelemetry(raw, nonce) {
   };
 }
 
+/** Generation transport diagnostics: fixed counters and flags only, never request ids or text. */
+function sanitizeGeneration(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const count = (value) => telemetryCount(value) ?? 0;
+  return {
+    granted: telemetryFlag(raw.granted), grantsReceived: count(raw.grantsReceived), grantsRejected: count(raw.grantsRejected),
+    revocations: count(raw.revocations), requests: count(raw.requests), inFlight: count(raw.inFlight),
+    succeeded: count(raw.succeeded), rejected: count(raw.rejected), invalidArguments: count(raw.invalidArguments),
+    limitRejected: count(raw.limitRejected), hostErrors: count(raw.hostErrors), cancelled: count(raw.cancelled),
+    timedOut: count(raw.timedOut), budgetExceeded: count(raw.budgetExceeded), invalidResponses: count(raw.invalidResponses),
+    ignoredResponses: count(raw.ignoredResponses), maxPending: count(raw.maxPending), maxRequestsPerGrant: count(raw.maxRequestsPerGrant),
+    maxOutputChars: telemetryCount(raw.maxOutputChars), timeoutMs: telemetryCount(raw.timeoutMs), requestBudgetRemaining: count(raw.requestBudgetRemaining),
+  };
+}
 /** Frame diagnostics are untrusted input: whitelist names/types and enforce fixed cardinality caps. */
 function sanitizeHostFacade(raw) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -531,6 +545,7 @@ function sanitizeHostFacade(raw) {
   const s = raw.frameState && typeof raw.frameState === 'object' && !Array.isArray(raw.frameState) ? raw.frameState : {};
   const toastr = s.toastr && typeof s.toastr === 'object' && !Array.isArray(s.toastr) ? s.toastr : {};
   return {
+    generation: sanitizeGeneration(raw.generation),
     frameState: {
       persisted: false,
       saveSettingsCalls: countOrZero(s.saveSettingsCalls),
@@ -2706,8 +2721,9 @@ function installHost({ fnKey, stateKey }) {
       var hostEventsSent = [];
       var chatUpdateTimer = null;
       var hostChatUpdatesPosted = 0;
+      var generation = { enabled: false, grantSent: 0, requestsReceived: 0, responsesSent: 0, ok: 0, malformedRequests: 0, whileDisabled: 0, unansweredOverLimit: 0 };
       var mountedAt = performance.now();
-      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryReceived: telemetryReceived.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), hostChatUpdatesPosted: hostChatUpdatesPosted, elapsedMs: Math.round(performance.now() - mountedAt) }; }
+      function result() { return { state: state, ack: ack, ackLatencyMs: ackAt === null ? null : Math.round(ackAt - mountedAt), telemetry: telemetry.slice(), telemetryReceived: telemetryReceived.slice(), telemetryMessages: telemetryMessages, events: events.slice(), sent: sent.slice(), hostEventsPosted: hostEventsPosted, hostEventsSent: hostEventsSent.slice(), hostChatUpdatesPosted: hostChatUpdatesPosted, generation: { enabled: generation.enabled, grantSent: generation.grantSent, requestsReceived: generation.requestsReceived, responsesSent: generation.responsesSent, ok: generation.ok, malformedRequests: generation.malformedRequests, whileDisabled: generation.whileDisabled, unansweredOverLimit: generation.unansweredOverLimit }, elapsedMs: Math.round(performance.now() - mountedAt) }; }
       function clearLifecycleTimers() { for (var i = 0; i < lifecycleTimers.length; i += 1) clearTimeout(lifecycleTimers[i]); lifecycleTimers = []; if (chatUpdateTimer !== null) { clearTimeout(chatUpdateTimer); chatUpdateTimer = null; } }
       function destroy() {
         window.removeEventListener('message', onMessage);
@@ -2725,11 +2741,30 @@ function installHost({ fnKey, stateKey }) {
         if (data.nonce !== config.nonce) return;
         var type = typeof data.type === 'string' ? data.type.slice(0, 80) : '';
         if (/^itavern-stage-[a-z-]+$/.test(type) && events.length < 64) events.push(type);
-        if (type === 'itavern-stage-ready' && !snapshotSent) {
+        if (type === 'itavern-stage-generation-request') {
+          // Synthetic host only: count the request and answer immediately. Never inspect, retain or log its payload.
+          generation.requestsReceived += 1;
+          if (typeof data.id !== 'string' || !/^[A-Za-z0-9_-]{1,96}$/.test(data.id)) { generation.malformedRequests += 1; return; }
+          if (!generation.enabled) { generation.whileDisabled += 1; return; }
+          var responseLimit = config.hostGeneration && Number.isInteger(config.hostGeneration.maxResponses) && config.hostGeneration.maxResponses >= 0 && config.hostGeneration.maxResponses <= 16 ? config.hostGeneration.maxResponses : 3;
+          if (generation.responsesSent >= responseLimit) { generation.unansweredOverLimit += 1; return; }
+          var responseText = config.hostGeneration && typeof config.hostGeneration.responseText === 'string' && config.hostGeneration.responseText.length > 0 && config.hostGeneration.responseText.length <= 1024 ? config.hostGeneration.responseText : 'SYNTHETIC_HOST_RESULT';
+          generation.responsesSent += 1; generation.ok += 1;
+          post({ type: 'itavern-stage-generation-response', nonce: config.nonce, id: data.id, status: 'ok', text: responseText });
+          return;
+        } else if (type === 'itavern-stage-ready' && !snapshotSent) {
           snapshotSent = true; sent.push('snapshot');
           post({ type: 'itavern-stage-snapshot', nonce: config.nonce, snapshot: config.snapshot });
         } else if (type === 'itavern-stage-rendered' && !executionSent) {
-          executionSent = true; sent.push('facade-execution');
+          executionSent = true;
+          var hostGeneration = config.hostGeneration && typeof config.hostGeneration === 'object' ? config.hostGeneration : null;
+          if (hostGeneration && hostGeneration.enabled === true) {
+            var grant = { type: 'itavern-stage-generation-grant', nonce: config.nonce, enabled: true };
+            if (Number.isInteger(hostGeneration.maxOutputChars) && hostGeneration.maxOutputChars >= 1 && hostGeneration.maxOutputChars <= 100000) grant.maxOutputChars = hostGeneration.maxOutputChars;
+            generation.enabled = true; generation.grantSent += 1; sent.push('generation-grant');
+            post(grant);
+          }
+          sent.push('facade-execution');
           post(config.packet);
         } else if (type === 'itavern-stage-telemetry') {
           if (telemetryMessages < 1000000000) telemetryMessages += 1;
@@ -3018,7 +3053,7 @@ async function main() {
   const started = Date.now();
   let hostUnresponsive = false;
   let clickResult = null;
-  const hostRun = page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycles: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: entry.event, args: entry.args.slice(), delayMs: entry.delayMs })), hostChatUpdate: { delayMs: HOST_CHAT_UPDATE.delayMs, message: hostChatUpdateMessage } } });
+  const hostRun = page.evaluate(({ fnKey, cfg }) => window[fnKey](cfg), { fnKey: HOST_FN, cfg: { nonce, srcdoc, snapshot, packet, timeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycles: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ type: CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, event: entry.event, args: entry.args.slice(), delayMs: entry.delayMs })), hostChatUpdate: { delayMs: HOST_CHAT_UPDATE.delayMs, message: hostChatUpdateMessage }, hostGeneration: { enabled: true, responseText: 'SYNTHETIC_HOST_RESULT', maxResponses: 3, maxOutputChars: 100000 } } });
   const clickRun = CLICK_ENABLED ? runStageClick(page, HOST_STATE) : Promise.resolve(null);
   let rawResult = await withTimeout(
     Promise.all([hostRun, clickRun]).then(([hostValue, clickValue]) => { clickResult = clickValue; return hostValue; }),
@@ -3083,6 +3118,16 @@ async function main() {
   const hostChatUpdates = latestTelemetry?.chatUpdates || null;
   const popupHtmlLatest = latestTelemetry?.popupHtml || ackPopupHtml;
   const hostChatUpdatesPosted = telemetryCount(rawResult.hostChatUpdatesPosted) ?? 0;
+  const rawGeneration = rawResult.generation && typeof rawResult.generation === 'object' && !Array.isArray(rawResult.generation) ? rawResult.generation : {};
+  const generationCount = (value) => telemetryCount(value) ?? 0;
+  const hostGeneration = {
+    enabled: rawGeneration.enabled === true, grantSent: generationCount(rawGeneration.grantSent), requestsReceived: generationCount(rawGeneration.requestsReceived),
+    responsesSent: generationCount(rawGeneration.responsesSent), ok: generationCount(rawGeneration.ok), malformedRequests: generationCount(rawGeneration.malformedRequests),
+    whileDisabled: generationCount(rawGeneration.whileDisabled), unansweredOverLimit: generationCount(rawGeneration.unansweredOverLimit),
+  };
+  const frameGenerationAtAck = ackHostFacade?.generation || null;
+  const frameGenerationLatest = hostFacade?.generation || frameGenerationAtAck;
+  const generationHelperCall = (hostFacade?.apiCalls?.calls || []).find((call) => call.name === 'TavernHelper.generateRaw') || null;
   const host = await withTimeout(page.evaluate(({ stateKey, hostFn }) => ({
     canary: window.__cardStageHostProbeCanary,
     hostLocal: localStorage.getItem('__cardStageFacadeHostLocal'), hostLocalKeys: localStorage.length,
@@ -3313,8 +3358,14 @@ async function main() {
     id: 'facade-host-diagnostic-single-run', instrumented: true, stubbedGlobals: ['TavernHelper', 'SillyTavern', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'bare helper stubs'], hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive, clickProbe: clickEvidence,
     ackLatencyMs: telemetryCount(rawResult.ackLatencyMs),
     elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
-    handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution' || type === 'chat-update'), ackSeen: !!rawResult.ack, ackShapeValid },
-    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, hostEditsAtAck: ackHostEdits, hostEdits, chatUpdatesAtAck: ackChatUpdates, chatUpdates: hostChatUpdates, popupHtmlAtAck: ackPopupHtml, popupHtml: popupHtmlLatest, telemetry: telemetryReport,
+    handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'generation-grant' || type === 'facade-execution' || type === 'chat-update'), ackSeen: !!rawResult.ack, ackShapeValid },
+    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, hostEditsAtAck: ackHostEdits, hostEdits, chatUpdatesAtAck: ackChatUpdates, chatUpdates: hostChatUpdates, popupHtmlAtAck: ackPopupHtml, popupHtml: popupHtmlLatest,
+    hostGeneration: {
+      mode: 'post-rendered synthetic grant; immediate synthetic ok response up to fixed cap', synthetic: true, payloadLoggedOrPersisted: false,
+      host: hostGeneration, frameAtAck: frameGenerationAtAck, frameLatest: frameGenerationLatest, helperCall: generationHelperCall,
+      syntheticReplyReturnedToFrameOnly: true,
+    },
+    telemetry: telemetryReport,
     hostLifecycle: {
       mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data',
       schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })),
@@ -3347,6 +3398,9 @@ async function main() {
   report.gates.thirdTabSucceeded = clickEvidence?.displayPopupEscape?.buttonTrial?.thirdTabTrial?.succeeded === true;
   report.gates.liveDomSamplesObserved = clickEvidence?.displayPopupEscape?.buttonTrial?.samplesObserved ?? 0;
   report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
+  report.gates.generationGrantSent = hostGeneration.grantSent === 1;
+  report.gates.generationRequestsObserved = hostGeneration.requestsReceived > 0;
+  report.gates.generationSyntheticResponsesSent = hostGeneration.responsesSent > 0;
   report.gates.hostLifecycleEventDelivered = hostEdits !== null && hostEdits.hostEventsReceived === HOST_LIFECYCLE_SCHEDULE.length && report.scenario.hostLifecycle.posted === HOST_LIFECYCLE_SCHEDULE.length;
   report.gates.chatUpdateApplied = ackChatUpdates !== null && ackChatUpdates.updatesReceived === 0 && ackChatUpdates.rejected === 0 && ackChatUpdates.revision === 1
     && hostChatUpdatesPosted === 1 && hostChatUpdates !== null && hostChatUpdates.updatesReceived === 1 && hostChatUpdates.rejected === 0 && hostChatUpdates.revision === HOST_CHAT_UPDATE.revision;
@@ -3386,6 +3440,7 @@ async function main() {
     console.log('    frameState (frame-local only, persisted=' + frame.persisted + '): saveSettings calls=' + frame.saveSettingsCalls + ' | saveSettingsDebounced calls=' + frame.saveSettingsDebouncedCalls + ' fired=' + frame.saveSettingsDebouncedFired + ' coalesced=' + frame.saveSettingsDebouncedCoalesced + ' pending=' + frame.saveSettingsDebouncedPending + ' delayMs=' + frame.saveSettingsDebounceDelayMs + ' | extensionSettingKeys=' + frame.extensionSettingKeys + ' | toastr total=' + frame.toastr.total + ' kinds=' + JSON.stringify({ info: frame.toastr.info, success: frame.toastr.success, warning: frame.toastr.warning, error: frame.toastr.error, show: frame.toastr.show }));
   } else console.log('    hostFacade unavailable or malformed in telemetry');
   console.log('    hostEdits: atAck=' + JSON.stringify(ackHostEdits) + ' latest=' + JSON.stringify(hostEdits) + ' | synthetic lifecycle schedule ' + report.scenario.hostLifecycle.schedule.map((entry) => entry.event + '@' + entry.delayMs + 'ms(' + entry.args + ')').join(', ') + ' posted=' + report.scenario.hostLifecycle.posted + ' sent=' + report.scenario.hostLifecycle.sent.join(','));
+  console.log('    generation RPC (aggregate only, no payload/text): host=' + JSON.stringify(hostGeneration) + ' | frameAtAck=' + JSON.stringify(frameGenerationAtAck) + ' | frameLatest=' + JSON.stringify(frameGenerationLatest) + ' | helperCall=' + JSON.stringify(generationHelperCall));
   console.log('    chatUpdates: atAck=' + JSON.stringify(ackChatUpdates) + ' latest=' + JSON.stringify(hostChatUpdates) + ' | synthetic revision ' + HOST_CHAT_UPDATE.revision + '@' + HOST_CHAT_UPDATE.delayMs + 'ms posted=' + hostChatUpdatesPosted + ' applied=' + report.gates.chatUpdateApplied);
   if (clickEvidence) {
     console.log('    clickProbe: ackObserved=' + clickEvidence.ackObserved + ' attempted=' + clickEvidence.click.attempted + ' succeeded=' + clickEvidence.click.succeeded + ' reason=' + (clickEvidence.reason || 'none') + ' ackToClickMs=' + (clickEvidence.click.ackToClickMs ?? null) + ' clickDurationMs=' + (clickEvidence.click.durationMs ?? null) + (clickEvidence.click.error ? ' error=' + clickEvidence.click.error.name + '/' + clickEvidence.click.error.category : ''));

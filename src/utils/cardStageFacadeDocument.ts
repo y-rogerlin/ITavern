@@ -31,6 +31,22 @@ export const CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE = 'itavern-stage-lifecycle-e
 export const CARD_STAGE_FACADE_CHAT_UPDATE_TYPE = 'itavern-stage-chat-update';
 /** Host-to-frame lifecycle delivery is deliberately narrower than the in-frame event bus. */
 export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed', 'generation_ended', 'generation_after_commands'] as const;
+export const CARD_STAGE_FACADE_GENERATION_GRANT_TYPE = 'itavern-stage-generation-grant';
+export const CARD_STAGE_FACADE_GENERATION_REQUEST_TYPE = 'itavern-stage-generation-request';
+export const CARD_STAGE_FACADE_GENERATION_RESPONSE_TYPE = 'itavern-stage-generation-response';
+/** Frame-side transport bounds only; the host owns the real authorization and token/model budget. */
+export const CARD_STAGE_FACADE_GENERATION_LIMITS = {
+  maxPending: 4,
+  maxRequestsPerGrant: 8,
+  defaultMaxOutputChars: 100000,
+  maxOutputChars: 100000,
+  defaultTimeoutMs: 60000,
+  minTimeoutMs: 50,
+  maxTimeoutMs: 60000,
+  maxInputBytes: 256 * 1024,
+  maxMessages: 64,
+  maxStopSequences: 4,
+} as const;
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '#form_sheld', '#movingDivs', '#movingDivsInner', '#top-settings-holder', '#top-bar', '#extensionsMenu', '.mes', '.mes_block', '.mes_text'] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_LIMITS = { elements: 40, bodyChildren: 40, classes: 16, attributeKeys: 16, parentChain: 10, windowGlobals: 64, lastDelays: 8, tokenLength: 64 } as const;
@@ -182,7 +198,33 @@ export interface CardStageFacadeHostFrameState {
   toastr: { total: number; info: number; success: number; warning: number; error: number; show: number };
 }
 
+/** Fixed counters only: request ids, prompts, messages, replies and host error text are never retained. */
+export interface CardStageFacadeGenerationDiagnostics {
+  granted: boolean;
+  grantsReceived: number;
+  grantsRejected: number;
+  revocations: number;
+  requests: number;
+  inFlight: number;
+  succeeded: number;
+  rejected: number;
+  invalidArguments: number;
+  limitRejected: number;
+  hostErrors: number;
+  cancelled: number;
+  timedOut: number;
+  budgetExceeded: number;
+  invalidResponses: number;
+  ignoredResponses: number;
+  maxPending: number;
+  maxRequestsPerGrant: number;
+  maxOutputChars: number | null;
+  timeoutMs: number | null;
+  requestBudgetRemaining: number;
+}
+
 export interface CardStageFacadeHostDiagnostics {
+  generation: CardStageFacadeGenerationDiagnostics;
   frameState: CardStageFacadeHostFrameState;
   apiCalls: {
     total: number;
@@ -1629,6 +1671,343 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     });
   }
 
+  // TavernHelper.generateRaw transport only. A grant is an explicit, nonce-checked parent capability;
+  // without one, calls keep the original TavernHelperUnavailableError path. The frame never sees
+  // provider keys, endpoints, token accounting or the real host request/response objects.
+  var GENERATION_GRANT_TYPE = ${JSON.stringify(CARD_STAGE_FACADE_GENERATION_GRANT_TYPE)};
+  var GENERATION_REQUEST_TYPE = ${JSON.stringify(CARD_STAGE_FACADE_GENERATION_REQUEST_TYPE)};
+  var GENERATION_RESPONSE_TYPE = ${JSON.stringify(CARD_STAGE_FACADE_GENERATION_RESPONSE_TYPE)};
+  var GENERATION_MAX_PENDING = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxPending};
+  var GENERATION_MAX_REQUESTS = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxRequestsPerGrant};
+  var GENERATION_DEFAULT_MAX_OUTPUT = ${CARD_STAGE_FACADE_GENERATION_LIMITS.defaultMaxOutputChars};
+  var GENERATION_MAX_OUTPUT = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxOutputChars};
+  var GENERATION_DEFAULT_TIMEOUT = ${CARD_STAGE_FACADE_GENERATION_LIMITS.defaultTimeoutMs};
+  var GENERATION_MIN_TIMEOUT = ${CARD_STAGE_FACADE_GENERATION_LIMITS.minTimeoutMs};
+  var GENERATION_MAX_TIMEOUT = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxTimeoutMs};
+  var GENERATION_MAX_INPUT_BYTES = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxInputBytes};
+  var GENERATION_MAX_MESSAGES = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxMessages};
+  var GENERATION_MAX_STOP = ${CARD_STAGE_FACADE_GENERATION_LIMITS.maxStopSequences};
+  var GENERATION_OPTION_KEYS = ['prompt', 'messages', 'temperature', 'top_p', 'max_tokens', 'stop'];
+  var GENERATION_MESSAGE_KEYS = ['role', 'content'];
+  var GENERATION_GRANT_KEYS = ['type', 'nonce', 'enabled', 'maxOutputChars', 'timeoutMs'];
+  var GENERATION_OK_KEYS = ['type', 'nonce', 'id', 'status', 'text'];
+  var GENERATION_FAILURE_KEYS = ['type', 'nonce', 'id', 'status', 'message'];
+  var generationGrant = null;
+  var generationPending = new Map();
+  var generationIssued = 0;
+  var generationIdCounter = 0;
+  var generationStats = {
+    grantsReceived: 0, grantsRejected: 0, revocations: 0, requests: 0, succeeded: 0, rejected: 0,
+    invalidArguments: 0, limitRejected: 0, hostErrors: 0, cancelled: 0, timedOut: 0, budgetExceeded: 0,
+    invalidResponses: 0, ignoredResponses: 0
+  };
+  function TavernHelperGenerationError(code, status) {
+    var messages = {
+      ITA_GENERATION_INVALID_ARGUMENTS: 'ITA generation invalid arguments',
+      ITA_GENERATION_LIMIT_EXCEEDED: 'ITA generation request limit exceeded',
+      ITA_GENERATION_FAILED: 'ITA generation failed',
+      ITA_GENERATION_BUDGET_EXCEEDED: 'ITA generation budget exceeded',
+      ITA_GENERATION_CANCELLED: 'ITA generation cancelled',
+      ITA_GENERATION_TIMEOUT: 'ITA generation timed out',
+      ITA_GENERATION_INVALID_RESPONSE: 'ITA generation invalid response'
+    };
+    var error = new Error(messages[code] || 'ITA generation failed');
+    try { Object.setPrototypeOf(error, TavernHelperGenerationError.prototype); } catch (ignored) {}
+    error.name = 'TavernHelperGenerationError';
+    error.code = code;
+    error.status = status;
+    return error;
+  }
+  TavernHelperGenerationError.prototype = Object.create(Error.prototype);
+  TavernHelperGenerationError.prototype.constructor = TavernHelperGenerationError;
+  function generationDiagnostics() {
+    var grant = generationGrant;
+    return {
+      granted: grant !== null,
+      grantsReceived: generationStats.grantsReceived,
+      grantsRejected: generationStats.grantsRejected,
+      revocations: generationStats.revocations,
+      requests: generationStats.requests,
+      inFlight: generationPending.size,
+      succeeded: generationStats.succeeded,
+      rejected: generationStats.rejected,
+      invalidArguments: generationStats.invalidArguments,
+      limitRejected: generationStats.limitRejected,
+      hostErrors: generationStats.hostErrors,
+      cancelled: generationStats.cancelled,
+      timedOut: generationStats.timedOut,
+      budgetExceeded: generationStats.budgetExceeded,
+      invalidResponses: generationStats.invalidResponses,
+      ignoredResponses: generationStats.ignoredResponses,
+      maxPending: GENERATION_MAX_PENDING,
+      maxRequestsPerGrant: GENERATION_MAX_REQUESTS,
+      maxOutputChars: grant === null ? null : grant.maxOutputChars,
+      timeoutMs: grant === null ? null : grant.timeoutMs,
+      requestBudgetRemaining: grant === null ? 0 : Math.max(0, GENERATION_MAX_REQUESTS - generationIssued)
+    };
+  }
+  function isPlainGenerationRecord(value) {
+    if (!isRecord(value)) return false;
+    try {
+      var proto = Object.getPrototypeOf(value);
+      return proto === Object.prototype || proto === null;
+    } catch (ignored) { return false; }
+  }
+  // Own data descriptors and symbols are inspected without invoking getters or proxy traps unguarded.
+  function hasOnlyGenerationDataKeys(value, allowed) {
+    if (!isPlainGenerationRecord(value)) return false;
+    try {
+      if (Object.getOwnPropertySymbols(value).length !== 0) return false;
+      var names = Object.getOwnPropertyNames(value);
+      for (var i = 0; i < names.length; i += 1) {
+        if (allowed.indexOf(names[i]) < 0) return false;
+        var descriptor = Object.getOwnPropertyDescriptor(value, names[i]);
+        if (!descriptor || !('value' in descriptor)) return false;
+      }
+      return true;
+    } catch (ignored) { return false; }
+  }
+  function readGenerationArray(value, maxLength) {
+    if (!Array.isArray(value) || value.length > maxLength) return null;
+    try {
+      if (Object.getOwnPropertySymbols(value).length !== 0) return null;
+      var names = Object.getOwnPropertyNames(value);
+      if (names.length !== value.length + 1) return null;
+      for (var i = 0; i < value.length; i += 1) {
+        var descriptor = Object.getOwnPropertyDescriptor(value, String(i));
+        if (!descriptor || !('value' in descriptor)) return null;
+      }
+    } catch (ignored) { return null; }
+    return value;
+  }
+  // Copies only primitive values into fresh plain objects. Unknown keys (including API keys or base URLs),
+  // accessors, wrong prototypes, symbols, holes and cyclic structures are rejected before any postMessage.
+  function readGenerationOptions(raw) {
+    if (!hasOnlyGenerationDataKeys(raw, GENERATION_OPTION_KEYS)) return null;
+    var payload = {};
+    var totalBytes = 0;
+    var hasPrompt = Object.prototype.hasOwnProperty.call(raw, 'prompt');
+    var hasMessages = Object.prototype.hasOwnProperty.call(raw, 'messages');
+    if (!hasPrompt && !hasMessages) return null;
+    if (hasPrompt && hasMessages) return null;
+    if (hasPrompt) {
+      if (typeof raw.prompt !== 'string') return null;
+      totalBytes += utf8ByteLength(raw.prompt);
+      payload.prompt = raw.prompt;
+    }
+    if (hasMessages) {
+      var rawMessages = readGenerationArray(raw.messages, GENERATION_MAX_MESSAGES);
+      if (rawMessages === null || rawMessages.length === 0) return null;
+      var messages = [];
+      for (var m = 0; m < rawMessages.length; m += 1) {
+        var item = rawMessages[m];
+        if (!hasOnlyGenerationDataKeys(item, GENERATION_MESSAGE_KEYS)) return null;
+        if (!Object.prototype.hasOwnProperty.call(item, 'role') || !Object.prototype.hasOwnProperty.call(item, 'content')) return null;
+        if (item.role !== 'user' && item.role !== 'assistant') return null;
+        if (typeof item.content !== 'string') return null;
+        totalBytes += utf8ByteLength(item.content);
+        messages.push({ role: item.role, content: item.content });
+      }
+      payload.messages = messages;
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, 'temperature')) {
+      var temperature = raw.temperature;
+      if (typeof temperature !== 'number' || !isFinite(temperature) || temperature < 0 || temperature > 2) return null;
+      payload.temperature = temperature;
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, 'top_p')) {
+      var topP = raw.top_p;
+      if (typeof topP !== 'number' || !isFinite(topP) || topP < 0 || topP > 1) return null;
+      payload.top_p = topP;
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, 'max_tokens')) {
+      var maxTokens = raw.max_tokens;
+      if (!isSafeInteger(maxTokens) || maxTokens < 1 || maxTokens > 100000) return null;
+      payload.max_tokens = maxTokens;
+    }
+    if (Object.prototype.hasOwnProperty.call(raw, 'stop')) {
+      var stop = raw.stop;
+      if (typeof stop === 'string') {
+        totalBytes += utf8ByteLength(stop);
+        payload.stop = stop;
+      } else {
+        var rawStop = readGenerationArray(stop, GENERATION_MAX_STOP);
+        if (rawStop === null) return null;
+        var stops = [];
+        for (var s = 0; s < rawStop.length; s += 1) {
+          if (typeof rawStop[s] !== 'string') return null;
+          totalBytes += utf8ByteLength(rawStop[s]);
+          stops.push(rawStop[s]);
+        }
+        payload.stop = stops;
+      }
+    }
+    if (totalBytes > GENERATION_MAX_INPUT_BYTES) return null;
+    return { payload: payload };
+  }
+  function nextGenerationId() {
+    var randomPart = '';
+    try {
+      var nativeCrypto = nativeWindow.crypto;
+      if (nativeCrypto && typeof nativeCrypto.getRandomValues === 'function') {
+        var bytes = new Uint8Array(12);
+        nativeCrypto.getRandomValues(bytes);
+        for (var i = 0; i < bytes.length; i += 1) randomPart += (bytes[i] < 16 ? '0' : '') + bytes[i].toString(16);
+      }
+    } catch (ignored) { randomPart = ''; }
+    if (!randomPart) randomPart = Math.floor(Math.random() * 0xffffffff).toString(16) + Math.floor(Math.random() * 0xffffffff).toString(16);
+    generationIdCounter += 1;
+    return 'g' + generationIdCounter.toString(36) + '-' + randomPart;
+  }
+  function clearGenerationTimer(entry) {
+    if (entry.timer === null) return;
+    var timer = entry.timer;
+    entry.timer = null;
+    try { if (nativeTimers.clearTimeout) nativeTimers.clearTimeout(timer); } catch (ignored) {}
+  }
+  function takeGenerationEntry(id) {
+    var entry = generationPending.get(id);
+    if (!entry) return null;
+    generationPending.delete(id);
+    clearGenerationTimer(entry);
+    return entry;
+  }
+  function failGenerationEntry(entry, counter, code, status) {
+    generationStats[counter] += 1;
+    generationStats.rejected += 1;
+    recordHostApiCompletion('TavernHelper.generateRaw', 'rejected', 0);
+    entry.reject(TavernHelperGenerationError(code, status));
+  }
+  function rejectInvalidGenerationResponse(entry) {
+    if (!entry) { generationStats.ignoredResponses += 1; return; }
+    generationStats.invalidResponses += 1;
+    generationStats.rejected += 1;
+    recordHostApiCompletion('TavernHelper.generateRaw', 'rejected', 0);
+    entry.reject(TavernHelperGenerationError('ITA_GENERATION_INVALID_RESPONSE', 'error'));
+  }
+  function cancelGenerationPending() {
+    var entries = [];
+    generationPending.forEach(function (entry) { entries.push(entry); });
+    generationPending.clear();
+    for (var i = 0; i < entries.length; i += 1) {
+      clearGenerationTimer(entries[i]);
+      failGenerationEntry(entries[i], 'cancelled', 'ITA_GENERATION_CANCELLED', 'cancelled');
+    }
+  }
+  function acceptGenerationGrant(data) {
+    try {
+      if (!isRecord(data) || data.type !== GENERATION_GRANT_TYPE) return false;
+      if (data.nonce !== expectedNonce) return false;
+      if (!hasOnlyGenerationDataKeys(data, GENERATION_GRANT_KEYS)) { generationStats.grantsRejected += 1; return true; }
+      var enabled = data.enabled;
+      if (typeof enabled !== 'boolean') { generationStats.grantsRejected += 1; return true; }
+      if (!enabled) {
+        if (generationGrant !== null) { generationGrant = null; cancelGenerationPending(); }
+        generationIssued = 0;
+        generationStats.revocations += 1;
+        return true;
+      }
+      var maxOutputChars = GENERATION_DEFAULT_MAX_OUTPUT;
+      if (Object.prototype.hasOwnProperty.call(data, 'maxOutputChars')) {
+        maxOutputChars = data.maxOutputChars;
+        if (!isSafeInteger(maxOutputChars) || maxOutputChars < 1 || maxOutputChars > GENERATION_MAX_OUTPUT) { generationStats.grantsRejected += 1; return true; }
+      }
+      var timeoutMs = GENERATION_DEFAULT_TIMEOUT;
+      if (Object.prototype.hasOwnProperty.call(data, 'timeoutMs')) {
+        timeoutMs = data.timeoutMs;
+        if (!isSafeInteger(timeoutMs) || timeoutMs < GENERATION_MIN_TIMEOUT || timeoutMs > GENERATION_MAX_TIMEOUT) { generationStats.grantsRejected += 1; return true; }
+      }
+      if (generationGrant !== null) { generationGrant = null; cancelGenerationPending(); }
+      generationGrant = { maxOutputChars: maxOutputChars, timeoutMs: timeoutMs };
+      generationIssued = 0;
+      generationStats.grantsReceived += 1;
+      return true;
+    } catch (ignored) { generationStats.grantsRejected += 1; return true; }
+  }
+  function acceptGenerationResponse(data) {
+    if (!isRecord(data) || data.type !== GENERATION_RESPONSE_TYPE) return false;
+    var id = null;
+    try {
+      if (data.nonce !== expectedNonce) { generationStats.ignoredResponses += 1; return true; }
+      if (typeof data.id !== 'string' || data.id.length > 96) { generationStats.ignoredResponses += 1; return true; }
+      id = data.id;
+      if (!generationPending.has(id)) { generationStats.ignoredResponses += 1; return true; }
+      var status = data.status;
+      if (status === 'ok') {
+        if (!hasOnlyGenerationDataKeys(data, GENERATION_OK_KEYS)) { rejectInvalidGenerationResponse(takeGenerationEntry(id)); return true; }
+        var names = Object.getOwnPropertyNames(data);
+        if (names.length !== GENERATION_OK_KEYS.length || !Object.prototype.hasOwnProperty.call(data, 'text')) { rejectInvalidGenerationResponse(takeGenerationEntry(id)); return true; }
+        var text = data.text;
+        var entry = takeGenerationEntry(id);
+        if (entry === null) { generationStats.ignoredResponses += 1; return true; }
+        if (typeof text !== 'string' || text.length > entry.maxOutputChars) { rejectInvalidGenerationResponse(entry); return true; }
+        generationStats.succeeded += 1;
+        recordHostApiCompletion('TavernHelper.generateRaw', 'succeeded', 0);
+        entry.resolve(text);
+        return true;
+      }
+      if (status === 'error' || status === 'cancelled' || status === 'timeout' || status === 'budget_exceeded') {
+        if (!hasOnlyGenerationDataKeys(data, GENERATION_FAILURE_KEYS)) { rejectInvalidGenerationResponse(takeGenerationEntry(id)); return true; }
+        var failureNames = Object.getOwnPropertyNames(data);
+        if (failureNames.length > 5) { rejectInvalidGenerationResponse(takeGenerationEntry(id)); return true; }
+        if (failureNames.length === 5) {
+          if (!Object.prototype.hasOwnProperty.call(data, 'message') || typeof data.message !== 'string' || data.message.length > 512) { rejectInvalidGenerationResponse(takeGenerationEntry(id)); return true; }
+        }
+        var failed = takeGenerationEntry(id);
+        if (failed === null) { generationStats.ignoredResponses += 1; return true; }
+        if (status === 'error') failGenerationEntry(failed, 'hostErrors', 'ITA_GENERATION_FAILED', 'error');
+        else if (status === 'cancelled') failGenerationEntry(failed, 'cancelled', 'ITA_GENERATION_CANCELLED', 'cancelled');
+        else if (status === 'timeout') failGenerationEntry(failed, 'timedOut', 'ITA_GENERATION_TIMEOUT', 'timeout');
+        else failGenerationEntry(failed, 'budgetExceeded', 'ITA_GENERATION_BUDGET_EXCEEDED', 'budget_exceeded');
+        return true;
+      }
+      rejectInvalidGenerationResponse(takeGenerationEntry(id));
+      return true;
+    } catch (ignored) {
+      // A malformed pending entry is settled as invalid; unknown ids and mismatched nonces stay ignored.
+      if (id !== null && generationPending.has(id)) rejectInvalidGenerationResponse(takeGenerationEntry(id));
+      return true;
+    }
+  }
+  function createGenerationRawApi() {
+    return function () {
+      var args = arguments;
+      var apiName = 'TavernHelper.generateRaw';
+      function rejectLocal(code, status, counter) {
+        generationStats[counter] += 1;
+        recordHostApiCall(apiName, 'rejected', args);
+        return NativePromise.reject(TavernHelperGenerationError(code, status));
+      }
+      if (generationGrant === null) return createUnavailableApi(apiName).apply(null, args);
+      if (args.length !== 1) return rejectLocal('ITA_GENERATION_INVALID_ARGUMENTS', 'error', 'invalidArguments');
+      var checked = readGenerationOptions(args[0]);
+      if (checked === null) return rejectLocal('ITA_GENERATION_INVALID_ARGUMENTS', 'error', 'invalidArguments');
+      if (generationPending.size >= GENERATION_MAX_PENDING || generationIssued >= GENERATION_MAX_REQUESTS) {
+        return rejectLocal('ITA_GENERATION_LIMIT_EXCEEDED', 'error', 'limitRejected');
+      }
+      if (!nativePost || !nativeTimers.setTimeout || !nativeTimers.clearTimeout) return rejectLocal('ITA_GENERATION_FAILED', 'error', 'hostErrors');
+      var grant = generationGrant;
+      var id = nextGenerationId();
+      return new NativePromise(function (resolve, reject) {
+        var entry = { resolve: resolve, reject: reject, timer: null, maxOutputChars: grant.maxOutputChars };
+        generationPending.set(id, entry);
+        generationIssued += 1;
+        generationStats.requests += 1;
+        recordHostApiCall(apiName, 'pending', args);
+        entry.timer = nativeTimers.setTimeout(function () {
+          var current = takeGenerationEntry(id);
+          if (current !== entry) return;
+          failGenerationEntry(current, 'timedOut', 'ITA_GENERATION_TIMEOUT', 'timeout');
+        }, grant.timeoutMs);
+        try {
+          nativePost({ type: GENERATION_REQUEST_TYPE, nonce: expectedNonce, id: id, payload: checked.payload }, '*');
+        } catch (error) {
+          var current = takeGenerationEntry(id);
+          if (current === entry) failGenerationEntry(current, 'hostErrors', 'ITA_GENERATION_FAILED', 'error');
+        }
+      });
+    };
+  }
   function createHostTavernHelper(bus, constants) {
     var target = {};
     target.eventSource = bus;
@@ -1641,6 +2020,13 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     target.tavern_events = constants;
     var known = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getCharLorebooks', 'getCurrentCharPrimaryLorebook', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration'];
     for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('TavernHelper.' + known[i]);
+    // Only TavernHelper.generateRaw gains a grant-gated transport; bare generateRaw and SillyTavern raw helpers stay unavailable.
+    var generationRawUnavailable = target.generateRaw;
+    var generationRawRpc = createGenerationRawApi();
+    target.generateRaw = function () {
+      if (generationGrant !== null) return generationRawRpc.apply(null, arguments);
+      return generationRawUnavailable.apply(null, arguments);
+    };
     target.getLastMessageId = createReadApi('TavernHelper.getLastMessageId', false);
     target.getChatMessages = createReadApi('TavernHelper.getChatMessages', true);
     target.getLorebooks = createLorebookNamesApi('TavernHelper.getLorebooks');
@@ -1975,6 +2361,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var unknownConstants = [];
     hostUnknownEventConstants.forEach(function (entry) { unknownConstants.push({ name: entry.name, count: entry.count }); });
     return {
+      generation: generationDiagnostics(),
       frameState: {
         persisted: false,
         saveSettingsCalls: frameStateTotals.saveSettingsCalls,
@@ -2978,6 +3365,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
 
   nativeWindow.addEventListener('message', function (event) {
     if (event.source !== nativeParent) return;
+    if (acceptGenerationGrant(event.data)) return;
+    if (acceptGenerationResponse(event.data)) return;
     if (acceptTelemetryRequest(event.data)) return;
     if (acceptHostChatUpdate(event.data)) return;
     if (acceptHostLifecycleEvent(event.data)) return;
