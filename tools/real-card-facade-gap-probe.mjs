@@ -4,9 +4,11 @@
  *
  * The local card is imported into a throwaway backend data directory and read in place only.
  * Its lease-gated runtime bundle is passed in memory to a fresh sandboxed srcdoc iframe mounted on
- * a minimal localhost host page. No stubs are installed. Nothing is written to the repository or
- * card; stdout contains only counts, booleans, timings and redacted error shapes (never script
- * source, script names, bundle text, snapshot text or raw error messages).
+ * a minimal localhost host page. The frame receives only the diagnostic in-frame event bus and
+ * unavailable helper stubs; no real TavernHelper, SillyTavern or backend capability is connected.
+ * Nothing is written to the repository or card; stdout contains only counts, booleans, timings,
+ * allowlisted API/event identifiers, argument type names and redacted error shapes (never argument
+ * values, event payloads, script source, script names, bundle text, snapshot text or raw errors).
  *
  * Run: node tools/real-card-facade-gap-probe.mjs
  */
@@ -88,6 +90,7 @@ function sanitizeError(rawName, rawMessage) {
   if ((match = /^Cannot destructure property '([^']+)' of '?[^']*'? as it is (undefined|null)/.exec(message))) return { name, message: "Cannot destructure property '" + (IDENT_RE.test(match[1]) ? match[1] : '<identifier>') + "' as it is " + match[2] };
   if ((match = /^([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,5}) is not a (function|constructor)$/.exec(message))) return { name, message: match[1] + ' is not a ' + match[2] };
   if ((match = /^([A-Za-z_$][A-Za-z0-9_$]*(?:\.[A-Za-z_$][A-Za-z0-9_$]*){0,5}) is not iterable$/.exec(message))) return { name, message: match[1] + ' is not iterable' };
+  if (name === 'TavernHelperUnavailableError' && /^ITA host API unavailable(?:: [A-Za-z_$][A-Za-z0-9_$.]{0,127})?$/.test(message)) return { name, message };
   if (message === 'Cannot convert undefined or null to object' || message === 'Assignment to constant variable.') return { name, message };
   if (name === 'SecurityError' || name === 'DOMException') return { name, message: '<redacted:security:length=' + message.length + ';digest=' + sha256(message).slice(0, 8) + '>' };
   let kind = 'other';
@@ -100,8 +103,12 @@ function sanitizeError(rawName, rawMessage) {
   return { name, message: '<redacted:' + kind + ':' + message.length + ':' + sha256(message).slice(0, 8) + '>' };
 }
 
-const TELEMETRY_ERROR_CODES = new Set(['error', 'type-error', 'reference-error', 'reference-missing', 'not-callable', 'not-iterable', 'null-property-read', 'null-property-write', 'null-destructure', 'syntax-error', 'security-error', 'dom-exception', 'range-error', 'uri-error', 'eval-error', 'aggregate-error', 'quota-exceeded', 'non-error', 'non-error-rejection', 'resource-error']);
-const TELEMETRY_ERROR_NAMES = new Set(['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'URIError', 'EvalError', 'AggregateError', 'DOMException', 'SecurityError', 'QuotaExceededError', 'NotAllowedError', 'InvalidStateError', 'DataCloneError', 'AbortError', 'NonError']);
+const TELEMETRY_ERROR_CODES = new Set(['error', 'type-error', 'reference-error', 'reference-missing', 'not-callable', 'not-iterable', 'null-property-read', 'null-property-write', 'null-destructure', 'syntax-error', 'security-error', 'dom-exception', 'range-error', 'uri-error', 'eval-error', 'aggregate-error', 'quota-exceeded', 'host-api-unavailable', 'non-error', 'non-error-rejection', 'resource-error']);
+const TELEMETRY_ERROR_NAMES = new Set(['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError', 'URIError', 'EvalError', 'AggregateError', 'DOMException', 'SecurityError', 'QuotaExceededError', 'NotAllowedError', 'InvalidStateError', 'DataCloneError', 'AbortError', 'NonError', 'TavernHelperUnavailableError']);
+const HOST_LIMITS = { apiNames: 96, eventNames: 128, signatures: 8, argTypes: 16, unknownConstants: 32, retainedSamples: 8 };
+const HOST_ARG_TYPES = new Set(['undefined', 'null', 'boolean', 'number', 'string', 'function', 'object', 'array', 'bigint', 'symbol', 'unknown']);
+const HOST_API_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}(?:\.[A-Za-z_$][A-Za-z0-9_$]{0,63}){0,4}$/;
+const HOST_EVENT_NAME_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
 const TELEMETRY_GLOBALS = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getLorebookEntries', 'toastr', 'Mvu'];
 const integerInRange = (value, minimum, maximum) => typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum ? value : null;
 const telemetryCount = (value) => integerInRange(value, 0, 1000000000);
@@ -124,6 +131,7 @@ function sanitizeTelemetry(raw, nonce) {
       const parts = item.symbol.split('.');
       if (parts.length >= 1 && parts.length <= 5 && parts.every((part) => IDENT_RE.test(part))) entry.symbol = item.symbol;
     }
+    if (code === 'host-api-unavailable' && name === 'TavernHelperUnavailableError' && typeof item.api === 'string' && HOST_API_NAME_RE.test(item.api)) entry.api = item.api;
     if (item.value === 'undefined' || item.value === 'null') entry.value = item.value;
     entry.line = telemetryCount(item.line);
     entry.column = telemetryCount(item.column);
@@ -157,6 +165,58 @@ function sanitizeTelemetry(raw, nonce) {
     },
     globals,
     jquery: { active: telemetryFlag(j.active), version: typeof j.version === 'string' && /^\d+\.\d+\.\d+$/.test(j.version) ? j.version : null, ready: telemetryFlag(j.ready) },
+    hostFacade: sanitizeHostFacade(raw.hostFacade),
+  };
+}
+
+/** Frame diagnostics are untrusted input: whitelist names/types and enforce fixed cardinality caps. */
+function sanitizeHostFacade(raw) {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
+  const a = raw.apiCalls && typeof raw.apiCalls === 'object' && !Array.isArray(raw.apiCalls) ? raw.apiCalls : {};
+  const calls = [];
+  for (const item of (Array.isArray(a.calls) ? a.calls : []).slice(0, HOST_LIMITS.apiNames)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.name !== 'string' || !HOST_API_NAME_RE.test(item.name)) continue;
+    const count = telemetryCount(item.count); const rejected = telemetryCount(item.rejected); const threw = telemetryCount(item.threw); const omittedSignatures = telemetryCount(item.omittedSignatures);
+    if (count === null || rejected === null || threw === null || omittedSignatures === null || rejected + threw > count) continue;
+    const signatures = [];
+    for (const sig of (Array.isArray(item.signatures) ? item.signatures : []).slice(0, HOST_LIMITS.signatures)) {
+      if (!sig || typeof sig !== 'object' || Array.isArray(sig)) continue;
+      const argCount = integerInRange(sig.argCount, 0, 65535);
+      if (argCount === null || !Array.isArray(sig.types) || sig.types.length > HOST_LIMITS.argTypes || sig.types.length > argCount) continue;
+      const types = [];
+      let valid = true;
+      for (const type of sig.types) { if (typeof type !== 'string' || !HOST_ARG_TYPES.has(type)) { valid = false; break; } types.push(type); }
+      if (!valid) continue;
+      const sigCount = telemetryCount(sig.count);
+      if (sigCount === null) continue;
+      signatures.push({ argCount, types, count: sigCount });
+    }
+    calls.push({ name: item.name, count, rejected, threw, signatures, omittedSignatures });
+  }
+  const e = raw.events && typeof raw.events === 'object' && !Array.isArray(raw.events) ? raw.events : {};
+  const names = [];
+  for (const item of (Array.isArray(e.names) ? e.names : []).slice(0, HOST_LIMITS.eventNames)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.name !== 'string' || !HOST_EVENT_NAME_RE.test(item.name)) continue;
+    const on = telemetryCount(item.on); const once = telemetryCount(item.once); const emit = telemetryCount(item.emit); const removed = telemetryCount(item.removed); const active = telemetryCount(item.active);
+    if ([on, once, emit, removed, active].includes(null)) continue;
+    names.push({ name: item.name, on, once, emit, removed, active });
+  }
+  const unknownConstants = [];
+  for (const item of (Array.isArray(e.unknownConstants) ? e.unknownConstants : []).slice(0, HOST_LIMITS.unknownConstants)) {
+    if (!item || typeof item !== 'object' || Array.isArray(item) || typeof item.name !== 'string' || !/^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(item.name)) continue;
+    const count = telemetryCount(item.count);
+    if (count !== null) unknownConstants.push({ name: item.name, count });
+  }
+  const countOrZero = (value) => telemetryCount(value) ?? 0;
+  return {
+    apiCalls: {
+      total: countOrZero(a.total), rejected: countOrZero(a.rejected), threw: countOrZero(a.threw), calls,
+      droppedNames: countOrZero(a.droppedNames), droppedCalls: countOrZero(a.droppedCalls),
+    },
+    events: {
+      registrations: countOrZero(e.registrations), emits: countOrZero(e.emits), removals: countOrZero(e.removals), activeListeners: countOrZero(e.activeListeners), names,
+      droppedNames: countOrZero(e.droppedNames), droppedCalls: countOrZero(e.droppedCalls), unknownConstants, droppedUnknownConstants: countOrZero(e.droppedUnknownConstants),
+    },
   };
 }
 
@@ -287,8 +347,8 @@ const report = {
   artifactKind: 'local-only opaque Card Stage window facade diagnostic',
   startedAt: new Date().toISOString(),
   finishedAt: null,
-  environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text or raw errors persisted' },
-  config: { stubs: [], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS },
+  environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
+  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
@@ -410,7 +470,7 @@ async function main() {
   await page.evaluate(() => { localStorage.setItem('__cardStageFacadeHostLocal', 'host-original'); sessionStorage.setItem('__cardStageFacadeHostSession', 'host-session-original'); window.__cardStageHostProbeCanary = 'host-canary-original'; });
   await page.evaluate(installHost, { fnKey: HOST_FN, stateKey: HOST_STATE });
 
-  console.log('running one facade pass (no stubs) inside opaque sandboxed frame with host timeout');
+  console.log('running one diagnostic host-facade pass inside opaque sandboxed frame with host timeout');
   const started = Date.now();
   let hostUnresponsive = false;
   const rawResult = await withTimeout(
@@ -424,6 +484,7 @@ async function main() {
   let probes = null;
   let facadeStats = null;
   let vendorStats = null;
+  let ackHostFacade = null;
   let ackShapeValid = false;
   if (rawResult.ack && typeof rawResult.ack === 'object') {
     const ack = rawResult.ack;
@@ -451,9 +512,12 @@ async function main() {
     const v = ack.vendor && typeof ack.vendor === 'object' && ack.vendor.jquery && typeof ack.vendor.jquery === 'object' ? ack.vendor.jquery : {};
     const version = (value) => typeof value === 'string' && /^\d+\.\d+\.\d+$/.test(value) ? value : null;
     vendorStats = { requestedVersion: version(v.requestedVersion), loadedVersion: version(v.loadedVersion), loaded: v.loaded === true };
+    ackHostFacade = sanitizeHostFacade(ack.hostFacade);
   }
-  const telemetrySnapshots = (Array.isArray(rawResult.telemetry) ? rawResult.telemetry : []).slice(0, 8).map((entry) => sanitizeTelemetry(entry, nonce)).filter(Boolean);
+  const telemetrySnapshots = (Array.isArray(rawResult.telemetry) ? rawResult.telemetry : []).slice(0, HOST_LIMITS.retainedSamples).map((entry) => sanitizeTelemetry(entry, nonce)).filter(Boolean);
   const telemetryReport = { messagesReceived: telemetryCount(rawResult.telemetryMessages) ?? 0, snapshots: telemetrySnapshots };
+  const latestTelemetry = telemetrySnapshots.at(-1);
+  const hostFacade = latestTelemetry?.hostFacade || ackHostFacade;
   const host = await withTimeout(page.evaluate(({ stateKey, hostFn }) => ({
     canary: window.__cardStageHostProbeCanary,
     hostLocal: localStorage.getItem('__cardStageFacadeHostLocal'), hostLocalKeys: localStorage.length,
@@ -463,11 +527,11 @@ async function main() {
     statePresent: window[stateKey] !== undefined,
   }), { stateKey: HOST_STATE, hostFn: HOST_FN }), 4000, () => ({ unavailable: true })).catch(() => ({ unavailable: true }));
   report.scenario = {
-    id: 'facade-no-stubs-single-run', instrumented: false, stubbedGlobals: [], hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive,
+    id: 'facade-host-diagnostic-single-run', instrumented: true, stubbedGlobals: ['TavernHelper', 'SillyTavern', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'bare helper stubs'], hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, state: typeof rawResult.state === 'string' ? rawResult.state : 'unknown', hostUnresponsive,
     ackLatencyMs: telemetryCount(rawResult.ackLatencyMs),
     elapsedMs: Math.max(0, Math.min(1000000000, Math.round(Number(rawResult.elapsedMs) || wallMs))), wallMs: Math.max(0, Math.min(1000000000, wallMs)),
     handshake: { events: (Array.isArray(rawResult.events) ? rawResult.events : []).filter((type) => typeof type === 'string' && /^itavern-stage-[a-z-]+$/.test(type)).slice(0, 64), sent: (Array.isArray(rawResult.sent) ? rawResult.sent : []).filter((type) => type === 'snapshot' || type === 'facade-execution'), ackSeen: !!rawResult.ack, ackShapeValid },
-    ackCounts, errors, probes, facadeStats, vendorStats, telemetry: telemetryReport,
+    ackCounts, errors, probes, facadeStats, vendorStats, hostFacadeAtAck: ackHostFacade, hostFacade, telemetry: telemetryReport,
     hostEvidence: {
       canaryUnchanged: host.canary === 'host-canary-original', hostLocalUnchanged: host.hostLocal === 'host-original' && host.hostLocalKeys === 1,
       hostSessionUnchanged: host.hostSession === 'host-session-original' && host.hostSessionKeys === 1, bodyChildren: typeof host.bodyChildren === 'number' ? host.bodyChildren : null,
@@ -476,17 +540,25 @@ async function main() {
   };
   report.gates.externalRequestsBlocked = externalHosts.length;
   report.gates.dialogsDismissed = dialogs.length;
-  console.log('  facade-no-stubs-single-run: state=' + report.scenario.state + ' | jquery=' + (vendorStats && vendorStats.loaded ? vendorStats.loadedVersion : 'not-loaded') + ' | ack=' + (ackCounts ? ackCounts.executed + '/' + ackCounts.received + ' executed, ' + ackCounts.failed + ' failed' : 'none') + ' | elapsed=' + report.scenario.elapsedMs + 'ms');
+  report.gates.hostFacadeDiagnosticsValid = hostFacade !== null;
+  console.log('  facade-host-diagnostic-single-run: state=' + report.scenario.state + ' | jquery=' + (vendorStats && vendorStats.loaded ? vendorStats.loadedVersion : 'not-loaded') + ' | ack=' + (ackCounts ? ackCounts.executed + '/' + ackCounts.received + ' executed, ' + ackCounts.failed + ' failed' : 'none') + ' | elapsed=' + report.scenario.elapsedMs + 'ms');
   for (const error of errors) console.log('  error[' + error.index + '] ' + error.name + ': ' + error.message + (error.line !== null ? ' @' + error.line + ':' + error.column : ''));
   console.log('  telemetry: messages=' + telemetryReport.messagesReceived + ' valid=' + telemetrySnapshots.length + ' observeMs=' + OBSERVE_MS + ' ackLatencyMs=' + report.scenario.ackLatencyMs);
   for (const sample of telemetrySnapshots) {
     console.log('    sample#' + sample.sequence + (sample.final ? ' final' : '') + ' @' + sample.elapsedMs + 'ms (sinceFinish=' + sample.sinceFinishMs + 'ms): windowErrors=' + sample.errors.windowErrors + ' rejections=' + sample.errors.unhandledRejections + ' errorEntries=' + sample.errors.entries.length + ' | timers scheduled=' + sample.timers.scheduled + ' fired=' + sample.timers.fired + ' cleared=' + sample.timers.cleared + ' pending=' + sample.timers.pending + ' intervals=' + sample.timers.intervalsScheduled + '/' + sample.timers.intervalTicks + ' maxDelay=' + sample.timers.maxDelayMs + ' delays>=1s=' + sample.timers.delaysAtLeast1s + ' >=5s=' + sample.timers.delaysAtLeast5s + ' capped=' + sample.timers.trackingCapped + ' | dom elements=' + sample.dom.elementCount + ' delta=' + sample.dom.elementDelta + ' text=' + sample.dom.textLength + ' delta=' + sample.dom.textDelta + ' sinceComplete=' + sample.dom.sinceCompleteElementDelta + '/' + sample.dom.sinceCompleteTextDelta + ' mutations=' + sample.dom.mutations + ' added=' + sample.dom.addedElements + ' removed=' + sample.dom.removedElements + ' | jquery=' + sample.jquery.active + ' ready=' + sample.jquery.ready);
   }
-  const latestTelemetry = telemetrySnapshots.at(-1);
   if (latestTelemetry) {
-    for (const entry of latestTelemetry.errors.entries) console.log('    async[' + entry.kind + '] ' + entry.code + ' ' + entry.name + (entry.symbol ? ' ' + entry.symbol : '') + (entry.value ? ' (' + entry.value + ')' : '') + (entry.line !== null ? ' @' + entry.line + ':' + entry.column : '') + ' x' + entry.count);
-    console.log('    globals present: ' + Object.entries(latestTelemetry.globals).filter(([, value]) => value === true).map(([name]) => name).join(', ') + ' | TavernHelper=' + latestTelemetry.globals.TavernHelper + ' | unrecordedErrorOccurrences=' + latestTelemetry.errors.unrecorded);
+    for (const entry of latestTelemetry.errors.entries) console.log('    async[' + entry.kind + '] ' + entry.code + ' ' + entry.name + (entry.symbol ? ' ' + entry.symbol : '') + (entry.api ? ' api=' + entry.api : '') + (entry.value ? ' (' + entry.value + ')' : '') + (entry.line !== null ? ' @' + entry.line + ':' + entry.column : '') + ' x' + entry.count);
+    console.log('    native globals present: ' + Object.entries(latestTelemetry.globals).filter(([, value]) => value === true).map(([name]) => name).join(', ') + ' | TavernHelper=' + latestTelemetry.globals.TavernHelper + ' | unrecordedErrorOccurrences=' + latestTelemetry.errors.unrecorded);
   }
+  if (hostFacade) {
+    const api = hostFacade.apiCalls; const events = hostFacade.events;
+    console.log('    hostFacade apiCalls: total=' + api.total + ' rejected=' + api.rejected + ' threw=' + api.threw + ' names=' + api.calls.length + ' droppedNames=' + api.droppedNames + ' droppedCalls=' + api.droppedCalls);
+    for (const call of api.calls) console.log('      api ' + call.name + ' x' + call.count + ' rejected=' + call.rejected + ' threw=' + call.threw + ' omittedSignatures=' + call.omittedSignatures + (call.signatures.length ? ' | ' + call.signatures.map((sig) => sig.argCount + ':[' + sig.types.join(',') + '] x' + sig.count).join(' ; ') : ''));
+    console.log('    hostFacade events: registrations=' + events.registrations + ' emits=' + events.emits + ' removals=' + events.removals + ' activeListeners=' + events.activeListeners + ' names=' + events.names.length + ' droppedNames=' + events.droppedNames + ' droppedCalls=' + events.droppedCalls + ' droppedUnknownConstants=' + events.droppedUnknownConstants);
+    for (const event of events.names) console.log('      event ' + event.name + ' on=' + event.on + ' once=' + event.once + ' emit=' + event.emit + ' removed=' + event.removed + ' active=' + event.active);
+    for (const entry of events.unknownConstants) console.log('      missing event constant ' + entry.name + ' x' + entry.count);
+  } else console.log('    hostFacade unavailable or malformed in telemetry');
 }
 
 const startedAt = Date.now();
@@ -513,4 +585,4 @@ catch (error) {
 }
 console.log('\n=== facade real-card diagnostic summary (aggregates only) ===');
 console.log(JSON.stringify(report, null, 2));
-if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true) process.exitCode = 1;
+if (report.gates.fatal || report.scenario?.state !== 'complete' || report.gates.bundleFetchedWithLeaseHeader !== true || report.scenario?.hostEvidence?.canaryUnchanged !== true || report.gates.hostFacadeDiagnosticsValid !== true) process.exitCode = 1;

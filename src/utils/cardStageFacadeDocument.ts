@@ -54,6 +54,53 @@ export interface CardStageFacadeVendorStats {
   };
 }
 
+/** Fixed-shape, bounded diagnostic counters. Argument values, listener payloads and script text are never kept. */
+export interface CardStageFacadeHostApiSignature {
+  argCount: number;
+  types: string[];
+  count: number;
+}
+
+export interface CardStageFacadeHostApiCall {
+  name: string;
+  count: number;
+  rejected: number;
+  threw: number;
+  signatures: CardStageFacadeHostApiSignature[];
+  omittedSignatures: number;
+}
+
+export interface CardStageFacadeHostEventName {
+  name: string;
+  on: number;
+  once: number;
+  emit: number;
+  removed: number;
+  active: number;
+}
+
+export interface CardStageFacadeHostDiagnostics {
+  apiCalls: {
+    total: number;
+    rejected: number;
+    threw: number;
+    calls: CardStageFacadeHostApiCall[];
+    droppedNames: number;
+    droppedCalls: number;
+  };
+  events: {
+    registrations: number;
+    emits: number;
+    removals: number;
+    activeListeners: number;
+    names: CardStageFacadeHostEventName[];
+    droppedNames: number;
+    droppedCalls: number;
+    unknownConstants: { name: string; count: number }[];
+    droppedUnknownConstants: number;
+  };
+}
+
 export interface CardStageFacadeResultAck {
   type: typeof CARD_STAGE_FACADE_ACK_TYPE;
   protocolVersion: typeof CARD_STAGE_FACADE_PROTOCOL_VERSION;
@@ -65,19 +112,21 @@ export interface CardStageFacadeResultAck {
   probes: CardStageExecutionFrameProbes;
   facade: CardStageFacadeMemoryStats;
   vendor: CardStageFacadeVendorStats;
+  hostFacade: CardStageFacadeHostDiagnostics;
 }
 
 export type CardStageFacadeTelemetryErrorCode =
   | 'error' | 'type-error' | 'reference-error' | 'reference-missing' | 'not-callable' | 'not-iterable'
   | 'null-property-read' | 'null-property-write' | 'null-destructure' | 'syntax-error' | 'security-error'
   | 'dom-exception' | 'range-error' | 'uri-error' | 'eval-error' | 'aggregate-error' | 'quota-exceeded'
-  | 'non-error' | 'non-error-rejection' | 'resource-error';
+  | 'host-api-unavailable' | 'non-error' | 'non-error-rejection' | 'resource-error';
 
 export interface CardStageFacadeTelemetryErrorEntry {
   kind: 'error' | 'unhandledrejection';
   code: CardStageFacadeTelemetryErrorCode;
   name: string;
   symbol?: string;
+  api?: string;
   value?: 'undefined' | 'null';
   line: number | null;
   column: number | null;
@@ -136,6 +185,7 @@ export interface CardStageFacadeTelemetry {
   dom: CardStageFacadeTelemetryDom;
   globals: Record<string, boolean>;
   jquery: { active: boolean; version: string | null; ready: boolean };
+  hostFacade: CardStageFacadeHostDiagnostics;
 }
 
 function assertNonce(nonce: string): void {
@@ -336,8 +386,9 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     });
   }
 
-  function createFacadeWindow(realWindow, realDocument, local, session, idb) {
-    var target = {};
+  function createFacadeWindow(realWindow, realDocument, local, session, idb, provisions) {
+    // Native target keeps descriptor/ownKeys invariants valid for non-configurable window properties.
+    var target = realWindow;
     var bound = new Map();
     var selfProps = Object.create(null);
     selfProps.window = true;
@@ -346,9 +397,12 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     selfProps.parent = true;
     selfProps.top = true;
     selfProps.frames = true;
+    function hasProvision(property) {
+      return typeof property === 'string' && Object.prototype.hasOwnProperty.call(provisions, property);
+    }
     function shadowed(property) {
       return typeof property === 'string' && (selfProps[property] === true || property === 'document'
-        || property === 'localStorage' || property === 'sessionStorage' || property === 'indexedDB');
+        || property === 'localStorage' || property === 'sessionStorage' || property === 'indexedDB' || hasProvision(property));
     }
     var proxy = new Proxy(target, {
       get: function (ignored, property) {
@@ -358,6 +412,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
           if (property === 'localStorage') return local;
           if (property === 'sessionStorage') return session;
           if (property === 'indexedDB') return idb;
+          // Diagnostic host API shadows exist only on this facade, never on the native frame globals.
+          if (hasProvision(property)) return provisions[property];
         }
         var value = Reflect.get(realWindow, property, realWindow);
         // jQuery is a function object with static APIs; binding it would hide fn/ajax/etc.
@@ -378,6 +434,15 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         if (shadowed(property)) return true;
         return Reflect.has(realWindow, property);
       },
+      getOwnPropertyDescriptor: function (ignored, property) {
+        if (hasProvision(property)) return { value: provisions[property], writable: false, enumerable: true, configurable: true };
+        return Reflect.getOwnPropertyDescriptor(realWindow, property);
+      },
+      ownKeys: function () {
+        var keys = Reflect.ownKeys(realWindow);
+        for (var key in provisions) if (!keys.includes(key)) keys.push(key);
+        return keys;
+      },
       deleteProperty: function (ignored, property) {
         if (shadowed(property)) return false;
         return Reflect.deleteProperty(realWindow, property);
@@ -390,9 +455,304 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     return proxy;
   }
 
+  // In-frame diagnostic provisioning only: a real frame-local event bus and explicit unavailable
+  // helper stubs. Nothing here reads host storage, calls a model/backend, or emits real ST events.
+  var HOST_API_ERROR_CODE = 'ITA_HOST_API_UNAVAILABLE';
+  var MAX_HOST_API_NAMES = 96;
+  var MAX_HOST_EVENT_NAMES = 128;
+  var MAX_HOST_CALL_SIGNATURES = 8;
+  var MAX_HOST_CALL_ARGS = 16;
+  var MAX_HOST_UNKNOWN_CONSTANTS = 32;
+  var API_IDENTIFIER_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+  var HOST_EVENT_REPORT_RE = /^[a-z][a-z0-9_.:-]{0,79}$/;
+  var HOST_EVENT_VALUES = [
+    'app_ready', 'extras_connected', 'settings_loaded', 'settings_updated', 'settings_saved',
+    'message_sent', 'message_received', 'message_edited', 'message_deleted', 'message_updated',
+    'message_swiped', 'message_swipe_deleted', 'generation_started', 'generation_stopped',
+    'generation_ended', 'generation_after_commands', 'generation_before_commands',
+    'chat_id_changed', 'chat_loaded', 'chat_created', 'chat_deleted', 'chat_branch_updated',
+    'character_message_rendered', 'user_message_rendered', 'stream_token_received', 'worldinfo_updated'
+  ];
+  var HOST_EVENT_ALIASES = Object.create(null);
+  for (var hostEventIndex = 0; hostEventIndex < HOST_EVENT_VALUES.length; hostEventIndex += 1) {
+    var hostEventValue = HOST_EVENT_VALUES[hostEventIndex];
+    HOST_EVENT_ALIASES[hostEventValue] = hostEventValue;
+    HOST_EVENT_ALIASES[hostEventValue.toUpperCase()] = hostEventValue;
+  }
+  // ST's CHAT_CHANGED value is chat_id_changed; accept both its actual value and uppercase usage.
+  HOST_EVENT_ALIASES.CHAT_CHANGED = 'chat_id_changed';
+  HOST_EVENT_ALIASES.chat_changed = 'chat_id_changed';
+  HOST_EVENT_ALIASES.GENERATION_END = 'generation_ended';
+  HOST_EVENT_ALIASES.generation_end = 'generation_ended';
+  var hostApiTotals = { total: 0, rejected: 0, threw: 0, droppedNames: 0, droppedCalls: 0 };
+  var hostApiRecords = new Map();
+  var hostEventTotals = { registrations: 0, emits: 0, removals: 0, activeListeners: 0, droppedNames: 0, droppedCalls: 0, droppedUnknownConstants: 0 };
+  var hostEventRecords = new Map();
+  var hostUnknownEventConstants = new Map();
+
+  function TavernHelperUnavailableError(apiName) {
+    var safeName = safeSymbol(apiName);
+    var error = new Error(safeName ? 'ITA host API unavailable: ' + safeName : 'ITA host API unavailable');
+    try { Object.setPrototypeOf(error, TavernHelperUnavailableError.prototype); } catch (ignored) {}
+    error.name = 'TavernHelperUnavailableError';
+    error.code = HOST_API_ERROR_CODE;
+    if (safeName) error.api = safeName;
+    return error;
+  }
+  TavernHelperUnavailableError.prototype = Object.create(Error.prototype);
+  TavernHelperUnavailableError.prototype.constructor = TavernHelperUnavailableError;
+
+  function argumentTypeName(value) {
+    try {
+      if (value === null) return 'null';
+      if (Array.isArray(value)) return 'array';
+      return typeof value;
+    } catch (ignored) { return 'unknown'; }
+  }
+  function recordHostApiCall(name, outcome, args) {
+    bump(hostApiTotals, 'total');
+    if (outcome === 'rejected') bump(hostApiTotals, 'rejected'); else bump(hostApiTotals, 'threw');
+    var safeName = typeof name === 'string' ? safeSymbol(name) : null;
+    if (!safeName) { bump(hostApiTotals, 'droppedCalls'); return; }
+    var record = hostApiRecords.get(safeName);
+    if (!record) {
+      if (hostApiRecords.size >= MAX_HOST_API_NAMES) { bump(hostApiTotals, 'droppedNames'); bump(hostApiTotals, 'droppedCalls'); return; }
+      record = { name: safeName, count: 0, rejected: 0, threw: 0, signatures: [], signatureIndex: new Map(), omittedSignatures: 0 };
+      hostApiRecords.set(safeName, record);
+    }
+    bump(record, 'count');
+    bump(record, outcome === 'rejected' ? 'rejected' : 'threw');
+    var argCount = 0;
+    try { argCount = args.length; } catch (ignored) { argCount = 0; }
+    if (!(argCount >= 0) || argCount > MAX_COUNTER) argCount = 0;
+    var types = [];
+    var keep = Math.min(argCount, MAX_HOST_CALL_ARGS);
+    for (var i = 0; i < keep; i += 1) types.push(argumentTypeName(args[i]));
+    var signatureKey = String(argCount) + ':' + types.join(',');
+    var signature = record.signatureIndex.get(signatureKey);
+    if (signature) { bump(signature, 'count'); return; }
+    if (record.signatures.length < MAX_HOST_CALL_SIGNATURES) {
+      signature = { argCount: argCount, types: types, count: 1 };
+      record.signatures.push(signature);
+      record.signatureIndex.set(signatureKey, signature);
+    } else bump(record, 'omittedSignatures');
+  }
+  function createUnavailableApi(name) {
+    return function () {
+      var args = arguments;
+      recordHostApiCall(name, 'rejected', args);
+      return Promise.reject(new TavernHelperUnavailableError(name));
+    };
+  }
+
+  function eventTelemetryName(key) {
+    return typeof key === 'string' && HOST_EVENT_REPORT_RE.test(key) ? key : null;
+  }
+  function hostEventRecord(key) {
+    var name = eventTelemetryName(key);
+    if (name === null) { bump(hostEventTotals, 'droppedCalls'); return null; }
+    var record = hostEventRecords.get(name);
+    if (record) return record;
+    if (hostEventRecords.size >= MAX_HOST_EVENT_NAMES) { bump(hostEventTotals, 'droppedNames'); bump(hostEventTotals, 'droppedCalls'); return null; }
+    record = { name: name, on: 0, once: 0, emit: 0, removed: 0, active: 0 };
+    hostEventRecords.set(name, record);
+    return record;
+  }
+  function normalizeHostEventName(name) {
+    if (typeof name !== 'string') return name;
+    if (Object.prototype.hasOwnProperty.call(HOST_EVENT_ALIASES, name)) return HOST_EVENT_ALIASES[name];
+    if (/^[A-Z][A-Z0-9_]{0,79}$/.test(name)) return name.toLowerCase();
+    return name;
+  }
+  function createHostEventBus() {
+    var listeners = new Map();
+    var bus = {};
+    function removeEntry(key, entry) {
+      var list = listeners.get(key);
+      if (!list) return false;
+      var index = list.indexOf(entry);
+      if (index < 0) return false;
+      list.splice(index, 1);
+      if (list.length === 0) listeners.delete(key);
+      bump(hostEventTotals, 'removals');
+      if (hostEventTotals.activeListeners > 0) hostEventTotals.activeListeners -= 1;
+      var record = hostEventRecords.get(eventTelemetryName(key));
+      if (record) { bump(record, 'removed'); if (record.active > 0) record.active -= 1; }
+      return true;
+    }
+    function addListener(event, listener, once) {
+      if (typeof listener !== 'function') throw new TypeError('eventSource listener must be a function');
+      var key = normalizeHostEventName(event);
+      var list = listeners.get(key);
+      if (!list) { list = []; listeners.set(key, list); }
+      list.push({ listener: listener, once: once });
+      bump(hostEventTotals, 'registrations');
+      bump(hostEventTotals, 'activeListeners');
+      var record = hostEventRecord(key);
+      if (record) { bump(record, once ? 'once' : 'on'); bump(record, 'active'); }
+      return bus;
+    }
+    bus.on = function (event, listener) { return addListener(event, listener, false); };
+    bus.once = function (event, listener) { return addListener(event, listener, true); };
+    bus.emit = function (event) {
+      var key = normalizeHostEventName(event);
+      bump(hostEventTotals, 'emits');
+      var record = hostEventRecord(key);
+      if (record) bump(record, 'emit');
+      var list = listeners.get(key);
+      if (!list || list.length === 0) return false;
+      var snapshot = list.slice();
+      var args = Array.prototype.slice.call(arguments, 1);
+      for (var i = 0; i < snapshot.length; i += 1) {
+        var entry = snapshot[i];
+        if (list.indexOf(entry) < 0) continue;
+        if (entry.once) removeEntry(key, entry);
+        entry.listener.apply(bus, args);
+      }
+      return true;
+    };
+    bus.removeListener = function (event, listener) {
+      if (typeof listener !== 'function') throw new TypeError('eventSource listener must be a function');
+      var key = normalizeHostEventName(event);
+      var list = listeners.get(key);
+      if (list) {
+        for (var i = list.length - 1; i >= 0; i -= 1) {
+          if (list[i].listener === listener) { removeEntry(key, list[i]); break; }
+        }
+      }
+      return bus;
+    };
+    return bus;
+  }
+
+  function recordUnknownEventConstant(key) {
+    if (typeof key !== 'string' || !API_IDENTIFIER_RE.test(key)) { bump(hostEventTotals, 'droppedUnknownConstants'); return; }
+    var existing = hostUnknownEventConstants.get(key);
+    if (existing) { bump(existing, 'count'); return; }
+    if (hostUnknownEventConstants.size >= MAX_HOST_UNKNOWN_CONSTANTS) { bump(hostEventTotals, 'droppedUnknownConstants'); return; }
+    hostUnknownEventConstants.set(key, { name: key, count: 1 });
+  }
+  function createHostEventConstants() {
+    var target = Object.create(null);
+    for (var i = 0; i < HOST_EVENT_VALUES.length; i += 1) {
+      var value = HOST_EVENT_VALUES[i];
+      target[value] = value;
+      target[value.toUpperCase()] = value;
+    }
+    target.CHAT_CHANGED = 'chat_id_changed';
+    target.chat_changed = 'chat_id_changed';
+    target.GENERATION_END = 'generation_ended';
+    target.generation_end = 'generation_ended';
+    return new Proxy(target, {
+      get: function (ignored, property) {
+        if (typeof property !== 'string') return undefined;
+        if (property === 'then' || property === 'toJSON' || property === 'valueOf' || property === 'toString' || property === 'constructor') return undefined;
+        if (Object.prototype.hasOwnProperty.call(target, property)) return target[property];
+        recordUnknownEventConstant(property);
+        return API_IDENTIFIER_RE.test(property) ? property : undefined;
+      }
+    });
+  }
+
+  function createHostTavernHelper(bus, constants) {
+    var target = {};
+    target.eventSource = bus;
+    target.eventOn = bus.on;
+    target.eventOnce = bus.once;
+    target.eventEmit = bus.emit;
+    target.eventRemoveListener = bus.removeListener;
+    target.eventTypes = constants;
+    target.event_types = constants;
+    target.tavern_events = constants;
+    var known = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration'];
+    for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('TavernHelper.' + known[i]);
+    var cache = new Map();
+    return new Proxy(target, {
+      get: function (ignored, property) {
+        if (typeof property !== 'string') return Reflect.get(target, property);
+        if (Reflect.has(target, property)) return Reflect.get(target, property);
+        var inherited = Reflect.get(target, property);
+        if (inherited !== undefined) return inherited;
+        if (property === 'then' || property === 'toJSON') return undefined;
+        var cached = cache.get(property);
+        if (cached) return cached;
+        var apiName = API_IDENTIFIER_RE.test(property) ? 'TavernHelper.' + property : null;
+        var stub = createUnavailableApi(apiName);
+        if (apiName && cache.size < MAX_HOST_API_NAMES) cache.set(property, stub);
+        return stub;
+      }
+    });
+  }
+  function createHostSillyTavern(bus, constants) {
+    var target = { eventSource: bus, eventTypes: constants, event_types: constants };
+    Object.defineProperty(target, 'extensionSettings', { value: undefined, enumerable: true, writable: false, configurable: false });
+    var known = ['getRequestHeaders', 'deleteLastMessage', 'stopGeneration', 'stopGenerationById', 'stopAllGeneration', 'generate', 'generateRaw', 'triggerSlash', 'getLastMessageId', 'getChatMessages', 'getLorebookEntries', 'getContext'];
+    for (var i = 0; i < known.length; i += 1) target[known[i]] = createUnavailableApi('SillyTavern.' + known[i]);
+    var cache = new Map();
+    return new Proxy(target, {
+      get: function (ignored, property) {
+        if (typeof property !== 'string') return Reflect.get(target, property);
+        if (Reflect.has(target, property)) return Reflect.get(target, property);
+        var inherited = Reflect.get(target, property);
+        if (inherited !== undefined) return inherited;
+        if (property === 'then' || property === 'toJSON') return undefined;
+        var cached = cache.get(property);
+        if (cached) return cached;
+        var apiName = API_IDENTIFIER_RE.test(property) ? 'SillyTavern.' + property : null;
+        var stub = createUnavailableApi(apiName);
+        if (apiName && cache.size < MAX_HOST_API_NAMES) cache.set(property, stub);
+        return stub;
+      }
+    });
+  }
+  function createHostFacadeProvisions() {
+    var bus = createHostEventBus();
+    var constants = createHostEventConstants();
+    var provisions = Object.create(null);
+    provisions.eventSource = bus;
+    provisions.eventOn = bus.on;
+    provisions.eventOnce = bus.once;
+    provisions.eventEmit = bus.emit;
+    provisions.eventRemoveListener = bus.removeListener;
+    provisions.eventTypes = constants;
+    provisions.event_types = constants;
+    provisions.tavern_events = constants;
+    provisions.TavernHelper = createHostTavernHelper(bus, constants);
+    provisions.SillyTavern = createHostSillyTavern(bus, constants);
+    provisions.TavernHelperUnavailableError = TavernHelperUnavailableError;
+    var bare = ['generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
+    for (var i = 0; i < bare.length; i += 1) provisions[bare[i]] = createUnavailableApi(bare[i]);
+    return provisions;
+  }
+  function hostFacadeDiagnostics() {
+    var calls = [];
+    hostApiRecords.forEach(function (record) {
+      calls.push({
+        name: record.name, count: record.count, rejected: record.rejected, threw: record.threw,
+        signatures: record.signatures.map(function (signature) { return { argCount: signature.argCount, types: signature.types.slice(), count: signature.count }; }),
+        omittedSignatures: record.omittedSignatures
+      });
+    });
+    var names = [];
+    hostEventRecords.forEach(function (record) {
+      names.push({ name: record.name, on: record.on, once: record.once, emit: record.emit, removed: record.removed, active: record.active });
+    });
+    var unknownConstants = [];
+    hostUnknownEventConstants.forEach(function (entry) { unknownConstants.push({ name: entry.name, count: entry.count }); });
+    return {
+      apiCalls: { total: hostApiTotals.total, rejected: hostApiTotals.rejected, threw: hostApiTotals.threw, calls: calls, droppedNames: hostApiTotals.droppedNames, droppedCalls: hostApiTotals.droppedCalls },
+      events: { registrations: hostEventTotals.registrations, emits: hostEventTotals.emits, removals: hostEventTotals.removals, activeListeners: hostEventTotals.activeListeners, names: names, droppedNames: hostEventTotals.droppedNames, droppedCalls: hostEventTotals.droppedCalls, unknownConstants: unknownConstants, droppedUnknownConstants: hostEventTotals.droppedUnknownConstants }
+    };
+  }
+  var HOST_FACADE_GLOBAL_NAMES = ['TavernHelper', 'SillyTavern', 'TavernHelperUnavailableError', 'eventSource', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'eventTypes', 'event_types', 'tavern_events', 'generate', 'generateRaw', 'triggerSlash', 'getLorebooks', 'getLorebookEntries', 'getLastMessageId', 'getChatMessages', 'getVariables', 'replaceVariables', 'updateVariablesWith', 'insertOrAssignVariables', 'deleteVariable', 'getWorldbookNames', 'getCharWorldbookNames', 'getCharName', 'getCharAvatarPath', 'getCurrentChatId', 'isGenerating', 'stopAllGeneration', 'stopGeneration'];
+  var hostProvisions = createHostFacadeProvisions();
+  for (var hostProvisionIndex = 0; hostProvisionIndex < HOST_FACADE_GLOBAL_NAMES.length; hostProvisionIndex += 1) {
+    if (typeof hostProvisions[HOST_FACADE_GLOBAL_NAMES[hostProvisionIndex]] === 'undefined') throw new Error('Card Stage facade provision missing: ' + HOST_FACADE_GLOBAL_NAMES[hostProvisionIndex]);
+  }
+
   var facadeWindow = null;
   var facadeDocument = createFacadeDocument(document, function () { return facadeWindow; });
-  facadeWindow = createFacadeWindow(nativeWindow, facadeDocument, memoryStorage, memorySessionStorage, blockedIDB);
+  facadeWindow = createFacadeWindow(nativeWindow, facadeDocument, memoryStorage, memorySessionStorage, blockedIDB, hostProvisions);
   var jqueryRuntime = null;
   var jqueryLoadedVersion = null;
   // Dynamic classic scripts cannot close over this bootstrap scope, so the wrapper suffix reaches
@@ -401,6 +761,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   Object.defineProperty(nativeWindow, FACADE_SLOT, {
     value: Object.freeze({
       window: facadeWindow, document: facadeDocument, localStorage: memoryStorage, sessionStorage: memorySessionStorage, indexedDB: blockedIDB,
+      globals: Object.freeze(hostProvisions),
       get jquery() { return jqueryRuntime; }
     }),
     enumerable: false,
@@ -408,8 +769,16 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     writable: false
   });
   var r = "globalThis['" + FACADE_SLOT + "']";
-  var FACADE_PREFIX = "(function(window, parent, top, self, globalThis, document, localStorage, sessionStorage, indexedDB, $, jQuery){";
-  var FACADE_SUFFIX = "\\n}).call(" + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".window, " + r + ".document, " + r + ".localStorage, " + r + ".sessionStorage, " + r + ".indexedDB, " + r + ".jquery, " + r + ".jquery);";
+  // Existing parameter order stays intact; host provisions are inserted before $, jQuery.
+  var facadeParameterNames = ['window', 'parent', 'top', 'self', 'globalThis', 'document', 'localStorage', 'sessionStorage', 'indexedDB'];
+  var facadeArgumentExpressions = [r + '.window', r + '.window', r + '.window', r + '.window', r + '.window', r + '.document', r + '.localStorage', r + '.sessionStorage', r + '.indexedDB'];
+  for (var facadeNameIndex = 0; facadeNameIndex < HOST_FACADE_GLOBAL_NAMES.length; facadeNameIndex += 1) {
+    facadeParameterNames.push(HOST_FACADE_GLOBAL_NAMES[facadeNameIndex]);
+    facadeArgumentExpressions.push(r + '.globals.' + HOST_FACADE_GLOBAL_NAMES[facadeNameIndex]);
+  }
+  facadeArgumentExpressions.push(r + '.jquery', r + '.jquery');
+  var FACADE_PREFIX = '(function(' + facadeParameterNames.join(', ') + ', $, jQuery){';
+  var FACADE_SUFFIX = "\\n}).call(" + r + ".window, " + facadeArgumentExpressions.join(', ') + ');';
 
   // Runs the pinned bundle once on the frame's native window before any wrapped card script.
   // jQuery only sees frame-local globals; card scripts receive the same real function as $/jQuery.
@@ -524,8 +893,15 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     if (raw === null || typeof raw !== 'object') return { code: rejection ? 'non-error-rejection' : 'non-error', name: 'NonError' };
     var rawName = null;
     var rawMessage = null;
+    var rawCode = null;
     try { if (typeof raw.name === 'string') rawName = raw.name; } catch (ignored) {}
     try { if (typeof raw.message === 'string') rawMessage = raw.message; } catch (ignored) {}
+    try { if (typeof raw.code === 'string') rawCode = raw.code; } catch (ignored) {}
+    if (rawCode === HOST_API_ERROR_CODE) {
+      var unavailableApi = null;
+      if (typeof rawMessage === 'string' && rawMessage.indexOf('ITA host API unavailable: ') === 0) unavailableApi = safeSymbol(rawMessage.slice('ITA host API unavailable: '.length));
+      return { code: 'host-api-unavailable', name: 'TavernHelperUnavailableError', api: unavailableApi || undefined };
+    }
     if (rawName === null && rawMessage === null) return { code: rejection ? 'non-error-rejection' : 'non-error', name: 'NonError' };
     var name = rawName !== null && rawName.length <= 80 && KNOWN_ERROR_NAME_RE.test(rawName) ? rawName : 'Error';
     var message = rawMessage === null ? '' : rawMessage;
@@ -566,12 +942,13 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     if (kind === 'error') bump(telemetryTotals, 'windowErrors'); else bump(telemetryTotals, 'unhandledRejections');
     var safeLine = kind === 'error' ? telemetryDetail(line) : null;
     var safeColumn = kind === 'error' ? telemetryDetail(column) : null;
-    var key = kind + '|' + classified.code + '|' + classified.name + '|' + (classified.symbol || '') + '|' + (classified.value || '') + '|' + String(safeLine) + '|' + String(safeColumn);
+    var key = kind + '|' + classified.code + '|' + classified.name + '|' + (classified.symbol || '') + '|' + (classified.api || '') + '|' + (classified.value || '') + '|' + String(safeLine) + '|' + String(safeColumn);
     var existing = telemetryErrorIndex.get(key);
     if (existing) { if (existing.count < MAX_COUNTER) existing.count += 1; return; }
     if (telemetryErrors.length >= MAX_TELEMETRY_ERRORS) { bump(telemetryTotals, 'unrecorded'); return; }
     var entry = { kind: kind, code: classified.code, name: classified.name, line: safeLine, column: safeColumn, count: 1 };
     if (classified.symbol) entry.symbol = classified.symbol;
+    if (classified.api) entry.api = classified.api;
     if (classified.value) entry.value = classified.value;
     telemetryErrors.push(entry);
     telemetryErrorIndex.set(key, entry);
@@ -759,6 +1136,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         entries: telemetryErrors.map(function (entry) {
           var copy = { kind: entry.kind, code: entry.code, name: entry.name, line: entry.line, column: entry.column, count: entry.count };
           if (entry.symbol) copy.symbol = entry.symbol;
+          if (entry.api) copy.api = entry.api;
           if (entry.value) copy.value = entry.value;
           return copy;
         })
@@ -798,7 +1176,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         active: jqueryRuntime !== null && jqueryLoadedVersion === JQUERY_VERSION,
         version: jqueryLoadedVersion,
         ready: jqueryRuntime !== null && jqueryRuntime.isReady === true
-      }
+      },
+      hostFacade: hostFacadeDiagnostics()
     };
   }
   function scheduleTelemetry() {
@@ -890,7 +1269,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
             loadedVersion: jqueryLoadedVersion,
             loaded: jqueryRuntime !== null && jqueryLoadedVersion === JQUERY_VERSION
           }
-        }
+        },
+        hostFacade: hostFacadeDiagnostics()
       });
       scheduleTelemetry();
     }

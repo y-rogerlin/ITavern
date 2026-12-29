@@ -78,3 +78,8 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 
 - Facade emits four cumulative telemetry samples after immediate ACK; synthetic async proof 5/5 and original facade proof 7/7. Reports sanitized error/rejection categories, timer counts, DOM deltas/mutations and global-presence names; never raw messages/stacks/card text/source.
 - Real local card one run: ACK 92ms, 1/1 scripts executed, jQuery ready, four samples to ~3s. Errors/rejections 0; two timers scheduled and fired; DOM stayed 42 elements and mutations 0 (text delta only bootstrap labels); TavernHelper and helper globals absent, script referenced none. Interpretation: script exits quietly without host integration; this is NOT a functioning card runtime or playable UI.
+
+### v1.16.0 follow-up: TavernHelper observation facade (prototype only)
+
+- In-frame eventSource/on/once/emit/remove and read/API call telemetry added; unavailable host helpers reject explicitly without calling host/network. Synthetic proof 7/7; existing facade7/7 and async5/5.
+- Real local card ~3s telemetry: 5 event registrations (chat_id_changed,generation_ended,generation_after_commands,message_deleted,message_swiped), DOM created inside frame (+1 element/+984 text/13 mutations), six helper calls all rejected (getLastMessageId×3, getChatMessages×3), three unhandled rejections attributed to getLastMessageId. Next required step: supply read-only chat data from the already-issued snapshot via controlled bridge. Still no production execution or playability claim.
