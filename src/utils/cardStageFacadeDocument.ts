@@ -27,6 +27,10 @@ export const CARD_STAGE_FACADE_LIFECYCLE_EVENTS = ['chat_id_changed', 'generatio
 export const CARD_STAGE_FACADE_TELEMETRY_DELAYS_MS = [100, 500, 1500, 3000] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_SELECTORS = ['#chat', '#chat_history', '#send_form', '#send_textarea', '#sheld', '#rightSendForm', '#leftSendForm', '.mes', '.mes_block', '.mes_text'] as const;
 export const CARD_STAGE_FACADE_STRUCTURE_LIMITS = { elements: 40, bodyChildren: 40, classes: 16, attributeKeys: 16, parentChain: 10, windowGlobals: 64, lastDelays: 8, tokenLength: 64 } as const;
+export const CARD_STAGE_FACADE_PROPERTY_READ_LABELS = ['window', 'document', 'TavernHelper', 'SillyTavern', 'eventTypes'] as const;
+export const CARD_STAGE_FACADE_PROPERTY_READ_KINDS = ['undefined', 'function', 'object', 'string', 'number', 'boolean', 'other'] as const;
+export const CARD_STAGE_FACADE_PROPERTY_READ_LIMITS = { names: 200, reads: 5000, nameLength: 64 } as const;
+export const CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED = ['token', 'secret', 'password', 'cookie', 'header', 'auth', 'key'] as const;
 
 export interface CardStageFacadeChatReadMessage {
   message_id: number;
@@ -273,6 +277,29 @@ export interface CardStageFacadeTelemetryDom {
   characterDataChanges: number;
 }
 
+export type CardStageFacadePropertyReadLabel = typeof CARD_STAGE_FACADE_PROPERTY_READ_LABELS[number];
+export type CardStageFacadePropertyReadKind = typeof CARD_STAGE_FACADE_PROPERTY_READ_KINDS[number];
+export type CardStageFacadePropertyReadKinds = Record<CardStageFacadePropertyReadKind, number>;
+
+/** Fixed-shape read counters: only allowlisted property names and value types, never values. */
+export interface CardStageFacadePropertyRead {
+  name: string;
+  label: CardStageFacadePropertyReadLabel;
+  count: number;
+  kinds: CardStageFacadePropertyReadKinds;
+}
+
+export interface CardStageFacadePropertyReadStats {
+  total: number;
+  recorded: number;
+  missing: number;
+  unique: number;
+  droppedNames: number;
+  droppedReads: number;
+  excludedReads: number;
+  trackingCapped: boolean;
+}
+
 /** Post-ack observation only: aggregates and redacted error classes, never source, stacks or raw messages. */
 export interface CardStageFacadeTelemetry {
   type: typeof CARD_STAGE_FACADE_TELEMETRY_TYPE;
@@ -294,6 +321,8 @@ export interface CardStageFacadeTelemetry {
   globals: Record<string, boolean>;
   windowGlobals: CardStageFacadeTelemetryWindowGlobals;
   jquery: { active: boolean; version: string | null; ready: boolean };
+  propertyReads: CardStageFacadePropertyRead[];
+  propertyReadStats: CardStageFacadePropertyReadStats;
   hostFacade: CardStageFacadeHostDiagnostics;
   hostEdits: CardStageFacadeHostEdits;
   chatUpdates: CardStageFacadeChatUpdateStats;
@@ -453,6 +482,13 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
   var MAX_TRACKED_TIMERS = 2048;
   var MAX_COUNTER = 1000000000;
   var MAX_TIMER_DELAY = 2147483647;
+  var PROPERTY_READ_KINDS = ${JSON.stringify(CARD_STAGE_FACADE_PROPERTY_READ_KINDS)};
+  var PROPERTY_READ_EXCLUDED = ${JSON.stringify(CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED)};
+  var PROPERTY_READ_NAME_RE = /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/;
+  var MAX_PROPERTY_READ_NAMES = ${CARD_STAGE_FACADE_PROPERTY_READ_LIMITS.names};
+  var MAX_PROPERTY_READS = ${CARD_STAGE_FACADE_PROPERTY_READ_LIMITS.reads};
+  var propertyReadRecords = new Map();
+  var propertyReadTotals = { total: 0, recorded: 0, missing: 0, droppedNames: 0, droppedReads: 0, excludedReads: 0, trackingCapped: false };
   var GLOBAL_API_NAMES = ['TavernHelper', 'SillyTavern', 'eventOn', 'eventOnce', 'eventEmit', 'eventRemoveListener', 'getVariables', 'replaceVariables', 'getChatMessages', 'getLorebookEntries', 'toastr', 'Mvu'];
   // Pinned vendor text is fixed at build time, never accepted from a packet or card.
   var JQUERY_VERSION = '${CARD_STAGE_VENDOR_JQUERY_VERSION}';
@@ -549,15 +585,17 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var bound = new Map();
     return new Proxy(target, {
       get: function (ignored, property) {
-        if (property === 'defaultView') return getFacadeWindow();
-        var value = Reflect.get(realDocument, property, realDocument);
-        if (typeof value === 'function') {
-          if (bound.has(property)) return bound.get(property);
-          var wrapped = value.bind(realDocument);
-          bound.set(property, wrapped);
-          return wrapped;
+        var result;
+        if (property === 'defaultView') result = getFacadeWindow();
+        else {
+          var value = Reflect.get(realDocument, property, realDocument);
+          if (typeof value === 'function') {
+            if (bound.has(property)) result = bound.get(property);
+            else { result = value.bind(realDocument); bound.set(property, result); }
+          } else result = value;
         }
-        return value;
+        if (typeof property === 'string') recordPropertyRead('document', property, result);
+        return result;
       },
       set: function (ignored, property, value) { return Reflect.set(realDocument, property, value, realDocument); },
       has: function (ignored, property) { return property === 'defaultView' || Reflect.has(realDocument, property); },
@@ -590,27 +628,34 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
       return typeof property === 'string' && (selfProps[property] === true || property === 'document'
         || property === 'localStorage' || property === 'sessionStorage' || property === 'indexedDB' || hasProvision(property));
     }
+    function readNativeWindow(property) {
+      var value = Reflect.get(realWindow, property, realWindow);
+      // jQuery is a function object with static APIs; binding it would hide fn/ajax/etc.
+      if (typeof property === 'string' && (property === '$' || property === 'jQuery')) return value;
+      if (typeof value === 'function') {
+        if (bound.has(property)) return bound.get(property);
+        var wrapped = value.bind(realWindow);
+        bound.set(property, wrapped);
+        return wrapped;
+      }
+      return value;
+    }
     var proxy = new Proxy(target, {
       get: function (ignored, property) {
+        var result;
         if (typeof property === 'string') {
-          if (selfProps[property] === true) return proxy;
-          if (property === 'document') return realDocument;
-          if (property === 'localStorage') return local;
-          if (property === 'sessionStorage') return session;
-          if (property === 'indexedDB') return idb;
+          if (selfProps[property] === true) result = proxy;
+          else if (property === 'document') result = realDocument;
+          else if (property === 'localStorage') result = local;
+          else if (property === 'sessionStorage') result = session;
+          else if (property === 'indexedDB') result = idb;
           // Diagnostic host API shadows exist only on this facade, never on the native frame globals.
-          if (hasProvision(property)) return provisions[property];
+          else if (hasProvision(property)) result = provisions[property];
+          else result = readNativeWindow(property);
+          recordPropertyRead('window', property, result);
+          return result;
         }
-        var value = Reflect.get(realWindow, property, realWindow);
-        // jQuery is a function object with static APIs; binding it would hide fn/ajax/etc.
-        if (typeof property === 'string' && (property === '$' || property === 'jQuery')) return value;
-        if (typeof value === 'function') {
-          if (bound.has(property)) return bound.get(property);
-          var wrapped = value.bind(realWindow);
-          bound.set(property, wrapped);
-          return wrapped;
-        }
-        return value;
+        return readNativeWindow(property);
       },
       set: function (ignored, property, value) {
         if (shadowed(property)) return false;
@@ -1074,10 +1119,15 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     return new Proxy(target, {
       get: function (ignored, property) {
         if (typeof property !== 'string') return undefined;
-        if (property === 'then' || property === 'toJSON' || property === 'valueOf' || property === 'toString' || property === 'constructor') return undefined;
-        if (Object.prototype.hasOwnProperty.call(target, property)) return target[property];
-        recordUnknownEventConstant(property);
-        return API_IDENTIFIER_RE.test(property) ? property : undefined;
+        var result = undefined;
+        if (property === 'then' || property === 'toJSON' || property === 'valueOf' || property === 'toString' || property === 'constructor') result = undefined;
+        else if (Object.prototype.hasOwnProperty.call(target, property)) result = target[property];
+        else {
+          recordUnknownEventConstant(property);
+          result = API_IDENTIFIER_RE.test(property) ? property : undefined;
+        }
+        recordPropertyRead('eventTypes', property, result);
+        return result;
       }
     });
   }
@@ -1100,16 +1150,25 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     return new Proxy(target, {
       get: function (ignored, property) {
         if (typeof property !== 'string') return Reflect.get(target, property);
-        if (Reflect.has(target, property)) return Reflect.get(target, property);
-        var inherited = Reflect.get(target, property);
-        if (inherited !== undefined) return inherited;
-        if (property === 'then' || property === 'toJSON') return undefined;
-        var cached = cache.get(property);
-        if (cached) return cached;
-        var apiName = API_IDENTIFIER_RE.test(property) ? 'TavernHelper.' + property : null;
-        var stub = createUnavailableApi(apiName);
-        if (apiName && cache.size < MAX_HOST_API_NAMES) cache.set(property, stub);
-        return stub;
+        var result;
+        if (Reflect.has(target, property)) result = Reflect.get(target, property);
+        else {
+          var inherited = Reflect.get(target, property);
+          if (inherited !== undefined) result = inherited;
+          else if (property === 'then' || property === 'toJSON') result = undefined;
+          else {
+            var cached = cache.get(property);
+            if (cached) result = cached;
+            else {
+              var apiName = API_IDENTIFIER_RE.test(property) ? 'TavernHelper.' + property : null;
+              var stub = createUnavailableApi(apiName);
+              if (apiName && cache.size < MAX_HOST_API_NAMES) cache.set(property, stub);
+              result = stub;
+            }
+          }
+        }
+        recordPropertyRead('TavernHelper', property, result);
+        return result;
       }
     });
   }
@@ -1124,16 +1183,25 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     return new Proxy(target, {
       get: function (ignored, property) {
         if (typeof property !== 'string') return Reflect.get(target, property);
-        if (Reflect.has(target, property)) return Reflect.get(target, property);
-        var inherited = Reflect.get(target, property);
-        if (inherited !== undefined) return inherited;
-        if (property === 'then' || property === 'toJSON') return undefined;
-        var cached = cache.get(property);
-        if (cached) return cached;
-        var apiName = API_IDENTIFIER_RE.test(property) ? 'SillyTavern.' + property : null;
-        var stub = createUnavailableApi(apiName);
-        if (apiName && cache.size < MAX_HOST_API_NAMES) cache.set(property, stub);
-        return stub;
+        var result;
+        if (Reflect.has(target, property)) result = Reflect.get(target, property);
+        else {
+          var inherited = Reflect.get(target, property);
+          if (inherited !== undefined) result = inherited;
+          else if (property === 'then' || property === 'toJSON') result = undefined;
+          else {
+            var cached = cache.get(property);
+            if (cached) result = cached;
+            else {
+              var apiName = API_IDENTIFIER_RE.test(property) ? 'SillyTavern.' + property : null;
+              var stub = createUnavailableApi(apiName);
+              if (apiName && cache.size < MAX_HOST_API_NAMES) cache.set(property, stub);
+              result = stub;
+            }
+          }
+        }
+        recordPropertyRead('SillyTavern', property, result);
+        return result;
       }
     });
   }
@@ -1346,6 +1414,69 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
 
   function bump(target, key) {
     if (target[key] < MAX_COUNTER) target[key] += 1;
+  }
+  // Property-read diagnostics retain only an allowlisted name, a fixed label and value kinds; never the value.
+  function emptyPropertyReadKinds() {
+    var kinds = {};
+    for (var i = 0; i < PROPERTY_READ_KINDS.length; i += 1) kinds[PROPERTY_READ_KINDS[i]] = 0;
+    return kinds;
+  }
+  function propertyValueKind(value) {
+    var type = typeof value;
+    if (type === 'boolean') return 'boolean';
+    if (type === 'undefined' || type === 'function' || type === 'object' || type === 'string' || type === 'number') return type;
+    return 'other';
+  }
+  function recordPropertyRead(label, property, value) {
+    if (typeof property !== 'string' || property.length > STRUCTURE_LIMITS.tokenLength || !PROPERTY_READ_NAME_RE.test(property)) return;
+    var lower = property.toLowerCase();
+    for (var e = 0; e < PROPERTY_READ_EXCLUDED.length; e += 1) {
+      if (lower.indexOf(PROPERTY_READ_EXCLUDED[e]) >= 0) { bump(propertyReadTotals, 'excludedReads'); return; }
+    }
+    var kind = propertyValueKind(value);
+    bump(propertyReadTotals, 'total');
+    if (kind === 'undefined') bump(propertyReadTotals, 'missing');
+    if (propertyReadTotals.recorded >= MAX_PROPERTY_READS) {
+      bump(propertyReadTotals, 'droppedReads');
+      propertyReadTotals.trackingCapped = true;
+      return;
+    }
+    var key = label + '|' + property;
+    var record = propertyReadRecords.get(key);
+    if (!record) {
+      if (propertyReadRecords.size >= MAX_PROPERTY_READ_NAMES) { bump(propertyReadTotals, 'droppedNames'); return; }
+      record = { name: property, label: label, count: 0, kinds: emptyPropertyReadKinds() };
+      propertyReadRecords.set(key, record);
+    }
+    bump(propertyReadTotals, 'recorded');
+    bump(record, 'count');
+    bump(record.kinds, kind);
+  }
+  function propertyReadDiagnostics() {
+    var reads = [];
+    propertyReadRecords.forEach(function (record) {
+      var kinds = {};
+      for (var k = 0; k < PROPERTY_READ_KINDS.length; k += 1) kinds[PROPERTY_READ_KINDS[k]] = record.kinds[PROPERTY_READ_KINDS[k]];
+      reads.push({ name: record.name, label: record.label, count: record.count, kinds: kinds });
+    });
+    reads.sort(function (a, b) {
+      if (a.label !== b.label) return a.label < b.label ? -1 : 1;
+      if (a.name !== b.name) return a.name < b.name ? -1 : 1;
+      return 0;
+    });
+    return {
+      reads: reads,
+      stats: {
+        total: propertyReadTotals.total,
+        recorded: propertyReadTotals.recorded,
+        missing: propertyReadTotals.missing,
+        unique: propertyReadRecords.size,
+        droppedNames: propertyReadTotals.droppedNames,
+        droppedReads: propertyReadTotals.droppedReads,
+        excludedReads: propertyReadTotals.excludedReads,
+        trackingCapped: propertyReadTotals.trackingCapped === true
+      }
+    };
   }
   function boundedInteger(value, minimum, maximum) {
     return typeof value === 'number' && isFinite(value) && Math.floor(value) === value && value >= minimum && value <= maximum ? value : null;
@@ -1788,6 +1919,7 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
     var size = readDocumentSize();
     var baseline = domBaseline || size;
     var complete = domCompleteBaseline || baseline;
+    var propertyReads = propertyReadDiagnostics();
     return {
       type: 'itavern-stage-telemetry',
       protocolVersion: '1',
@@ -1852,6 +1984,8 @@ const FACADE_BOOTSTRAP = `<script data-stage-facade-bootstrap="experiment">
         version: jqueryLoadedVersion,
         ready: jqueryRuntime !== null && jqueryRuntime.isReady === true
       },
+      propertyReads: propertyReads.reads,
+      propertyReadStats: propertyReads.stats,
       hostFacade: hostFacadeDiagnostics(),
       hostEdits: { hostEventsReceived: hostEditStats.hostEventsReceived },
       chatUpdates: chatUpdateDiagnostics()

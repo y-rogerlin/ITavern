@@ -50,6 +50,8 @@ const {
   CARD_STAGE_FACADE_LIFECYCLE_EVENT_TYPE, CARD_STAGE_FACADE_LIFECYCLE_EVENTS,
   CARD_STAGE_FACADE_CHAT_UPDATE_TYPE,
   CARD_STAGE_FACADE_STRUCTURE_SELECTORS, CARD_STAGE_FACADE_STRUCTURE_LIMITS,
+  CARD_STAGE_FACADE_PROPERTY_READ_LABELS, CARD_STAGE_FACADE_PROPERTY_READ_KINDS,
+  CARD_STAGE_FACADE_PROPERTY_READ_LIMITS, CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED,
   buildCardStageFacadePacket, buildCardStageFacadeSrcdoc,
 } = await import('../src/utils/cardStageFacadeDocument.ts');
 
@@ -134,6 +136,10 @@ const STRUCTURE_DATA_ATTRIBUTE_RE = /^data-[a-z0-9][a-z0-9_-]{0,63}$/;
 const STRUCTURE_ATTRIBUTE_KEYS = new Set(['role', 'aria-hidden', 'hidden', 'inert']);
 const STRUCTURE_DISPLAY_RE = /^[a-z][a-z -]{0,47}$/;
 const STRUCTURE_VISIBILITY_VALUES = new Set(['visible', 'hidden', 'collapse', 'unknown']);
+const PROPERTY_READ_LABELS = new Set(CARD_STAGE_FACADE_PROPERTY_READ_LABELS);
+const PROPERTY_READ_KINDS = CARD_STAGE_FACADE_PROPERTY_READ_KINDS;
+const PROPERTY_READ_LIMITS = CARD_STAGE_FACADE_PROPERTY_READ_LIMITS;
+const PROPERTY_READ_EXCLUDED = CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED;
 const integerInRange = (value, minimum, maximum) => typeof value === 'number' && Number.isInteger(value) && value >= minimum && value <= maximum ? value : null;
 const telemetryCount = (value) => integerInRange(value, 0, 1000000000);
 const telemetryDelta = (value) => integerInRange(value, -1000000000, 1000000000);
@@ -276,6 +282,53 @@ function sanitizeWindowGlobals(raw) {
   const omitted = Math.min(1000000000, (telemetryCount(raw.omitted) ?? 0) + rejected + Math.max(0, rawAdded.length - scan));
   return { observed: telemetryFlag(raw.observed), baselineCount: telemetryCount(raw.baselineCount) ?? 0, added, omitted };
 }
+/** Untrusted read aggregates: fixed labels, allowlisted identifier names, exact kind counts and bounded cardinality. */
+function sanitizePropertyReads(raw) {
+  const entries = [];
+  if (!Array.isArray(raw)) return entries;
+  const seen = new Set();
+  const scan = Math.min(raw.length, PROPERTY_READ_LIMITS.names + 64);
+  for (let i = 0; i < scan && entries.length < PROPERTY_READ_LIMITS.names; i += 1) {
+    const item = raw[i];
+    if (!item || typeof item !== 'object' || Array.isArray(item)) continue;
+    const name = item.name; const label = item.label;
+    if (typeof name !== 'string' || name.length > PROPERTY_READ_LIMITS.nameLength || !IDENT_RE.test(name)) continue;
+    if (typeof label !== 'string' || !PROPERTY_READ_LABELS.has(label)) continue;
+    const lower = name.toLowerCase();
+    if (PROPERTY_READ_EXCLUDED.some((term) => lower.includes(term))) continue;
+    const key = label + '|' + name;
+    if (seen.has(key)) continue;
+    const count = telemetryCount(item.count);
+    if (count === null || count < 1 || count > PROPERTY_READ_LIMITS.reads) continue;
+    const rawKinds = item.kinds && typeof item.kinds === 'object' && !Array.isArray(item.kinds) ? item.kinds : null;
+    if (rawKinds === null) continue;
+    const kinds = {}; let sum = 0; let valid = true;
+    for (const kind of PROPERTY_READ_KINDS) {
+      const value = telemetryCount(rawKinds[kind]);
+      if (value === null) { valid = false; break; }
+      kinds[kind] = value; sum += value;
+    }
+    if (!valid || sum !== count) continue;
+    seen.add(key);
+    entries.push({ name, label, count, kinds });
+  }
+  entries.sort((a, b) => a.label === b.label ? (a.name < b.name ? -1 : a.name > b.name ? 1 : 0) : (a.label < b.label ? -1 : 1));
+  return entries;
+}
+function sanitizePropertyReadStats(raw, entries) {
+  const entryCount = entries.reduce((sum, entry) => sum + entry.count, 0);
+  const empty = { total: entryCount, recorded: entryCount, missing: 0, unique: entries.length, droppedNames: 0, droppedReads: 0, excludedReads: 0, trackingCapped: false };
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return empty;
+  const total = telemetryCount(raw.total);
+  const recorded = telemetryCount(raw.recorded);
+  const missing = telemetryCount(raw.missing);
+  const droppedNames = telemetryCount(raw.droppedNames);
+  const droppedReads = telemetryCount(raw.droppedReads);
+  const excludedReads = telemetryCount(raw.excludedReads);
+  if ([total, recorded, missing, droppedNames, droppedReads, excludedReads].includes(null)) return empty;
+  if (total < entryCount || recorded !== entryCount || missing > total || droppedNames + droppedReads + recorded > total) return empty;
+  return { total, recorded, missing, unique: entries.length, droppedNames, droppedReads, excludedReads, trackingCapped: telemetryFlag(raw.trackingCapped) };
+}
 /** Frame telemetry is untrusted input: keep only fixed-shape aggregates and redacted error identifiers. */
 function sanitizeTelemetry(raw, nonce) {
   if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return null;
@@ -310,6 +363,7 @@ function sanitizeTelemetry(raw, nonce) {
   if (sequence === null) return null;
   const chatUpdates = sanitizeChatUpdates(raw.chatUpdates);
   if (chatUpdates === null) return null;
+  const propertyReads = sanitizePropertyReads(raw.propertyReads);
   return {
     sequence, final: telemetryFlag(raw.final),
     elapsedMs: telemetryCount(raw.elapsedMs), sinceFinishMs: telemetryCount(raw.sinceFinishMs),
@@ -334,6 +388,8 @@ function sanitizeTelemetry(raw, nonce) {
     globals,
     windowGlobals: sanitizeWindowGlobals(raw.windowGlobals),
     jquery: { active: telemetryFlag(j.active), version: typeof j.version === 'string' && /^\d+\.\d+\.\d+$/.test(j.version) ? j.version : null, ready: telemetryFlag(j.ready) },
+    propertyReads,
+    propertyReadStats: sanitizePropertyReadStats(raw.propertyReadStats, propertyReads),
     hostFacade: sanitizeHostFacade(raw.hostFacade),
     hostEdits: sanitizeHostEdits(raw.hostEdits),
     chatUpdates,
@@ -571,7 +627,7 @@ const report = {
   startedAt: new Date().toISOString(),
   finishedAt: null,
   environment: { node: process.version, browser: 'Edge headless', delivery: 'throwaway authenticated backend -> lease-gated in-memory bundle -> opaque allow-scripts srcdoc iframe', persistence: 'stdout aggregate only; no report file, script source, script names, snapshot text, argument values, event payloads or raw errors persisted' },
-  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' } },
+  config: { stubs: ['in-frame eventSource/eventOn/eventOnce/eventEmit/eventRemoveListener', 'in-frame unavailable helper and SillyTavern member stubs'], rounds: 1, hostTimeoutMs: TIMEOUT_MS, observeMs: OBSERVE_MS, hostLifecycle: { mode: 'post-ACK', synthetic: true, args: 'empty [] only; no model output, message or chat data', schedule: HOST_LIFECYCLE_SCHEDULE.map((entry) => ({ event: entry.event, args: 'empty []', delayMs: entry.delayMs })) }, hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, payload: 'existing snapshot projection + one synthetic assistant row; never logged or persisted' }, propertyReadTracing: { labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, excludedNameSubstrings: [...CARD_STAGE_FACADE_PROPERTY_READ_EXCLUDED], stored: 'allowlisted identifier names, fixed labels and value-kind counts only; never values' } },
   card: { bytes: null, sha256Before: null, unchanged: null },
   bundle: null,
   gates: { importedInTempDataOnly: false, isolatedConsentGranted: false, shortLeaseIssued: false, bundleFetchedWithLeaseHeader: false, externalRequestsBlocked: 0, dialogsDismissed: 0, tempDataCleaned: null, fatal: null },
@@ -778,6 +834,7 @@ async function main() {
       posted: telemetryCount(rawResult.hostEventsPosted) ?? 0, sent: (Array.isArray(rawResult.hostEventsSent) ? rawResult.hostEventsSent : []).filter((name) => HOST_LIFECYCLE_SCHEDULE.some((entry) => entry.event === name)).slice(0, HOST_LIFECYCLE_SCHEDULE.length),
     },
     hostChatUpdate: { mode: 'post-ACK', syntheticAssistantOnly: true, revision: HOST_CHAT_UPDATE.revision, delayMs: HOST_CHAT_UPDATE.delayMs, posted: hostChatUpdatesPosted, payloadLoggedOrPersisted: false },
+    propertyReadTracing: { active: latestTelemetry !== undefined && latestTelemetry.propertyReads !== undefined, labels: [...CARD_STAGE_FACADE_PROPERTY_READ_LABELS], kinds: [...CARD_STAGE_FACADE_PROPERTY_READ_KINDS], limits: { ...CARD_STAGE_FACADE_PROPERTY_READ_LIMITS }, nameOnly: true },
     hostEvidence: {
       canaryUnchanged: host.canary === 'host-canary-original', hostLocalUnchanged: host.hostLocal === 'host-original' && host.hostLocalKeys === 1,
       hostSessionUnchanged: host.hostSession === 'host-session-original' && host.hostSessionKeys === 1, bodyChildren: typeof host.bodyChildren === 'number' ? host.bodyChildren : null,
@@ -797,6 +854,7 @@ async function main() {
     console.log('    sample#' + sample.sequence + (sample.final ? ' final' : '') + ' @' + sample.elapsedMs + 'ms (sinceFinish=' + sample.sinceFinishMs + 'ms): windowErrors=' + sample.errors.windowErrors + ' rejections=' + sample.errors.unhandledRejections + ' errorEntries=' + sample.errors.entries.length + ' | timers scheduled=' + sample.timers.scheduled + ' fired=' + sample.timers.fired + ' cleared=' + sample.timers.cleared + ' pending=' + sample.timers.pending + ' intervals=' + sample.timers.intervalsScheduled + '/' + sample.timers.intervalTicks + ' maxDelay=' + sample.timers.maxDelayMs + ' delays>=1s=' + sample.timers.delaysAtLeast1s + ' >=5s=' + sample.timers.delaysAtLeast5s + ' capped=' + sample.timers.trackingCapped + ' | dom elements=' + sample.dom.elementCount + ' delta=' + sample.dom.elementDelta + ' text=' + sample.dom.textLength + ' delta=' + sample.dom.textDelta + ' sinceComplete=' + sample.dom.sinceCompleteElementDelta + '/' + sample.dom.sinceCompleteTextDelta + ' mutations=' + sample.dom.mutations + ' added=' + sample.dom.addedElements + ' removed=' + sample.dom.removedElements + ' | jquery=' + sample.jquery.active + ' ready=' + sample.jquery.ready);
     console.log('      timers detail: pendingTimeouts=' + sample.timers.pendingTimeouts + ' pendingIntervals=' + sample.timers.pendingIntervals + ' scheduledDelayBuckets=' + JSON.stringify(sample.timers.delayBuckets) + ' pendingDelayBuckets=' + JSON.stringify(sample.timers.pendingDelayBuckets) + ' lastScheduledDelaysMs=' + JSON.stringify(sample.timers.lastScheduledDelaysMs));
     if (sample.windowGlobals) console.log('      windowGlobals: observed=' + sample.windowGlobals.observed + ' baselineOwnNames=' + sample.windowGlobals.baselineCount + ' added=' + JSON.stringify(sample.windowGlobals.added) + ' omitted=' + sample.windowGlobals.omitted);
+    if (sample.propertyReadStats) console.log('      propertyReads: total=' + sample.propertyReadStats.total + ' recorded=' + sample.propertyReadStats.recorded + ' unique=' + sample.propertyReadStats.unique + ' missing(undefined)=' + sample.propertyReadStats.missing + ' droppedNames=' + sample.propertyReadStats.droppedNames + ' droppedReads=' + sample.propertyReadStats.droppedReads + ' excludedSensitive=' + sample.propertyReadStats.excludedReads + ' capped=' + sample.propertyReadStats.trackingCapped);
   }
   for (const sample of telemetrySnapshots.filter((entry) => entry.dom.structure !== null)) {
     const structure = sample.dom.structure;
@@ -806,6 +864,11 @@ async function main() {
     console.log('      selectors present: ' + Object.entries(structure.selectors).filter(([, value]) => value).map(([selector]) => selector).join(', ') + ' | absent: ' + Object.entries(structure.selectors).filter(([, value]) => !value).map(([selector]) => selector).join(', '));
   }
   if (latestTelemetry) {
+    const reads = latestTelemetry.propertyReads || [];
+    const missingReads = reads.filter((entry) => entry.kinds.undefined > 0);
+    console.log('    propertyReads(last): unique=' + reads.length + ' | missing/undefined=' + missingReads.length + ' name(s)');
+    for (const entry of reads) console.log('      read ' + entry.label + '.' + entry.name + ' x' + entry.count + ' kinds=' + JSON.stringify(entry.kinds) + (entry.kinds.undefined > 0 ? ' MISSING' : ''));
+    for (const entry of missingReads) console.log('      missing/undefined read: ' + entry.label + '.' + entry.name + ' x' + entry.kinds.undefined + ' of ' + entry.count);
     for (const entry of latestTelemetry.errors.entries) console.log('    async[' + entry.kind + '] ' + entry.code + ' ' + entry.name + (entry.symbol ? ' ' + entry.symbol : '') + (entry.api ? ' api=' + entry.api : '') + (entry.value ? ' (' + entry.value + ')' : '') + (entry.line !== null ? ' @' + entry.line + ':' + entry.column : '') + ' x' + entry.count);
     console.log('    native globals present: ' + Object.entries(latestTelemetry.globals).filter(([, value]) => value === true).map(([name]) => name).join(', ') + ' | TavernHelper=' + latestTelemetry.globals.TavernHelper + ' | unrecordedErrorOccurrences=' + latestTelemetry.errors.unrecorded);
   }
@@ -821,7 +884,7 @@ async function main() {
   console.log('    chatUpdates: atAck=' + JSON.stringify(ackChatUpdates) + ' latest=' + JSON.stringify(hostChatUpdates) + ' | synthetic revision ' + HOST_CHAT_UPDATE.revision + '@' + HOST_CHAT_UPDATE.delayMs + 'ms posted=' + hostChatUpdatesPosted + ' applied=' + report.gates.chatUpdateApplied);
 }
 
-export { sanitizeDelayBuckets, sanitizeDomStructure, sanitizeTelemetry, sanitizeWindowGlobals, formatStructureElement };
+export { sanitizeDelayBuckets, sanitizeDomStructure, sanitizePropertyReadStats, sanitizePropertyReads, sanitizeTelemetry, sanitizeWindowGlobals, formatStructureElement };
 
 async function runCli() {
   const startedAt = Date.now();

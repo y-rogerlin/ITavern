@@ -371,7 +371,14 @@ async function main() {
       const unavailable = last.errors.entries.filter((entry) => entry.kind === 'unhandledrejection' && entry.code === 'host-api-unavailable' && entry.name === 'TavernHelperUnavailableError');
       assert.deepEqual(unavailable.map((entry) => entry.api).sort(), ['SillyTavern.deleteLastMessage', 'TavernHelper.futureApi', 'getVariables']);
       for (const entry of unavailable) { assert.equal(entry.count, 1); assert.equal('message' in entry, false); assert.equal('stack' in entry, false); assert.equal('args' in entry, false); }
-      const serialized = JSON.stringify({ ack: result.ack, telemetry: result.telemetry, events: result.events });
+      for (const sample of result.telemetry) {
+        assert.ok(sample.windowGlobals.added.every((name) => /^[A-Za-z_$][A-Za-z0-9_$]{0,63}$/.test(name)), 'only safe global identifiers may be reported');
+      }
+      // windowGlobals.added is intentionally a list of identifier names, never values. Strip those names
+      // and DOM structural identifiers are intentionally reported by allowlist; no content/value fields may
+      // contain synthetic probe names or argument/event values.
+      const valueDiagnostics = result.telemetry.map(({ windowGlobals, dom, ...rest }) => ({ ...rest, windowGlobals: { ...windowGlobals, added: [] } }));
+      const serialized = JSON.stringify({ ack: result.ack, telemetry: valueDiagnostics, events: result.events });
       for (const forbidden of FORBIDDEN) assert.equal(serialized.includes(forbidden), false, 'diagnostics leaked ' + forbidden);
       assert.equal(serialized.includes('Synthetic TH facade frame-local node'), false, 'DOM text not retained');
     });

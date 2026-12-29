@@ -109,3 +109,9 @@ Closing the preview now explicitly best-effort revokes the lease through authent
 - Earlier element +1 was only a non-rendered `<script>` inserted under head, not card UI. Visible body remains stage plus baseline scripts; no ST selector roots, shadow roots or custom elements.
 - Script adds window names AutoCardUpdaterAPI, ACU_Visualizer_Refresh and uscript bridge markers. Timers are one-shot only: scheduled51/fired50/pending1, delay buckets mostly 50ms plus6 up to2000ms; final pending one in<=2000 and burst polling drains. No intervals or cleared timers.
 - Therefore current prototype registers polling/bridge scaffolding only and waits on host initialization. Zero generated UI or interactive card surface; next investigate facade property reads/init predicates rather than counting DOM nodes. Diagnostic only, not production.
+
+### 2026-12-29 clean-room upstream research and read tracing
+
+- Upstream review: TavernHelper docs list script/events, variables, worldbooks, chat messages, generation, regex, presets, characters, audio and Slash commands. JS-Slash-Runner is PolyForm Noncommercial 1.0.0; do not copy implementation. See UPSTREAM-RESEARCH.md.
+- Real-card one run with value-free read trace: ACK1/1, 0 errors,10/10 helper calls success,5 active listeners, revision2 delivered; still no visible UI. 180 reads/42 unique names/23 undefined reads across10 names. Missing reads include window.saveSettings x2, saveSettingsDebounced x2, toastr x1, bridge marker/original helper probes and jQuery feature probes. No single missing read conclusively blocks startup; bridge installed then polls.
+- Important type correction: SillyTavern.chat/chatId undefined properties currently yield callable stubs, so scripts' typeof/function checks can pass without real host data. Replace these with accurate typed projections rather than generic function fallback before broader runtime work.
