@@ -54,3 +54,7 @@ This matrix records what is wired into the running product. A passing pure modul
 ### v1.15.1 correction
 
 Closing the preview now explicitly best-effort revokes the lease through authenticated host API; TTL stays as fallback on network failure.
+
+### v1.16.0
+
+- Host-only lease-gated runtime bundle reader exists for enabled helper scripts; no execution/loading into stage yet, inline scripts excluded pending separate permission.
