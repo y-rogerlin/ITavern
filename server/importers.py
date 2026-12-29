@@ -348,6 +348,25 @@ def normalize_character(obj: dict, fmt: str, filename: str, file_id: str, raw_sh
     extensions = inner.get("extensions") if isinstance(inner.get("extensions"), dict) else {}
     regex_scripts = extensions.get("regex_scripts") if isinstance(extensions.get("regex_scripts"), list) else []
     js_ext = extensions.get("js_extensions") if isinstance(extensions.get("js_extensions"), list) else []
+    # TavernHelper nests its bundle as [["scripts", [{...content...}]], ["variables", {...}]].
+    # Count metadata only; script bodies stay in the original raw card and are never executed here.
+    tavern_scripts: list[dict] = []
+    def _collect_tavern_bundles(node, depth=0):
+        if depth > 5:
+            return
+        if isinstance(node, dict):
+            if node.get("type") == "script" and isinstance(node.get("content"), str):
+                tavern_scripts.append({"name": str(node.get("name") or "未命名脚本"), "bytes": len(node["content"].encode("utf-8")), "enabled": node.get("enabled") is not False})
+                return
+            for value in node.values():
+                if isinstance(value, (list, dict)):
+                    _collect_tavern_bundles(value, depth + 1)
+        elif isinstance(node, list):
+            for value in node:
+                _collect_tavern_bundles(value, depth + 1)
+    _collect_tavern_bundles(extensions.get("tavern_helper"))
+    tavern_bytes = sum(item["bytes"] for item in tavern_scripts)
+    tavern_enabled = sum(1 for item in tavern_scripts if item["enabled"])
     known_fields = {
         "name", "char_name", "description", "personality", "scenario", "first_mes", "first_message",
         "alternate_greetings", "mes_example", "creator_notes", "system_prompt", "post_history_instructions",
@@ -371,6 +390,7 @@ def normalize_character(obj: dict, fmt: str, filename: str, file_id: str, raw_sh
         "mesExample": _as_text(inner.get("mes_example", inner.get("msg_example", ""))),
         "previewText": _excerpt(preview_source),
         "regexCount": len(regex_scripts),
+        "scriptBundles": {"tavernHelper": len(tavern_scripts), "tavernHelperEnabled": tavern_enabled, "tavernHelperBytes": tavern_bytes},
         "source": {
             "file": filename, "format": fmt_label, "size": size_label, "hash": raw_sha256[:12],
             "imported": "刚刚", "unknown": len(unknown_fields), "rawFileId": file_id,
@@ -720,16 +740,25 @@ def _row_for_payload(payload: dict, base: dict, fmt: str, filename: str) -> dict
             mapping.append(["data.mes_example", "示例对话", "保真"])
         if book:
             mapping.append(["data.character_book", f"内嵌世界书 {len(book['entries'])} 条", "归一化"])
+        bundles = ch.get("scriptBundles") or {}
+        tavern_count = int(bundles.get("tavernHelper") or 0)
+        tavern_bytes = int(bundles.get("tavernHelperBytes") or 0)
         if regex:
-            mapping.append(["extensions.regex_scripts", f"正则脚本 {len(regex)} 条", "保真 · 暂不执行"])
+            mapping.append(["extensions.regex_scripts", f"正则脚本 {len(regex)} 条", "默认未受信 · 可在设置授权"])
         if jsext:
             mapping.append(["extensions.js_extensions", f"JS 扩展 {len(jsext)} 个", "仅保留 · 不执行"])
+        if tavern_count:
+            mapping.append(["extensions.tavern_helper", f"TavernHelper 脚本 {tavern_count} 个（{max(1, round(tavern_bytes / 1024))} KB）", "仅保留 · 不执行"])
         for u in ch["source"].get("unknownFields", [])[:12]:
             mapping.append([f"未知字段 {u}", "原扩展字段", "原样保留"])
         row["mappingRows"] = mapping
         row["unknownNames"] = ch["source"].get("unknownFields", [])
+        if regex:
+            row["warnings"].append(f"内嵌正则 {len(regex)} 条默认未受信；确认来源可信后，可在「设置 → 功能开关 → 角色卡兼容」开启。只执行受支持的正则替换，不执行任意 JS。")
         if jsext:
             row["warnings"].append(f"内嵌 JS 扩展 {len(jsext)} 个已保留原文，但当前版本不会执行扩展代码。")
+        if tavern_count:
+            row["warnings"].append(f"内嵌 TavernHelper 脚本 {tavern_count} 个（约 {max(1, round(tavern_bytes / 1024))} KB）不会执行；依赖这些脚本的按钮、表单、状态更新或章节选择不可用，不能仅靠信任正则恢复。")
         if unknown:
             row["warnings"].append(f"未知字段 {unknown} 个已原样保留在角色原始 JSON 中。")
         if not ch["greetings"] or ch["greetings"] == ["（这个角色卡没有开场白。）"]:
