@@ -233,7 +233,7 @@ export async function streamChat(payload: unknown, handlers: SSEHandlers, signal
   } finally {
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
-  if (!finished) handlers.onDone?.({});
+  if (!finished) throw new ApiError('模型连接提前中断，本次回复未完成', 502, null, 'incomplete_stream');
 }
 
 // ---------- Declarative card widget state/actions (rich card messages only) ----------

@@ -15,7 +15,7 @@ const settings = useSettingsStore();
 const toast = useToastStore();
 const count = computed(() => chat.contextData?.total ?? 0);
 const windowSize = computed(() => chat.contextData?.window ?? 8192);
-const canSend = computed(() => !!chat.composer.trim() && !chat.isStreaming && !!chat.contextData?.resolvedConfig && !!(chat.contextData?.configId || chat.contextData?.directProviderId));
+const canSend = computed(() => !!chat.composer.trim() && !chat.isBusy && !!chat.contextData?.resolvedConfig && !!(chat.contextData?.configId || chat.contextData?.directProviderId));
 const drawCommand = computed(() => /^\/画(?:\s|$)/.test(chat.composer.trim()));
 
 const composerInput = ref<HTMLTextAreaElement | null>(null);
@@ -26,7 +26,10 @@ const recordingElapsed = ref(0);
 const recorder = ref<MediaRecorder | null>(null);
 const micStream = ref<MediaStream | null>(null);
 let recordingTimer: ReturnType<typeof setInterval> | null = null;
-let discardOnStop = false;
+let alive = true;
+let micRequestSeq = 0;
+let pendingMicToken = 0;
+let cancelActiveRecording: (() => void) | null = null;
 
 const uploadingAudio = ref(0);
 const pendingTranscripts = new Set<string>();
@@ -124,56 +127,90 @@ function refreshReplyOptions() {
   void replyOptions.load(sid, last.id, route, `${last.updatedAt || ''}|${last.activeSwipe}`, true).catch(() => {});
 }
 
-function stopMic() {
+function stopRecordingTracks(stream: MediaStream | null) {
+  stream?.getTracks().forEach((t) => t.stop());
+}
+function clearRecordingUi() {
   clearRecordingTimer();
-  try { if (recorder.value && recorder.value.state !== 'inactive') recorder.value.stop(); } catch { /* recorder already stopped */ }
-  micStream.value?.getTracks().forEach((t) => t.stop());
-  micStream.value = null;
   recording.value = false;
   recordingElapsed.value = 0;
 }
+/** Cancel an in-flight permission request or active capture without uploading its bytes. */
+function discardRecording() {
+  micRequestSeq += 1;
+  pendingMicToken = 0;
+  const cancel = cancelActiveRecording;
+  cancelActiveRecording = null;
+  cancel?.();
+  clearRecordingUi();
+}
+/** User stop: finalize this capture so its onstop uploads against the captured origin. */
+function stopMic() {
+  clearRecordingTimer();
+  const rec = recorder.value;
+  recording.value = false;
+  if (rec && rec.state !== 'inactive') {
+    try { rec.stop(); } catch { /* onstop/onerror performs cleanup */ }
+  } else {
+    cancelActiveRecording?.();
+    cancelActiveRecording = null;
+  }
+}
 async function toggleRecording() {
   if (recording.value) { stopMic(); return; }
+  if (pendingMicToken) { discardRecording(); return; }
   if (!hasSttBinding.value) {
     toast.notify('请先绑定语音转文字模型', { kind: 'error' });
     void chat.openMediaSettings();
     return;
   }
+  const request = ++micRequestSeq;
+  pendingMicToken = request;
+  const originSid = session.activeId || '';
   try {
     const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    const originSid = session.activeId || '';
-    discardOnStop = false;
-    micStream.value = stream;
+    if (!alive || request !== pendingMicToken || request !== micRequestSeq) {
+      stopRecordingTracks(stream);
+      return;
+    }
+    pendingMicToken = 0;
     const rec = new MediaRecorder(stream, { ...(MediaRecorder.isTypeSupported('audio/webm;codecs=opus') ? { mimeType: 'audio/webm;codecs=opus' } : {}) });
     const chunks: BlobPart[] = [];
     let failed = false;
+    let cancelled = false;
     rec.ondataavailable = (e) => { if (e.data.size) chunks.push(e.data); };
     rec.onstop = () => {
-      stream.getTracks().forEach((t) => t.stop());
+      stopRecordingTracks(stream);
       if (micStream.value === stream) micStream.value = null;
       if (recorder.value === rec) {
-        clearRecordingTimer();
         recorder.value = null;
-        recording.value = false;
-        recordingElapsed.value = 0;
+        cancelActiveRecording = null;
+        clearRecordingUi();
       }
-      if (discardOnStop || failed) return;
+      if (cancelled || failed || !alive) return;
       const mime = (rec.mimeType || 'audio/webm').split(';')[0];
       const blob = new Blob(chunks, { type: mime || 'audio/webm' });
       void uploadAudio(blob, mime, 'recorded.' + (mime.includes('ogg') ? 'ogg' : mime.includes('mp4') ? 'm4a' : 'webm'), originSid);
     };
     rec.onerror = () => {
       failed = true;
-      stream.getTracks().forEach((t) => t.stop());
+      stopRecordingTracks(stream);
       if (micStream.value === stream) micStream.value = null;
       if (recorder.value === rec) {
-        clearRecordingTimer();
         recorder.value = null;
-        recording.value = false;
-        recordingElapsed.value = 0;
-        toast.notify('录音失败，请检查麦克风权限', { kind: 'error' });
+        cancelActiveRecording = null;
+        clearRecordingUi();
+        if (alive && !cancelled) toast.notify('录音失败，请检查麦克风权限', { kind: 'error' });
       }
     };
+    cancelActiveRecording = () => {
+      cancelled = true;
+      stopRecordingTracks(stream);
+      if (micStream.value === stream) micStream.value = null;
+      if (recorder.value === rec) recorder.value = null;
+      if (rec.state !== 'inactive') { try { rec.stop(); } catch { /* already stopped */ } }
+    };
+    micStream.value = stream;
     recorder.value = rec;
     recording.value = true;
     recordingElapsed.value = 0;
@@ -182,10 +219,10 @@ async function toggleRecording() {
     clearRecordingTimer();
     recordingTimer = setInterval(() => { if (recording.value) recordingElapsed.value = Math.floor((Date.now() - startedAt) / 1000); }, 250);
   } catch {
-    recording.value = false;
-    micStream.value?.getTracks().forEach((t) => t.stop());
-    micStream.value = null;
-    toast.notify('无法访问麦克风，可上传音频', { kind: 'error' });
+    if (request === pendingMicToken) {
+      pendingMicToken = 0;
+      if (alive) toast.notify('无法访问麦克风，可上传音频', { kind: 'error' });
+    }
   }
 }
 function blobToDataUrl(blob: Blob) {
@@ -234,7 +271,7 @@ async function onAudioPicked(e: Event) {
 watch(() => session.activeId, () => {
   pendingTranscripts.clear();
   cancelAutoSend(false);
-  if (recording.value) stopMic();
+  discardRecording();
   void media.ensureSession().catch(() => {});
 }, { immediate: true });
 watch(() => media.jobs, (list) => {
@@ -254,8 +291,8 @@ watch(() => media.jobs, (list) => {
   }
 }, { deep: true });
 onBeforeUnmount(() => {
-  discardOnStop = true;
-  stopMic();
+  alive = false;
+  discardRecording();
   cancelAutoSend(false);
   media.stopPolling();
 });

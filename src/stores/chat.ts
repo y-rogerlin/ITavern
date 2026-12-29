@@ -30,6 +30,7 @@ interface GenerationOrigin {
 export const useChatStore = defineStore('chat', () => {
   const composer = ref('');
   const streamingId = ref<string | null>(null);
+  const turnStarting = ref(false);
   const streamAbort = ref<AbortController | null>(null);
   const error = ref('');
   const authorNoteOn = ref(false);
@@ -42,6 +43,7 @@ export const useChatStore = defineStore('chat', () => {
   const backstageTab = ref<'overview' | 'calls' | 'media' | 'automation'>('overview');
   const mobileConvsOpen = ref(false);
   const isStreaming = computed(() => !!streamingId.value);
+  const isBusy = computed(() => isStreaming.value || turnStarting.value);
   const lastAssistant = computed(() => {
     const session = useSessionStore();
     for (let i = session.messages.length - 1; i >= 0; i--) if (session.messages[i].role === 'assistant') return session.messages[i];
@@ -124,11 +126,11 @@ export const useChatStore = defineStore('chat', () => {
     if (!text) return;
     const notices: string[] = [];
     if (auto.autoIllustrate) {
-      try { await media.submit({ kind: 'image', messageId: target.id, prompt: `为这段故事配一张插画，柔和叙事氛围。画面内容：${text.slice(0, 900)}`, automation: 'illustrate', placement: { slot: 'inline', target: 'current_reply', anchor: 'end', owner: 'current_speaker' } }); }
+      try { await media.submit({ sessionId: sid, kind: 'image', messageId: target.id, prompt: `为这段故事配一张插画，柔和叙事氛围。画面内容：${text.slice(0, 900)}`, automation: 'illustrate', placement: { slot: 'inline', target: 'current_reply', anchor: 'end', owner: 'current_speaker' } }); }
       catch (err) { const msg = err instanceof Error ? err.message : String(err); if (!/冷却|预算/.test(msg)) notices.push('自动配图：' + msg); }
     }
     if (auto.autoNarrate) {
-      try { await media.submit({ kind: 'tts', messageId: target.id, text: text.slice(0, 11800), automation: 'narrate' }); }
+      try { await media.submit({ sessionId: sid, kind: 'tts', messageId: target.id, text: text.slice(0, 11800), automation: 'narrate' }); }
       catch (err) { const msg = err instanceof Error ? err.message : String(err); if (!/冷却|预算|去重/.test(msg)) notices.push('自动朗读：' + msg); }
     }
     await media.refresh(sid, true).catch(() => {});
@@ -198,9 +200,11 @@ export const useChatStore = defineStore('chat', () => {
 
   async function sendMessage() {
     const session = useSessionStore();
-    if (streamingId.value) return;
+    if (streamingId.value || turnStarting.value) return;
     const rawText = composer.value.trim();
     if (!rawText) return;
+    turnStarting.value = true;
+    try {
     // `/画 <画面描述>` stays a normal turn, but the visible user text drops the command and the image is embedded in this reply.
     const drawMatch = rawText.match(/^\/画\s+([\s\S]+)$/);
     const drawPrompt = drawMatch ? drawMatch[1].trim() : '';
@@ -247,16 +251,18 @@ export const useChatStore = defineStore('chat', () => {
       useToastStore().notify(msg, { kind: 'error' });
       if (!userMsg && stillHere() && !composer.value.trim()) composer.value = rawText;
     }
+    } finally { turnStarting.value = false; }
   }
 
   async function regenerateMessage(id: string) {
     const session = useSessionStore();
-    if (streamingId.value) return;
+    if (streamingId.value || turnStarting.value) return;
     const sid = session.activeId;
     if (!sid) return;
     const target = session.messages.find((m) => m.id === id);
     if (!target || target.role !== 'assistant') return;
     if (!connectionPayload(contextData.value)) { fail('当前会话没有可用的对话模型或配置'); return; }
+    turnStarting.value = true;
     error.value = '';
     const oldLen = target.candidates.length;
     target.candidates.push('');
@@ -271,17 +277,18 @@ export const useChatStore = defineStore('chat', () => {
     } catch (err: any) {
       rollback();
       if (stillHere()) fail(err instanceof Error ? err.message : String(err));
-    }
+    } finally { turnStarting.value = false; }
   }
 
   async function continueMessage(id: string) {
     const session = useSessionStore();
-    if (streamingId.value) return;
+    if (streamingId.value || turnStarting.value) return;
     const sid = session.activeId;
     if (!sid) return;
     const target = session.messages.find((m) => m.id === id);
     if (!target || target.role !== 'assistant') return;
     if (!connectionPayload(contextData.value)) { fail('当前会话没有可用的对话模型或配置'); return; }
+    turnStarting.value = true;
     error.value = '';
     const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
     try {
@@ -290,6 +297,7 @@ export const useChatStore = defineStore('chat', () => {
       if (!stillHere()) return;
       await runStream(sid, target, ctx, 'continue');
     } catch (err: any) { if (stillHere()) fail(err instanceof Error ? err.message : String(err)); }
+    finally { turnStarting.value = false; }
   }
   function stopGeneration() { streamAbort.value?.abort(); }
   /** Open the chat backstage directly on its settings-bearing media tab. */
@@ -436,5 +444,5 @@ export const useChatStore = defineStore('chat', () => {
     const next = updater({ ...(s.appearance || {}) });
     await session.updateSession(s.id, { appearance: next });
   }
-  return { composer, streamingId, error, authorNoteOn, authorNote, contextData, contextLoading, inspectorOpen, fullscreen, backstageOpen, backstageTab, mobileConvsOpen, isStreaming, lastAssistant, lastUsage, refreshContext, setBusy, sendMessage, regenerateMessage, continueMessage, stopGeneration, openMediaSettings, swipeMessage, editMessage, toggleInclude, deleteMessage, branchMessage, switchConversation, createConversation, startChatForCharacter, deleteConversation, updateSessionAppearance };
+  return { composer, streamingId, error, authorNoteOn, authorNote, contextData, contextLoading, inspectorOpen, fullscreen, backstageOpen, backstageTab, mobileConvsOpen, isStreaming, isBusy, lastAssistant, lastUsage, refreshContext, setBusy, sendMessage, regenerateMessage, continueMessage, stopGeneration, openMediaSettings, swipeMessage, editMessage, toggleInclude, deleteMessage, branchMessage, switchConversation, createConversation, startChatForCharacter, deleteConversation, updateSessionAppearance };
 });

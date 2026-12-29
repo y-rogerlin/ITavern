@@ -46,3 +46,10 @@ Applied with automatic systemd rollback guard:
 - Service restarted successfully, NRestarts=0, recent warning journal empty. `/`→302 login, `/login`→200, unauth `/api/plugins`→401, bad native token→401, health `1.16.0 / auth required`. Service uid cannot write backend/main.py or master.key but can read both and write data/plugins and auth.json. Thus DB/key decryption and password change remain functional; plugin install destination under data/plugins remains writable. A destructive plugin UI operation was not performed on production in this change.
 
 Not yet closed in P3-A: public transport is still HTTP :8000; host firewall/SSH/cloud security-group changes require an operator-safe access plan and were not modified. Backup retention/cleanup not performed. A deploy process must now use root/controlled user rather than writing as ubuntu; rollback to old deployment script requires coordinated ownership decision, do not chown production back to777.
+
+## P3-C work-in-progress source fixes (not yet deployed during host hardening)
+
+- Chat frontend now single-flights send/regenerate/continue across awaited preflight via turnStarting; canSend uses isBusy. Preview EOF without a done event throws incomplete_stream instead of calling onDone; backend streaming also rejects upstream EOF lacking [DONE] or finish_reason and records error rather than emitting success done.
+- Automatic illustration/TTS requests explicitly carry origin sessionId; microphone capture uses request tokens and per-capture cancel closure so unmount, session switch, late getUserMedia permission, start/stop races discard stale bytes and stop tracks. Partial interrupted assistant output is persisted with stopped flag/status as incomplete (not as successful complete).
+- Existing typecheck/build and chat workspace Edge14/14 passed after frontend changes; backend.test_backend rerun recorded separately. Dedicated automated race/fault tests for late mic permission, double-send guard, auto-media origin switch, and upstream EOF are still required before deployment; do not count P3-C complete yet.
+

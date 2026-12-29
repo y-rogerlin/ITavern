@@ -1623,9 +1623,15 @@ class Handler(BaseHTTPRequestHandler):
                 first_token_ms = max(0, int((time.monotonic() - started) * 1000))
         try:
             if stream_enabled:
+                terminal_seen = False
                 for event in upstream.iter_sse_data(resp):
                     if event.get("__done__"):
+                        terminal_seen = True
                         break
+                    if isinstance(event, dict) and event.get("choices"):
+                        first_choice = event["choices"][0] if isinstance(event["choices"][0], dict) else {}
+                        if first_choice.get("finish_reason") is not None:
+                            terminal_seen = True
                     if isinstance(event, dict) and event.get("error") and not event.get("choices"):
                         err_obj = event["error"]
                         err_msg = err_obj.get("message") if isinstance(err_obj, dict) else str(err_obj)
@@ -1641,6 +1647,8 @@ class Handler(BaseHTTPRequestHandler):
                         if reasoning: out["reasoning"] = reasoning
                         if usage: out["usage"] = usage
                         self.wfile.write(b"data: " + _json_bytes(out) + b"\n\n"); self.wfile.flush()
+                if not terminal_seen and status == "ok":
+                    raise RuntimeError("上游流提前结束，未收到完成标记")
             else:
                 raw = resp.read(32 * 1024 * 1024)
                 try: obj = json.loads(raw.decode("utf-8", "replace"))
