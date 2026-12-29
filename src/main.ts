@@ -21,7 +21,8 @@ app.mount('#app');
 // revoked login can never be resurrected from the DOM or IndexedDB cache.
 window.addEventListener('pageshow', (event) => {
   if (!event.persisted) return;
-  fetch('/api/bootstrap', { credentials: 'same-origin', cache: 'no-store' }).then((res) => {
+  // Revalidate through the lightweight endpoint: a bfcache restore must not re-download heavy catalogs.
+  fetch('/api/bootstrap/lite', { credentials: 'same-origin', cache: 'no-store' }).then((res) => {
     if (res.status !== 401) return;
     const next = window.location.pathname + window.location.search + window.location.hash;
     window.location.replace('/login?next=' + encodeURIComponent(next || '/'));

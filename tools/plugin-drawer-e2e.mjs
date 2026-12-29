@@ -21,14 +21,15 @@ async function main(){
  const installed=await api('/api/plugins/install',{method:'POST',body:JSON.stringify({id:'stage'})}); assert.equal(installed.plugin.id,'stage');
  browser=await chromium.launch({headless:true,executablePath:EDGE,args:['--disable-background-networking']}); const context=await browser.newContext({viewport:{width:1440,height:900}}); const page=await context.newPage(); page.setDefaultTimeout(12000);
  page.on('pageerror',e=>pageErrors.push(String(e)));page.on('console',m=>{if(m.type()==='error')consoleErrors.push(m.text());});
- let delayed=false; await page.route('**/api/bootstrap',async(route)=>{if(!delayed){delayed=true;await sleep(700);}await route.continue();});
+ let delayed=false; await page.route('**/api/bootstrap/progress',async(route)=>{if(!delayed){delayed=true;await sleep(700);}await route.continue();});
  const shots=path.join(ROOT,'screenshots');fs.mkdirSync(shots,{recursive:true});
- await step('真实首屏载入显示确定进度条：后端 bootstrap 延迟期间显示阶段、进度值和已填充轨道，完成后卸载',async()=>{
+ await step('真实首屏载入：进度流延迟期间显示不确定轨道与真实连接阶段（不伪造百分比），完成后卸载',async()=>{
   await page.goto(base,{waitUntil:'domcontentloaded'}); const loading=page.locator('[data-testid="app-loading"]'); await loading.waitFor({state:'visible',timeout:5000});
-  const first=await loading.evaluate(el=>{const bar=el.querySelector('[role=progressbar]'),fill=bar?.querySelector('i');return {value:Number(bar?.getAttribute('aria-valuenow')),width:fill?.getBoundingClientRect().width||0,rail:bar?.getBoundingClientRect().width||0,text:el.textContent||''};});
-  assert.ok(first.value>0&&first.value<100,'progress starts determinate while loading: '+JSON.stringify(first));assert.ok(first.width>0&&first.width<first.rail,`bar fill shown inside rail: ${first.width}/${first.rail}`);assert.ok(first.text.includes('正在载入工作台')&&/连接本地服务|读取数据库|解析回复/.test(first.text));assert.ok(!first.text.includes('NaN'));
+  const first=await loading.evaluate(el=>{const bar=el.querySelector('[role=progressbar]'),fill=bar?.querySelector('i');return {value:bar?.getAttribute('aria-valuenow')??null,indeterminate:!!bar?.classList.contains('is-indeterminate'),width:fill?.getBoundingClientRect().width||0,rail:bar?.getBoundingClientRect().width||0,text:el.textContent||''};});
+  assert.equal(first.value,null,'no fake percentage before the first measured server stage: '+JSON.stringify(first));assert.equal(first.indeterminate,true,'waiting state uses the indeterminate bar');assert.ok(first.width>0&&first.width<first.rail,`bar fill shown inside rail: ${first.width}/${first.rail}`);assert.ok(first.text.includes('正在载入工作台')&&first.text.includes('连接本地服务')&&first.text.includes('等待本地服务回应'));assert.ok(!first.text.includes('NaN'));
   await page.screenshot({path:path.join(shots,'v3.2-loading-progress.png')});
   await page.waitForFunction(()=>window.__itavern?.app?.loaded===true,null,{timeout:16000});await loading.waitFor({state:'detached'});assert.equal(await page.evaluate(()=>window.__itavern.app.loadProgress),100);
+  assert.ok((await page.evaluate(()=>window.__itavern.app.loadStages.map((s)=>s.percent))).includes(43),'measured server stages were painted before completion');
  });
  await step('点击顶栏「插件」在主工作区直接展示普通页面：顶部导航保留、无遮罩/弹窗/底部抽屉；默认因已有插件显示「已安装」',async()=>{
   await page.evaluate(()=>{const s=window.__itavern.settings;s.prefs.theme='custom';s.prefs.customTheme={accent:'#33CCAA',canvas:'#081A18',panel:'#123333',text:'#EEFFEE'};s.updateUiBg({kind:'custom',custom:'data:image/svg+xml,%3Csvg xmlns=%22http://www.w3.org/2000/svg%22 width=%2216%22 height=%2216%22%3E%3Crect width=%2216%22 height=%2216%22 fill=%22%231b6b61%22/%3E%3C/svg%3E',paletteSynced:true});s.apply();});await sleep(100);

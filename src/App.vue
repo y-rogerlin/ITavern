@@ -2,6 +2,7 @@
 import { computed, onBeforeUnmount, onMounted, watch } from 'vue';
 import { useAppStore } from './stores/app';
 import { useSettingsStore } from './stores/settings';
+import { useCatalogStore } from './stores/catalog';
 import { useChatStore } from './stores/chat';
 import { useToastStore } from './stores/toast';
 import { useImportStore } from './stores/import';
@@ -21,6 +22,7 @@ import CommandPalette from './components/CommandPalette.vue';
 
 const app = useAppStore();
 const settings = useSettingsStore();
+const catalog = useCatalogStore();
 const chat = useChatStore();
 const toast = useToastStore();
 const imports = useImportStore();
@@ -45,6 +47,17 @@ const activeComponent = computed(() => {
   return views[app.view] || ChatView;
 });
 const connectedLabel = computed(() => settings.activeChatConfig?.name || '未选对话配置');
+// Chat only needs the lite session list and model settings; catalog-heavy workspaces wait for full data.
+const catalogViews = new Set(['library', 'import', 'worldbook', 'config', 'memory', 'compat']);
+const needsFullCatalog = computed(() => app.loaded && catalogViews.has(app.view) && !catalog.hydrated);
+const catalogBusy = computed(() => catalog.hydrating && !catalog.error);
+function retryCatalog() { void catalog.ensureFull().catch(() => { /* catalog.error carries the failure */ }); }
+watch(() => [app.loaded, app.view], () => {
+  if (app.loaded && (catalogViews.has(app.view) || app.commandOpen || app.settingsOpen)) retryCatalog();
+}, { immediate: true });
+watch(() => [app.commandOpen, app.settingsOpen], () => {
+  if (app.loaded && (app.commandOpen || app.settingsOpen) && !catalog.hydrated) retryCatalog();
+});
 function openConfig(tab: 'models' | 'presets' | 'configs') { app.configTab = tab; app.view = 'config'; }
 const importCount = computed(() => imports.rows.filter((r) => r.status === 'ready' || r.status === 'review' || r.status === 'error').length);
 
@@ -105,8 +118,9 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
       <div v-if="app.loading && !app.loaded" class="v-app-loading" role="status" aria-live="polite" data-testid="app-loading">
         <div class="v-app-loading-mark" aria-hidden="true">IT</div>
         <div class="v-app-loading-copy"><strong>正在载入工作台</strong><span>{{ app.loadPhase }}</span></div>
-        <div class="v-app-progress" role="progressbar" aria-label="工作台载入进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="app.loadProgress"><i :style="{ width: app.loadProgress + '%' }"></i></div>
-        <span class="v-app-progress-value mono">{{ app.loadProgress }}%</span>
+        <div class="v-app-progress" :class="{ 'is-indeterminate': app.loadIndeterminate }" role="progressbar" aria-label="工作台载入进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="app.loadIndeterminate ? undefined : app.loadProgress"><i :style="app.loadIndeterminate ? undefined : { width: app.loadProgress + '%' }"></i></div>
+        <span v-if="!app.loadIndeterminate" class="v-app-progress-value mono">{{ app.loadProgress }}%</span>
+        <span v-else class="v-app-progress-note">正在等待本地服务回应…</span>
       </div>
       <div v-else-if="app.error && !app.loaded" class="v-error-screen">
         <h1>无法连接 ITavern 后端</h1>
@@ -114,6 +128,16 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
         <pre>python -m backend.main --port 8765</pre>
         <p class="foot-note">启动后端后刷新本页。</p>
         <button class="btn btn-primary" @click="app.load()">重试</button>
+      </div>
+      <div v-else-if="needsFullCatalog" class="v-app-loading v-catalog-loading" role="status" aria-live="polite" data-testid="catalog-loading">
+        <div class="v-app-loading-mark" aria-hidden="true">IT</div>
+        <div class="v-app-loading-copy">
+          <strong>{{ catalog.error ? '完整目录暂时无法载入' : '正在载入完整目录' }}</strong>
+          <span>{{ catalog.error || (catalogBusy ? (catalog.phase || '正在读取角色详情、世界书、预设与记忆资料') : '正在读取角色详情、世界书、预设与记忆资料') }}</span>
+        </div>
+        <div v-if="!catalog.error" class="v-app-progress" :class="{ 'is-indeterminate': !catalog.progress }" role="progressbar" aria-label="完整目录载入进度" aria-valuemin="0" aria-valuemax="100" :aria-valuenow="catalog.progress || undefined"><i :style="catalog.progress ? { width: catalog.progress + '%' } : undefined"></i></div>
+        <button v-if="catalog.error" class="btn btn-primary btn-sm" type="button" data-testid="catalog-retry" @click="retryCatalog">重试载入目录</button>
+        <span class="foot-note">对话无需等待目录，可以继续使用。</span>
       </div>
       <template v-else-if="app.view === 'stage'">
         <iframe
@@ -128,7 +152,8 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
         <div v-else class="empty-block tall"><strong>剧情插件未启用，正在返回对话…</strong></div>
       </template>
       <component v-else :is="activeComponent" />
-      <div v-if="app.error && app.loaded" class="v-offline-banner" role="status">无法连接后端，当前显示本地缓存（会话列表与最近消息只读）· {{ app.error }}</div>
+      <div v-if="app.error && app.loaded" class="v-offline-banner" role="status">无法连接后端，当前显示本地缓存（会话列表与最近消息只读）· {{ app.error }} <button class="btn btn-secondary btn-sm" type="button" data-testid="offline-retry" @click="app.load()">重试连接</button></div>
+      <div v-if="app.loaded && catalog.error && !app.error" class="v-offline-banner v-catalog-banner" role="status" data-testid="catalog-error-banner">完整目录尚未载入（对话仍可继续使用）· {{ catalog.error }} <button class="btn btn-secondary btn-sm" type="button" data-testid="catalog-banner-retry" @click="retryCatalog">重试</button></div>
     </main>
     <div v-if="toast.text" class="v-toast" :class="'is-' + toast.kind" role="status" aria-live="polite">
       <span class="v-toast-text">{{ toast.text }}</span>
@@ -149,5 +174,12 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
 .v-app-loading-copy span { color: var(--text-3); font-size: 11px; }
 .v-app-progress { width: min(330px, 72vw); height: 5px; overflow: hidden; border-radius: 999px; background: rgba(255,236,220,.09); }
 .v-app-progress i { display: block; height: 100%; border-radius: inherit; background: linear-gradient(90deg, #b85c2c, var(--accent-hover), #ffd5ae); transition: width .26s ease; }
+.v-app-progress.is-indeterminate i { width: 36%; animation: v-boot-slide 1.15s ease-in-out infinite; }
+@keyframes v-boot-slide { 0% { transform: translateX(-120%); } 100% { transform: translateX(310%); } }
+@media (prefers-reduced-motion: reduce) { .v-app-progress.is-indeterminate i { animation-duration: 2.4s; } }
 .v-app-progress-value { color: #dba780; font-size: 10px; font-variant-numeric: tabular-nums; }
+.v-app-progress-note { color: var(--text-3); font-size: 10px; }
+.v-catalog-loading { min-height: calc(100dvh - 54px); }
+.v-catalog-loading .foot-note { margin-top: 2px; }
+.v-offline-banner .btn { margin-left: 6px; vertical-align: middle; }
 </style>

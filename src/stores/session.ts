@@ -4,6 +4,28 @@ import type { Message, Session } from '../types';
 import { get, post, patch, del } from '../services/api';
 import { cacheMessages, cacheSessionList, readCachedMessages } from '../composables/useChatPersistence';
 
+/** Lite session summaries omit appearance and may cap text; fill every field the chat UI reads. */
+function normalizeSession(raw: any): Session {
+  const src = raw && typeof raw === 'object' ? raw : {};
+  const count = Number(src.messageCount ?? src.message_count);
+  return {
+    ...src,
+    id: typeof src.id === 'string' || typeof src.id === 'number' ? String(src.id) : '',
+    charId: src.charId ?? src.char_id ?? null,
+    title: typeof src.title === 'string' && src.title ? src.title : '未命名会话',
+    preview: typeof src.preview === 'string' ? src.preview : '',
+    pinned: src.pinned === true || src.pinned === 1,
+    presetId: src.presetId ?? null,
+    configId: src.configId ?? null,
+    directProviderId: src.directProviderId ?? null,
+    memorySourceId: src.memorySourceId ?? null,
+    messageCount: Number.isFinite(count) ? count : 0,
+    ...(src.appearance && typeof src.appearance === 'object' ? { appearance: src.appearance } : { appearance: src.appearance ?? undefined }),
+    createdAt: typeof src.createdAt === 'string' ? src.createdAt : '',
+    updatedAt: typeof src.updatedAt === 'string' ? src.updatedAt : '',
+  };
+}
+
 export const useSessionStore = defineStore('session', () => {
   const sessions = ref<Session[]>([]);
   const activeId = ref<string | null>(null);
@@ -17,30 +39,38 @@ export const useSessionStore = defineStore('session', () => {
   const activeSession = computed(() => sessions.value.find((s) => s.id === activeId.value) || null);
 
   function upsertSession(s: Session) {
-    const i = sessions.value.findIndex((x) => x.id === s.id);
-    if (i >= 0) sessions.value[i] = s; else sessions.value.unshift(s);
+    const normalized = normalizeSession(s);
+    const i = sessions.value.findIndex((x) => x.id === normalized.id);
+    if (i >= 0) sessions.value[i] = normalized; else sessions.value.unshift(normalized);
     cacheSessionList(sessions.value).catch(() => {});
   }
   function sortSessions() {
     sessions.value = [...sessions.value].sort((a, b) => Number(b.pinned) - Number(a.pinned) || String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')));
   }
-  async function hydrate(list: Session[]) {
-    sessions.value = list || [];
+  /**
+   * Installs the session list and starts lazy message loading for the newly selected session.
+   * With backgroundMessages the shell renders immediately (MessageList shows its loading placeholder).
+   */
+  async function hydrate(list: Session[], options: { backgroundMessages?: boolean } = {}) {
+    sessions.value = (Array.isArray(list) ? list : []).map(normalizeSession).filter((s) => s.id);
     sortSessions();
     cacheSessionList(sessions.value).catch(() => {});
     if (!activeId.value || !sessions.value.some((s) => s.id === activeId.value)) {
       activeId.value = sessions.value[0]?.id || null;
-      if (activeId.value) await loadLatest();
+      if (activeId.value) {
+        const pending = loadLatest().catch(() => { /* background message failure must not take down the shell */ });
+        if (!options.backgroundMessages) await pending;
+      }
       else { messages.value = []; messagesSessionId.value = null; hasMore.value = false; total.value = 0; }
     }
   }
   async function refreshSessions() {
-    sessions.value = (await get<{ items: Session[] }>('/api/sessions')).items || [];
+    sessions.value = ((await get<{ items: Session[] }>('/api/sessions')).items || []).map(normalizeSession).filter((s) => s.id);
     sortSessions();
     cacheSessionList(sessions.value).catch(() => {});
   }
   async function refreshSessionSummary(sid: string) {
-    const s = await get<Session>(`/api/sessions/${encodeURIComponent(sid)}`);
+    const s = normalizeSession(await get<Session>(`/api/sessions/${encodeURIComponent(sid)}`));
     upsertSession(s);
     sortSessions();
     return s;
@@ -110,13 +140,13 @@ export const useSessionStore = defineStore('session', () => {
   async function deleteMessageApi(sid: string, id: string) { return (await del<{ removed: Message }>(`/api/sessions/${encodeURIComponent(sid)}/messages/${encodeURIComponent(id)}`)).removed; }
   async function restoreMessageApi(sid: string, data: Message) { return await post<Message>(`/api/sessions/${encodeURIComponent(sid)}/messages/restore`, data); }
   async function createSession(data: { charId?: string | null; title?: string; presetId?: string | null; configId?: string | null; directProviderId?: string | null }) {
-    const s = await post<Session>('/api/sessions', data);
+    const s = normalizeSession(await post<Session>('/api/sessions', data));
     sessions.value.unshift(s);
     sortSessions();
     return s;
   }
   async function updateSession(id: string, data: Record<string, unknown>) {
-    const s = await patch<Session>(`/api/sessions/${encodeURIComponent(id)}`, data);
+    const s = normalizeSession(await patch<Session>(`/api/sessions/${encodeURIComponent(id)}`, data));
     upsertSession(s);
     sortSessions();
     return s;

@@ -14,7 +14,7 @@ export interface WorldEntry { id: string; title: string; enabled: boolean; strat
 export interface Book { id: string; name: string; scopeKey: string; linkedCharId: string | null; updatedAt: string; entries: WorldEntry[]; }
 export interface Prompt { id?: string; name: string; role: string; enabled: boolean; position: string; depth: number | null; triggers: string[]; content: string; special?: boolean; marker?: boolean; identifier?: string; rawRole?: string; }
 export interface PresetParams { temperature?: number; top_p?: number; max_tokens?: number; context?: number; frequency_penalty?: number; presence_penalty?: number; stream?: boolean; stop?: string[]; }
-export interface Preset { id: string; name: string; mode: string; kind?: ModelKind; isDefault: boolean; params: Record<string, any>; extraParams?: JsonBag; extraHeaders?: Record<string, string>; savedAt?: string; dirty?: boolean; createdAt?: string; updatedAt?: string; prompts: Prompt[]; }
+export interface Preset { id: string; name: string; mode: string; kind?: ModelKind; isDefault: boolean; params: Record<string, any>; extraParams?: JsonBag; extraHeaders?: Record<string, string>; savedAt?: string; dirty?: boolean; createdAt?: string; updatedAt?: string; prompts: Prompt[]; promptCount?: number; }
 export interface MemorySource { id: string; name: string; type: string; scopeKey: string; characterId?: string | null; sessionId?: string | null; status: string; progress: number; rawFileId?: string | null; chunkCount: number; createdAt?: string; updatedAt?: string; content?: string; chunks?: MemoryChunk[]; }
 export interface MemoryChunk { id: string; no: number; indexed: boolean; content: string; }
 export interface MemoryHit { id: string; sourceId: string; sourceName: string; scopeKey: string; no: number; content: string; score: number; keyword: number; vector: number; }
@@ -59,8 +59,22 @@ export interface ImportRow { id: string; name: string; fileId?: string; type?: s
 export interface Stats { characters: number; sessions: number; messages: number; books: number; presets: number; memory: number; providers: number; }
 export interface Bootstrap {
   settings: AppSettingsRoot; characters: Character[]; books: Book[]; presets: Preset[]; configs?: ModelConfig[]; memory: MemorySource[]; sessions: Session[]; providers: Provider[];
-  importLog: ImportLog[]; stats: Stats; version?: string; authRequired?: boolean;
+  importLog: ImportLog[]; stats: Stats; version?: string; authRequired?: boolean; lite?: boolean; deferred?: string[];
 }
+/** Lightweight startup snapshot: character/preset summaries and sessions without heavy catalogs. */
+export interface BootstrapLite {
+  lite: true; version?: string; authRequired?: boolean; deferred?: string[];
+  settings: AppSettingsRoot; providers: Provider[]; configs: ModelConfig[];
+  characters: Partial<Character>[]; presets: Partial<Preset>[]; sessions: Partial<Session>[];
+  stats?: Stats;
+}
+export interface BootstrapProgressStageEvent {
+  type: 'stage'; stage: string; status?: string; index?: number; totalStages?: number; completedStages?: number;
+  percent?: number; items?: number; totalItems?: number; bytes?: number; totalBytes?: number; elapsedMs?: number;
+  data?: Record<string, unknown>; payload?: BootstrapLite;
+}
+export interface BootstrapProgressErrorEvent { type: 'error'; stage?: string; status?: 'error'; code?: string; error: string; elapsedMs?: number; }
+export type BootstrapProgressEvent = BootstrapProgressStageEvent | BootstrapProgressErrorEvent | Bootstrap | BootstrapLite;
 export interface ContextBlock { id: string; kind: string; label: string; tokens: number; preview: string; }
 export interface ContextData { sessionId: string; messages: { role: string; content: string }[]; blocks: ContextBlock[]; total: number; window: number; usedHistory: number; includedMessages: number; omittedMessages: number; memoryHits: MemoryHit[]; presetId?: string | null; presetParams: Record<string, any>; configId?: string | null; configName?: string | null; modelSource?: 'config' | 'direct' | 'global' | null; directProviderId?: string | null; resolvedConfig?: any; effectiveParams?: Record<string, any>; }
 export interface BootstrapLike { loaded: boolean }

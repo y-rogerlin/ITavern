@@ -52,6 +52,7 @@ AUTH = legacy_auth.AuthGate(
     session_ttl=int(os.environ.get("LIN_TAVERN_SESSION_TTL", str(7 * 24 * 3600)) or 7 * 24 * 3600),
 )
 PING = "\u4e00"
+APP_VERSION = "1.12.0"
 
 
 def _character_regex_payload(character_id: str) -> dict:
@@ -460,9 +461,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.11.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.12.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.11.0", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.12.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -492,10 +493,17 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/stage" or path.startswith("/api/stage/"):
                 if STAGE is None:
                     self._stage_unavailable(); return
+            if path == "/api/bootstrap/progress":
+                self._handle_bootstrap_progress(); return
+            if path == "/api/bootstrap/lite" or (path == "/api/bootstrap" and _flag(parse_qs(parsed.query).get("lite", [""])[0])):
+                data = REPO.bootstrap_lite()
+                data["authRequired"] = AUTH.enabled
+                data["version"] = APP_VERSION
+                self._json(200, data); return
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.11.0"
+                data["version"] = APP_VERSION
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -1235,6 +1243,78 @@ class Handler(BaseHTTPRequestHandler):
         if not self._native_preflight(path):
             return
         self._safe(lambda: self._route_delete(path))
+
+    # ---------- progressive lite bootstrap ----------
+    def _start_ndjson_stream(self):
+        self.send_response(200)
+        self.send_header("Content-Type", "application/x-ndjson; charset=utf-8")
+        self.send_header("Cache-Control", "no-store, no-cache, must-revalidate")
+        self.send_header("X-Accel-Buffering", "no")
+        self.send_header("Connection", "close")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Referrer-Policy", "no-referrer")
+        self.send_header("X-Frame-Options", "SAMEORIGIN")
+        self.send_header("Permissions-Policy", "camera=(), microphone=(self), geolocation=()")
+        if getattr(self.server, "tls_enabled", False):
+            self.send_header("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
+        self.end_headers()
+
+    def _handle_bootstrap_progress(self):
+        """Stream a lite-only bootstrap as NDJSON: one completed-stage line per flushed write."""
+        total_stages = 7
+        stream_closed = (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, ConnectionError, OSError, ValueError)
+        if self.command == "HEAD":
+            self._send(200, b"", "application/x-ndjson; charset=utf-8", {"Cache-Control": "no-store, no-cache, must-revalidate", "X-Accel-Buffering": "no"})
+            return
+        started = time.monotonic()
+        state = {"stage": "auth", "items": 0, "bytes": 0}
+
+        def emit(stage: str, index: int, *, data=None, payload=None, items: int = 0):
+            state["stage"] = stage
+            body = payload if payload is not None else (data if data is not None else {})
+            blob = _json_bytes(body)
+            state["items"] += int(items)
+            state["bytes"] += len(blob)
+            completed = index + 1
+            event = {
+                "type": "stage", "stage": stage, "status": "done",
+                "index": index, "totalStages": total_stages, "completedStages": completed,
+                "percent": int(round(completed * 100 / total_stages)),
+                "items": int(items), "totalItems": state["items"],
+                "bytes": len(blob), "totalBytes": state["bytes"],
+                "elapsedMs": round((time.monotonic() - started) * 1000.0, 1),
+            }
+            if stage == "done":
+                event["payload"] = payload
+            else:
+                event["data"] = data if data is not None else {}
+            self.wfile.write(_json_bytes(event) + b"\n")
+            self.wfile.flush()
+
+        try:
+            self._start_ndjson_stream()
+            emit("auth", 0, data={"authRequired": AUTH.enabled, "version": APP_VERSION})
+            parts: dict = {}
+            index = 1
+            for stage, data, items in REPO.iter_bootstrap_lite_stages():
+                parts.update(data)
+                emit(stage, index, data=data, items=items)
+                index += 1
+            payload = REPO.bootstrap_lite_payload(parts, REPO.stats())
+            payload["authRequired"] = AUTH.enabled
+            payload["version"] = APP_VERSION
+            emit("done", index, payload=payload, items=1)
+        except stream_closed:
+            # Client aborts (fetch cancellation, navigation) are normal; never log a traceback for them.
+            return
+        except Exception:
+            try:
+                failure = {"type": "error", "stage": state["stage"], "status": "error", "code": "bootstrap_failed", "error": "bootstrap stage failed", "elapsedMs": round((time.monotonic() - started) * 1000.0, 1)}
+                self.wfile.write(_json_bytes(failure) + b"\n")
+                self.wfile.flush()
+            except stream_closed:
+                pass
+            traceback.print_exc()
 
     # ---------- stage SSE bridge ----------
     def _handle_stage_stream(self, sid: str, after_seq: int = 0):

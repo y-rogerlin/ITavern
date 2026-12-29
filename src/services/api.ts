@@ -5,11 +5,17 @@ import type { CardActionSpec } from '../utils/safeCardHtml';
 export class ApiError extends Error {
   status: number;
   body: unknown;
-  constructor(message: string, status = 0, body: unknown = null) {
+  code: string;
+  constructor(message: string, status = 0, body: unknown = null, code = '') {
     super(message);
     this.status = status;
     this.body = body;
+    this.code = code;
   }
+}
+/** Endpoints absent on older servers let startup fall back to the full bootstrap. */
+export function isUnsupportedStatus(status: number): boolean {
+  return status === 404 || status === 405 || status === 410 || status === 501;
 }
 
 let authRedirecting = false;
@@ -53,6 +59,106 @@ export async function api<T = any>(method: string, path: string, body?: unknown)
     throw new ApiError('无法连接后端：' + (err instanceof Error ? err.message : String(err)), 0);
   }
   return parseJson(res) as Promise<T>;
+}
+
+/** GET JSON for startup only: aborts the whole request (headers + body) after timeoutMs. */
+export async function getWithTimeout<T = any>(path: string, timeoutMs: number): Promise<T> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timer = setTimeout(() => { timedOut = true; controller.abort(); }, Math.max(1, timeoutMs));
+  try {
+    let res: Response;
+    try {
+      res = await fetch(path, { method: 'GET', headers: { Accept: 'application/json' }, credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+    } catch (err) {
+      if (timedOut) throw new ApiError('连接本地服务超时，请检查后端是否正在启动', 0, null, 'timeout');
+      if (err instanceof DOMException && err.name === 'AbortError') throw new ApiError('启动请求已取消', 0, null, 'aborted');
+      throw new ApiError('无法连接后端：' + (err instanceof Error ? err.message : String(err)), 0, null, 'network');
+    }
+    try {
+      return await parseJson(res) as T;
+    } catch (err) {
+      if (timedOut) throw new ApiError('读取启动数据超时，请稍后重试', 0, null, 'timeout');
+      throw err;
+    }
+  } finally { clearTimeout(timer); }
+}
+export interface NdjsonOptions {
+  /** Maximum total time for the request (headers, stream and body) before it is aborted. */
+  timeoutMs?: number;
+  onOpen?: (res: Response) => void;
+}
+/**
+ * Reads a newline-delimited JSON response, invoking onEvent for each parsed object (a single JSON document is accepted too).
+ * Returning false from onEvent stops reading early. HTTP/auth errors surface as ApiError, never as cached data.
+ */
+export async function streamNdjson(path: string, onEvent: (event: any) => void | boolean | Promise<void | boolean>, options: NdjsonOptions = {}): Promise<void> {
+  const controller = new AbortController();
+  let timedOut = false;
+  const timeoutMs = Math.max(1, options.timeoutMs ?? 30000);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  const arm = () => { if (timer) clearTimeout(timer); timer = setTimeout(() => { timedOut = true; controller.abort(); }, timeoutMs); };
+  arm();
+  let res: Response;
+  try {
+    res = await fetch(path, { method: 'GET', headers: { Accept: 'application/x-ndjson, application/json' }, credentials: 'same-origin', cache: 'no-store', signal: controller.signal });
+  } catch (err) {
+    if (timer) clearTimeout(timer);
+    if (timedOut) throw new ApiError('连接本地服务超时，请检查后端是否正在启动', 0, null, 'timeout');
+    if (err instanceof DOMException && err.name === 'AbortError') throw new ApiError('启动请求已取消', 0, null, 'aborted');
+    throw new ApiError('无法连接后端：' + (err instanceof Error ? err.message : String(err)), 0, null, 'network');
+  }
+  try {
+    if (redirectIfUnauthorized(res)) throw new ApiError('登录已失效，正在前往登录页', 401, null, 'unauthorized');
+    if (!res.ok) {
+      let data: any = {};
+      try { const text = await res.text(); data = text ? JSON.parse(text) : {}; } catch { /* non-JSON error body */ }
+      const message = data && (data.error || data.detail) ? [data.error, data.detail].filter(Boolean).join(' · ') : `HTTP ${res.status}`;
+      throw new ApiError(message, res.status, data);
+    }
+    options.onOpen?.(res);
+    if (!res.body) throw new ApiError('当前浏览器不支持流式读取', 502, null, 'stream');
+    const reader = res.body.getReader();
+    const decoder = new TextDecoder();
+    let buffer = '';
+    let sawEvent = false;
+    let stopped = false;
+    const consume = async (rawLine: string) => {
+      let line = rawLine.trim();
+      if (!line || line === '[DONE]' || line.startsWith(':')) return;
+      if (line.startsWith('data:')) line = line.slice(5).trim();
+      if (!line) return;
+      let event: unknown;
+      try { event = JSON.parse(line); } catch { return; /* tolerate an incomplete/malformed line; require at least one valid event */ }
+      sawEvent = true;
+      if ((await onEvent(event)) === false) stopped = true;
+    };
+    try {
+      while (!stopped) {
+        const part = await reader.read();
+        if (part.done) break;
+        buffer += decoder.decode(part.value, { stream: true });
+        let sep = buffer.indexOf('\n');
+        while (sep >= 0 && !stopped) {
+          const line = buffer.slice(0, sep);
+          buffer = buffer.slice(sep + 1);
+          await consume(line);
+          sep = buffer.indexOf('\n');
+        }
+      }
+      buffer += decoder.decode();
+      if (!stopped && buffer.trim()) await consume(buffer);
+    } finally {
+      if (stopped) { try { await reader.cancel(); } catch { /* already closed */ } }
+      try { reader.releaseLock(); } catch { /* already released */ }
+    }
+    if (!stopped && !sawEvent) throw new ApiError('启动进度流没有返回可识别的数据', 502, null, 'malformed');
+  } catch (err) {
+    if (err instanceof ApiError) throw err;
+    if (timedOut) throw new ApiError('读取启动进度超时，请稍后重试', 0, null, 'timeout');
+    if (err instanceof DOMException && err.name === 'AbortError') throw new ApiError('启动请求已取消', 0, null, 'aborted');
+    throw new ApiError('启动进度流中断：' + (err instanceof Error ? err.message : String(err)), 0, null, 'stream');
+  } finally { if (timer) clearTimeout(timer); }
 }
 
 export const get = <T = any>(path: string) => api<T>('GET', path);

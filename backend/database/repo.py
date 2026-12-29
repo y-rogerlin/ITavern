@@ -21,6 +21,15 @@ CONTINUE_NUDGE = "请从最后一条助手回复的结尾自然续写下一段�
 CONTINUE_NUDGE_PLAIN = "请从最后一条助手回复的结尾自然续写下一段，只输出新续写的文字，不要重复已有内容或角色名。"
 ROLE_VALUES = ("user", "assistant", "system")
 _STOP_CHARS = set("的了吗呢吧啊呀么什为是怎样是否可以把被让和与及在是有个这那它我你他她请能会要与到就从")
+# Progressive startup payload contract: only these collections are materialised up front;
+# everything else is fetched lazily through the existing resource endpoints.
+LITE_DEFERRED = ("characterDetails", "books", "memory", "importLog")
+_LITE_DESCRIPTION_LIMIT = 240
+_LITE_META_LIMIT = 240
+_LITE_AVATAR_LIMIT = 2048
+_LITE_SOURCE_KEYS = ("file", "format", "size", "rawFileId")
+_LITE_SESSION_TITLE_LIMIT = 200
+_LITE_SESSION_PREVIEW_LIMIT = 240
 
 
 def _loads(value, default):
@@ -319,6 +328,11 @@ def _chunk_text(text: str, size: int = 900) -> list[str]:
 
 def _preview_line(text: str, limit: int = 48) -> str:
     return str(text or "").replace("\r", " ").replace("\n", " ").strip()[:limit]
+
+
+def _lite_text(value, limit: int) -> str:
+    text = str(value or "")
+    return text if len(text) <= limit else text[:limit] + "…"
 
 
 # ---------------- legacy ST macro rendering (ported from assets/app.js) ----------------
@@ -987,6 +1001,117 @@ class Repo:
                 "importLog": self.recent_imports(),
                 "stats": self.stats(),
             }
+
+    # ---------------- progressive lite bootstrap ----------------
+    # The lite snapshot is deliberately a closed contract:
+    #   {lite, settings, providers, configs, characters, presets, sessions, stats, deferred}
+    # (the HTTP layer adds version/authRequired). books, memory, importLog and full character
+    # payloads are intentionally absent and are loaded later through their resource endpoints.
+
+    @staticmethod
+    def _char_lite_from_row(row) -> dict:
+        raw_source = _loads(row["source_json"], {})
+        source = {}
+        if isinstance(raw_source, dict):
+            for key in _LITE_SOURCE_KEYS:
+                value = raw_source.get(key)
+                if isinstance(value, str) and value:
+                    source[key] = _lite_text(value, _LITE_META_LIMIT)
+        avatar = str(row["avatar"] or "")
+        if len(avatar) > _LITE_AVATAR_LIMIT:
+            # Oversized inline avatars remain available on the full character endpoints.
+            avatar = ""
+        return {
+            "id": row["id"],
+            "name": _lite_text(row["name"], _LITE_META_LIMIT),
+            "avatar": avatar,
+            "glyph": _lite_text(row["glyph"], 16),
+            "tone": _lite_text(row["tone"], 32),
+            "source": source,
+            "version": _lite_text(row["version"], _LITE_META_LIMIT),
+            "author": _lite_text(row["author"], _LITE_META_LIMIT),
+            "description": _lite_text(row["description"], _LITE_DESCRIPTION_LIMIT),
+        }
+
+    def list_characters_lite(self) -> list[dict]:
+        """Catalog summary only; never selects extensions_json, raw_json or long greeting/reply columns."""
+        with self.db() as conn:
+            rows = conn.execute(
+                "SELECT id,name,author,version,description,avatar,glyph,tone,source_json FROM characters "
+                "ORDER BY favorite DESC, updated_at DESC, name COLLATE NOCASE"
+            ).fetchall()
+            return [self._char_lite_from_row(r) for r in rows]
+
+    def list_presets_lite(self) -> list[dict]:
+        """Preset metadata and params without the (potentially huge) prompt stack."""
+        with self.db() as conn:
+            rows = conn.execute("SELECT * FROM presets ORDER BY is_default DESC, updated_at DESC, name").fetchall()
+            counts = {r["preset_id"]: int(r["n"]) for r in conn.execute("SELECT preset_id, COUNT(*) AS n FROM prompts GROUP BY preset_id").fetchall()}
+            out = []
+            for r in rows:
+                item = self._preset_from_row(conn, r, with_prompts=False)
+                item["promptCount"] = counts.get(r["id"], 0)
+                out.append(item)
+            return out
+
+    @staticmethod
+    def _session_lite_from_row(row, message_count: int) -> dict:
+        # appearance is omitted: uploaded conversation backgrounds can be large data URLs.
+        return {
+            "id": row["id"], "charId": row["character_id"],
+            "title": _lite_text(row["title"], _LITE_SESSION_TITLE_LIMIT),
+            "preview": _lite_text(row["preview"], _LITE_SESSION_PREVIEW_LIMIT),
+            "pinned": bool(row["pinned"]), "presetId": row["preset_id"], "configId": row["config_id"],
+            "directProviderId": row["direct_provider_id"], "memorySourceId": row["memory_source_id"],
+            "messageCount": int(message_count), "createdAt": row["created_at"], "updatedAt": row["updated_at"],
+        }
+
+    def list_sessions_lite(self) -> list[dict]:
+        with self.db() as conn:
+            rows = conn.execute(
+                "SELECT id,character_id,title,preview,pinned,preset_id,config_id,direct_provider_id,memory_source_id,created_at,updated_at "
+                "FROM sessions ORDER BY pinned DESC, updated_at DESC"
+            ).fetchall()
+            counts = {r["session_id"]: int(r["n"]) for r in conn.execute("SELECT session_id, COUNT(*) AS n FROM messages GROUP BY session_id").fetchall()}
+            return [self._session_lite_from_row(r, counts.get(r["id"], 0)) for r in rows]
+
+    @staticmethod
+    def bootstrap_lite_payload(parts: dict, stats: dict) -> dict:
+        return {
+            "lite": True,
+            "settings": parts["settings"],
+            "providers": parts["providers"],
+            "configs": parts["configs"],
+            "characters": parts["characters"],
+            "presets": parts["presets"],
+            "sessions": parts["sessions"],
+            "stats": stats,
+            "deferred": list(LITE_DEFERRED),
+        }
+
+    def iter_bootstrap_lite_stages(self):
+        """Yield (stage, data, item_count); every stage completes its own short read before yielding.
+
+        Successive stages use separate connections and no enclosing transaction, so a slow or
+        large collection never keeps earlier work uncommitted or holds a snapshot open.
+        """
+        yield "settings", {"settings": self.get_settings()}, 1
+        providers = self.list_providers()
+        configs = self.list_configs()
+        yield "providers_configs", {"providers": providers, "configs": configs}, len(providers) + len(configs)
+        characters = self.list_characters_lite()
+        yield "characters_lite", {"characters": characters}, len(characters)
+        presets = self.list_presets_lite()
+        yield "presets", {"presets": presets}, len(presets)
+        sessions = self.list_sessions_lite()
+        yield "sessions", {"sessions": sessions}, len(sessions)
+
+    def bootstrap_lite(self) -> dict:
+        """Startup-essential snapshot for the chat shell; full bootstrap stays unchanged for old clients."""
+        parts = {}
+        for _stage, data, _items in self.iter_bootstrap_lite_stages():
+            parts.update(data)
+        return self.bootstrap_lite_payload(parts, self.stats())
 
     def stats(self) -> dict:
         with self.db() as conn:

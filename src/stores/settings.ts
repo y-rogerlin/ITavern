@@ -59,20 +59,21 @@ export const useSettingsStore = defineStore('settings', () => {
   let memoryTimer: ReturnType<typeof setTimeout> | null = null;
   let stageEditVersion = 0;
 
-  function hydrate(root: AppSettingsRoot, list: Provider[], configList: ModelConfig[] = []) {
-    prefs.value = { ...structuredClone(FALLBACK_PREFS), ...(root.settings || {}) };
+  function hydrate(root: AppSettingsRoot | null | undefined, list: Provider[] = [], configList: ModelConfig[] = []) {
+    const source: any = root && typeof root === 'object' ? root : {};
+    prefs.value = { ...structuredClone(FALLBACK_PREFS), ...(source.settings || {}) };
     prefs.value.customTheme = { ...DEFAULT_CUSTOM_THEME, ...(prefs.value.customTheme || {}) };
     prefs.value.uiBg = { ...FALLBACK_PREFS.uiBg, ...(prefs.value.uiBg || {}) };
     prefs.value.conversationBg = { ...FALLBACK_PREFS.conversationBg, ...(prefs.value.conversationBg || {}) };
-    appearanceScope.value = root.appearanceScope || { scope: 'global', convId: null };
-    memoryCfg.value = { ...structuredClone(FALLBACK_MEMORY), ...(root.memory || {}) };
-    memoryCfg.value.scope = { ...FALLBACK_MEMORY.scope, ...(root.memory?.scope || {}) };
-    activeProviderId.value = root.activeProviderId || null;
-    activeConfigId.value = root.activeConfigId || null;
-    connectionEnabled.value = !!root.connectionEnabled;
-    stage.value = mergeStage(root.stage);
-    providers.value = list || [];
-    configs.value = configList || [];
+    appearanceScope.value = source.appearanceScope || { scope: 'global', convId: null };
+    memoryCfg.value = { ...structuredClone(FALLBACK_MEMORY), ...(source.memory || {}) };
+    memoryCfg.value.scope = { ...FALLBACK_MEMORY.scope, ...(source.memory?.scope || {}) };
+    activeProviderId.value = source.activeProviderId || null;
+    activeConfigId.value = source.activeConfigId || null;
+    connectionEnabled.value = !!source.connectionEnabled;
+    stage.value = mergeStage(source.stage);
+    providers.value = Array.isArray(list) ? list : [];
+    configs.value = Array.isArray(configList) ? configList : [];
     apply();
   }
   const chatConfigs = computed(() => configs.value.filter((c) => c.kind === 'chat'));
