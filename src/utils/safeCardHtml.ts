@@ -25,12 +25,15 @@ export interface CreateCardFrameOptions {
   document?: Document;
   onWarning?: (warning: string) => void;
   onAction?: (actionSpec: CardActionSpec) => void | Promise<void>;
+  onModelError?: (message: string) => void;
   initialVariables?: Record<string, unknown>;
 }
 
 export interface CardFrameFeatures {
   actions: number;
   bindings: number;
+  /** Present only when the frame contains at least one editable model control. */
+  models?: number;
 }
 
 export const CARD_ACTION_ATTR = 'data-itavern-action';
@@ -40,6 +43,10 @@ export const CARD_BY_ATTR = 'data-itavern-by';
 export const CARD_FORMULA_ATTR = 'data-itavern-formula';
 export const CARD_TEXT_ATTR = 'data-itavern-text';
 export const CARD_EMPTY_ATTR = 'data-itavern-empty';
+export const CARD_MODEL_ATTR = 'data-itavern-model';
+export const CARD_SHOW_IF_ATTR = 'data-itavern-show-if';
+export const CARD_HIDE_IF_ATTR = 'data-itavern-hide-if';
+export const CARD_CONDITION_HIDDEN_ATTR = 'data-itavern-condition-hidden';
 
 const LIMITS = {
   htmlChars: 512 * 1024,
@@ -160,6 +167,16 @@ const BASELINE_CSS = `
   overflow-wrap: break-word;
   -webkit-text-size-adjust: 100%;
   text-size-adjust: 100%;
+}
+`;
+
+// Appended after author CSS so declarative hiding wins even against !important display rules.
+const HIDDEN_GUARD_CSS = `
+:where(.${CARD_ROOT_CLASS}) [hidden] {
+  display: none !important;
+}
+:where(.${CARD_ROOT_CLASS}) [hidden][hidden][hidden][${CARD_CONDITION_HIDDEN_ATTR}] {
+  display: none !important;
 }
 `;
 
@@ -771,6 +788,16 @@ export function sanitizeCardDocument(html: unknown): CardDocument {
   const cssResult = cssSource.trim() ? sanitizeCardCss(cssSource) : { css: '', warnings: [] };
   for (const warning of cssResult.warnings) log.add(warning);
 
+  if (cleanHtml.includes(CARD_SHOW_IF_ATTR) || cleanHtml.includes(CARD_HIDE_IF_ATTR)) {
+    const conditionDoc = new DOMParser().parseFromString(cleanHtml, 'text/html');
+    let invalidConditions = 0;
+    for (const element of Array.from(conditionDoc.querySelectorAll(`[${CARD_SHOW_IF_ATTR}], [${CARD_HIDE_IF_ATTR}]`))) {
+      if (element.hasAttribute(CARD_SHOW_IF_ATTR) && parseCardCondition(element.getAttribute(CARD_SHOW_IF_ATTR) ?? '') === null) invalidConditions++;
+      if (element.hasAttribute(CARD_HIDE_IF_ATTR) && parseCardCondition(element.getAttribute(CARD_HIDE_IF_ATTR) ?? '') === null) invalidConditions++;
+    }
+    if (invalidConditions) log.addCount('Ignored invalid declarative card condition; affected elements keep their authored visibility', invalidConditions);
+  }
+
   return { html: cleanHtml, css: cssResult.css, warnings: log.finish() };
 }
 
@@ -780,23 +807,65 @@ interface CardBinding {
   emptyHint: string;
 }
 
+type CardModelControl = HTMLInputElement | HTMLSelectElement | HTMLTextAreaElement;
+type CardModelKind = 'text' | 'number' | 'range' | 'checkbox' | 'radio' | 'select' | 'textarea';
+
+interface CardModelBinding {
+  control: CardModelControl;
+  name: string;
+  kind: CardModelKind;
+  /** Native state last confirmed by the server; any difference is an uncommitted local edit. */
+  bound: string | boolean;
+}
+
+type CardComparisonOp = '==' | '!=' | '===' | '!==' | '>' | '>=' | '<' | '<=';
+
+interface CompiledCardCondition {
+  negate: boolean;
+  name: string;
+  op: CardComparisonOp | null;
+  literal: number | string | boolean | null | undefined;
+}
+
+interface CardConditionBinding {
+  element: Element;
+  originalHidden: boolean;
+  show: CompiledCardCondition | null;
+  hide: CompiledCardCondition | null;
+}
+
 interface CardFrameState {
   root: HTMLElement;
   vars: Record<string, unknown>;
   bindings: CardBinding[];
+  models: CardModelBinding[];
+  conditions: CardConditionBinding[];
+  revision: number;
   onAction?: (actionSpec: CardActionSpec) => void | Promise<void>;
+  onModelError?: (message: string) => void;
   pending: boolean;
+  pendingModel: CardModelBinding | null;
 }
 
 /** Closed shadow roots stay private; the host element is the only public handle. */
 const CARD_FRAME_STATES = new WeakMap<HTMLElement, CardFrameState>();
 
+const MODEL_NAME_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,127}$/;
+const CONDITION_VAR_RE = /^[A-Za-z_][A-Za-z0-9_.-]{0,63}/;
+const CONDITION_NUMBER_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?/;
+const CONDITION_OPERATORS: ReadonlyArray<CardComparisonOp> = ['===', '!==', '==', '!=', '>=', '<=', '>', '<'];
+const MODEL_TEXT_MAX_CHARS = 4096;
+
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
+function hasOwn(variables: Record<string, unknown>, name: string): boolean {
+  return Object.prototype.hasOwnProperty.call(variables, name);
+}
+
 function displayText(variables: Record<string, unknown>, name: string): string | undefined {
-  if (!name || !Object.prototype.hasOwnProperty.call(variables, name)) return undefined;
+  if (!name || !hasOwn(variables, name)) return undefined;
   const value = variables[name];
   if (typeof value === 'string') return value;
   if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
@@ -817,13 +886,312 @@ function applyBindings(state: CardFrameState): void {
   }
 }
 
-/** Replace a frame's variables and refresh `data-itavern-text` bindings using textContent only. */
+// ---------------------------------------------------------------------------
+// Safe declarative conditions: a tiny hand-written grammar, never eval/Function.
+// ---------------------------------------------------------------------------
+
+function skipConditionSpace(text: string, start: number): number {
+  let index = start;
+  while (index < text.length && /\s/.test(text[index])) index++;
+  return index;
+}
+
+function parseConditionString(text: string, start: number): { value: string; end: number } | null {
+  const quote = text[start];
+  let out = '';
+  let index = start + 1;
+  while (index < text.length) {
+    const char = text[index];
+    if (char === quote) return { value: out, end: index + 1 };
+    if (char === '\n' || char === '\r') return null;
+    if (char === '\\') {
+      const escaped = text[index + 1];
+      let decoded: string;
+      if (escaped === '\\' || escaped === "'" || escaped === '"') decoded = escaped;
+      else if (escaped === 'n') decoded = '\n';
+      else if (escaped === 'r') decoded = '\r';
+      else if (escaped === 't') decoded = '\t';
+      else return null;
+      out += decoded;
+      index += 2;
+    } else {
+      out += char;
+      index += 1;
+    }
+    if (out.length > 128) return null;
+  }
+  return null;
+}
+
+function parseConditionLiteral(text: string, start: number): { value: number | string | boolean | null; end: number } | null {
+  if (start >= text.length) return null;
+  const first = text[start];
+  if (first === "'" || first === '"') return parseConditionString(text, start);
+  if (text.startsWith('true', start)) return { value: true, end: start + 4 };
+  if (text.startsWith('false', start)) return { value: false, end: start + 5 };
+  if (text.startsWith('null', start)) return { value: null, end: start + 4 };
+  const match = CONDITION_NUMBER_RE.exec(text.slice(start));
+  if (!match) return null;
+  const number = Number(match[0]);
+  if (!Number.isFinite(number)) return null;
+  return { value: number, end: start + match[0].length };
+}
+
+/** Grammar: `[!] var [op literal]`; anything outside it fails closed to "invalid, stay as authored". */
+function parseCardCondition(raw: string): CompiledCardCondition | null {
+  const text = raw.trim();
+  if (!text || text.length > 512) return null;
+  let index = 0;
+  let negate = false;
+  if (text[index] === '!') {
+    negate = true;
+    index = skipConditionSpace(text, index + 1);
+  }
+  const variable = CONDITION_VAR_RE.exec(text.slice(index));
+  if (!variable) return null;
+  const name = variable[0];
+  index = skipConditionSpace(text, index + name.length);
+  if (index >= text.length) return { negate, name, op: null, literal: undefined };
+  let op: CardComparisonOp | null = null;
+  for (const candidate of CONDITION_OPERATORS) {
+    if (text.startsWith(candidate, index)) {
+      op = candidate;
+      break;
+    }
+  }
+  if (!op) return null;
+  index = skipConditionSpace(text, index + op.length);
+  const literal = parseConditionLiteral(text, index);
+  if (!literal) return null;
+  index = skipConditionSpace(text, literal.end);
+  if (index !== text.length) return null;
+  return { negate, name, op, literal: literal.value };
+}
+
+function toFiniteNumber(value: unknown): number | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? value : null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'bigint') {
+    const number = Number(value);
+    return Number.isFinite(number) ? number : null;
+  }
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text || !NUMBER_LITERAL_RE.test(text)) return null;
+    const number = Number(text);
+    return Number.isFinite(number) ? number : null;
+  }
+  return null;
+}
+
+function looseEquals(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  const leftNull = left === null || left === undefined;
+  const rightNull = right === null || right === undefined;
+  if (leftNull || rightNull) return leftNull && rightNull;
+  if (typeof left === 'boolean' || typeof right === 'boolean') {
+    return looseEquals(typeof left === 'boolean' ? (left ? 1 : 0) : left, typeof right === 'boolean' ? (right ? 1 : 0) : right);
+  }
+  if (typeof left === 'number' && typeof right === 'string') {
+    const number = toFiniteNumber(right);
+    return number !== null && number === left;
+  }
+  if (typeof right === 'number' && typeof left === 'string') {
+    const number = toFiniteNumber(left);
+    return number !== null && number === right;
+  }
+  return false;
+}
+
+function evaluateCardCondition(condition: CompiledCardCondition, variables: Record<string, unknown>): boolean {
+  const value = hasOwn(variables, condition.name) ? variables[condition.name] : undefined;
+  let result: boolean;
+  if (condition.op === null) {
+    result = Boolean(value);
+  } else {
+    const literal = condition.literal;
+    switch (condition.op) {
+      case '===': result = value === literal; break;
+      case '!==': result = value !== literal; break;
+      case '==': result = looseEquals(value, literal); break;
+      case '!=': result = !looseEquals(value, literal); break;
+      default: {
+        const left = toFiniteNumber(value);
+        const right = toFiniteNumber(literal);
+        if (left === null || right === null) result = false;
+        else if (condition.op === '>') result = left > right;
+        else if (condition.op === '>=') result = left >= right;
+        else if (condition.op === '<') result = left < right;
+        else result = left <= right;
+      }
+    }
+  }
+  return condition.negate ? !result : result;
+}
+
+function collectConditionBindings(root: HTMLElement): CardConditionBinding[] {
+  const bindings: CardConditionBinding[] = [];
+  for (const element of Array.from(root.querySelectorAll(`[${CARD_SHOW_IF_ATTR}], [${CARD_HIDE_IF_ATTR}]`))) {
+    const showRaw = element.getAttribute(CARD_SHOW_IF_ATTR);
+    const hideRaw = element.getAttribute(CARD_HIDE_IF_ATTR);
+    const show = showRaw === null ? null : parseCardCondition(showRaw);
+    const hide = hideRaw === null ? null : parseCardCondition(hideRaw);
+    if (!show && !hide) continue;
+    bindings.push({ element, originalHidden: element.hasAttribute('hidden'), show, hide });
+  }
+  return bindings;
+}
+
+function applyConditions(state: CardFrameState): void {
+  for (const binding of state.conditions) {
+    const hideByShow = binding.show !== null && !evaluateCardCondition(binding.show, state.vars);
+    const hideByHide = binding.hide !== null && evaluateCardCondition(binding.hide, state.vars);
+    if (hideByShow || hideByHide) {
+      if (!binding.element.hasAttribute('hidden')) binding.element.setAttribute('hidden', '');
+      if (binding.element.getAttribute(CARD_CONDITION_HIDDEN_ATTR) !== '1') binding.element.setAttribute(CARD_CONDITION_HIDDEN_ATTR, '1');
+    } else {
+      if (binding.originalHidden) {
+        if (!binding.element.hasAttribute('hidden')) binding.element.setAttribute('hidden', '');
+      } else if (binding.element.hasAttribute('hidden')) {
+        binding.element.removeAttribute('hidden');
+      }
+      if (binding.element.hasAttribute(CARD_CONDITION_HIDDEN_ATTR)) binding.element.removeAttribute(CARD_CONDITION_HIDDEN_ATTR);
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Declarative model controls: native change -> set action -> server variables.
+// ---------------------------------------------------------------------------
+
+function readBoundModelState(control: CardModelControl, kind: CardModelKind): string | boolean {
+  if (kind === 'checkbox' || kind === 'radio') return (control as HTMLInputElement).checked;
+  return control.value;
+}
+
+function scalarText(value: unknown): string | null {
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null;
+  if (typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return null;
+}
+
+function numericModelText(value: unknown): string | null {
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : null;
+  if (typeof value === 'string') {
+    const text = value.trim();
+    if (!text || !NUMBER_LITERAL_RE.test(text)) return null;
+    const number = Number(text);
+    return Number.isFinite(number) ? String(number) : null;
+  }
+  return null;
+}
+
+function writeModelValue(control: CardModelControl, kind: CardModelKind, value: unknown): void {
+  switch (kind) {
+    case 'checkbox':
+      (control as HTMLInputElement).checked = value === true;
+      break;
+    case 'radio': {
+      const text = scalarText(value);
+      (control as HTMLInputElement).checked = text !== null && text === control.value;
+      break;
+    }
+    case 'select': {
+      const select = control as HTMLSelectElement;
+      const text = scalarText(value);
+      if (text === null) select.selectedIndex = -1;
+      else select.value = text;
+      break;
+    }
+    case 'number':
+    case 'range': {
+      const next = numericModelText(value) ?? '';
+      if (control.value !== next) control.value = next;
+      break;
+    }
+    default: {
+      const next = scalarText(value) ?? '';
+      if (control.value !== next) control.value = next;
+    }
+  }
+}
+
+function isModelControlEditable(control: Element): boolean {
+  if (control.hasAttribute('disabled') || control.hasAttribute('readonly')) return false;
+  if (control.closest('fieldset[disabled]')) return false;
+  try { if ((control as HTMLInputElement).matches(':disabled')) return false; } catch { /* non-HTML documents may not support :disabled */ }
+  return true;
+}
+
+function classifyModelControl(element: Element): CardModelBinding | null {
+  const name = (element.getAttribute(CARD_MODEL_ATTR) || '').trim();
+  if (!MODEL_NAME_RE.test(name)) return null;
+  let kind: CardModelKind | null = null;
+  if (element.localName === 'textarea') kind = 'textarea';
+  else if (element.localName === 'select') {
+    if (!element.hasAttribute('multiple')) kind = 'select';
+  } else if (element.localName === 'input') {
+    const type = (element.getAttribute('type') || 'text').trim().toLowerCase();
+    if (type === 'text' || type === 'number' || type === 'range' || type === 'checkbox' || type === 'radio') kind = type;
+  }
+  if (!kind || !isModelControlEditable(element)) return null;
+  const control = element as CardModelControl;
+  return { control, name, kind, bound: readBoundModelState(control, kind) };
+}
+
+function collectModelBindings(root: HTMLElement): CardModelBinding[] {
+  const bindings: CardModelBinding[] = [];
+  for (const element of Array.from(root.querySelectorAll(`[${CARD_MODEL_ATTR}]`))) {
+    const binding = classifyModelControl(element);
+    if (binding) bindings.push(binding);
+  }
+  return bindings;
+}
+
+function isSameModelGroup(left: CardModelBinding, right: CardModelBinding): boolean {
+  if (left === right) return true;
+  return left.kind === 'radio' && right.kind === 'radio' && left.name === right.name
+    && (left.control as HTMLInputElement).name === (right.control as HTMLInputElement).name;
+}
+
+function syncModelBinding(state: CardFrameState, binding: CardModelBinding, force: boolean): boolean {
+  const dirty = readBoundModelState(binding.control, binding.kind) !== binding.bound;
+  const associated = state.pendingModel !== null && isSameModelGroup(state.pendingModel, binding);
+  if (!force && dirty && !associated) return false;
+  const value = hasOwn(state.vars, binding.name) ? state.vars[binding.name] : undefined;
+  writeModelValue(binding.control, binding.kind, value);
+  binding.bound = readBoundModelState(binding.control, binding.kind);
+  return true;
+}
+
+function applyModelBindings(state: CardFrameState, force: boolean): void {
+  for (const binding of state.models) syncModelBinding(state, binding, force);
+}
+
+function restoreModelGroup(state: CardFrameState, binding: CardModelBinding): void {
+  for (const candidate of state.models) {
+    if (isSameModelGroup(binding, candidate)) syncModelBinding(state, candidate, true);
+  }
+}
+
+function findModelBinding(state: CardFrameState, target: EventTarget | null): CardModelBinding | null {
+  const element = target as Element | null;
+  if (!element || element.nodeType !== 1) return null;
+  for (const binding of state.models) if (binding.control === element) return binding;
+  return null;
+}
+
+/** Replace a frame's variables, then refresh text, model controls and conditions in that order. */
 export function updateCardVariables(host: HTMLElement, variables: Record<string, unknown> | null | undefined): void {
   if (!host || typeof host !== 'object') return;
   const state = CARD_FRAME_STATES.get(host);
   if (!state) return;
   state.vars = isRecord(variables) ? { ...variables } : {};
+  state.revision += 1;
   applyBindings(state);
+  applyModelBindings(state, false);
+  applyConditions(state);
 }
 
 /** Counts the declarative controls and bindings that survived sanitization in a frame. */
@@ -832,7 +1200,9 @@ export function cardFrameFeatures(host: HTMLElement): CardFrameFeatures {
   if (!state) return { actions: 0, bindings: 0 };
   const actions = Array.from(state.root.querySelectorAll(`[${CARD_ACTION_ATTR}]`))
     .filter((control) => isActionControl(control, state.root) && readActionSpec(control) !== null).length;
-  return { actions, bindings: state.bindings.length };
+  const features: CardFrameFeatures = { actions, bindings: state.bindings.length };
+  if (state.models.length > 0) features.models = state.models.length;
+  return features;
 }
 
 function isActionControl(control: Element, root: HTMLElement): boolean {
@@ -916,7 +1286,7 @@ function findActionControl(target: EventTarget | null, root: HTMLElement): Eleme
 /** Temporarily disables the triggering control and reports how to restore its authored state. */
 function markInFlight(control: Element, root: HTMLElement): () => void {
   root.setAttribute('aria-busy', 'true');
-  if (control.localName === 'button' || control.localName === 'input') {
+  if (control.localName === 'button' || control.localName === 'input' || control.localName === 'select' || control.localName === 'textarea') {
     control.setAttribute('disabled', '');
     return () => {
       control.removeAttribute('disabled');
@@ -976,6 +1346,66 @@ function bindActions(state: CardFrameState, shadow: ShadowRoot): void {
   });
 }
 
+async function invokeModelAction(state: CardFrameState, binding: CardModelBinding, spec: CardActionSpec): Promise<void> {
+  const onAction = state.onAction;
+  if (!onAction || state.pending) return;
+  state.pending = true;
+  state.pendingModel = binding;
+  const revisionBefore = state.revision;
+  const restore = markInFlight(binding.control, state.root);
+  let rejected = false;
+  try {
+    await onAction(spec);
+  } catch {
+    rejected = true;
+  } finally {
+    state.pending = false;
+    state.pendingModel = null;
+    restore();
+    // A server update during the request has already refreshed the controls; otherwise roll back.
+    if (state.revision === revisionBefore) {
+      restoreModelGroup(state, binding);
+      if (rejected) state.onModelError?.('卡片操作未生效');
+    }
+  }
+}
+
+function handleModelChange(state: CardFrameState, binding: CardModelBinding): void {
+  if (state.pending) return;
+  if (!isModelControlEditable(binding.control)) return;
+  if (binding.kind === 'radio' && !(binding.control as HTMLInputElement).checked) return;
+  let value: unknown;
+  if (binding.kind === 'text' || binding.kind === 'textarea') {
+    value = binding.control.value.slice(0, MODEL_TEXT_MAX_CHARS);
+  } else if (binding.kind === 'number' || binding.kind === 'range') {
+    const raw = binding.control.value.trim();
+    const number = raw === '' ? Number.NaN : Number(raw);
+    if (!Number.isFinite(number)) {
+      restoreModelGroup(state, binding);
+      state.onModelError?.('请输入有效数字');
+      return;
+    }
+    value = number;
+  } else if (binding.kind === 'checkbox') {
+    value = (binding.control as HTMLInputElement).checked;
+  } else {
+    value = binding.control.value;
+  }
+  if (!state.onAction) {
+    restoreModelGroup(state, binding);
+    return;
+  }
+  void invokeModelAction(state, binding, { action: 'set', name: binding.name, value });
+}
+
+function bindModels(state: CardFrameState, shadow: ShadowRoot): void {
+  shadow.addEventListener('change', (event) => {
+    const binding = findModelBinding(state, event.target);
+    if (!binding) return;
+    handleModelChange(state, binding);
+  });
+}
+
 export function createCardFrame(html: unknown, options: CreateCardFrameOptions = {}): HTMLElement {
   const doc = options.document ?? (typeof document !== 'undefined' ? document : null);
   if (!doc) throw new Error('createCardFrame requires a browser document.');
@@ -1001,6 +1431,11 @@ export function createCardFrame(html: unknown, options: CreateCardFrameOptions =
     shadow.appendChild(cardStyle);
   }
 
+  const guard = doc.createElement('style');
+  guard.setAttribute('data-lts-card-hidden-guard', '');
+  guard.textContent = HIDDEN_GUARD_CSS;
+  shadow.appendChild(guard);
+
   const boundary = doc.createElement('div');
   boundary.setAttribute('data-lts-card-boundary', '');
   boundary.style.setProperty('all', 'initial', 'important');
@@ -1023,13 +1458,21 @@ export function createCardFrame(html: unknown, options: CreateCardFrameOptions =
       element,
       emptyHint: element.getAttribute(CARD_EMPTY_ATTR) ?? '',
     })),
+    models: collectModelBindings(root),
+    conditions: collectConditionBindings(root),
+    revision: 0,
     onAction: typeof options.onAction === 'function' ? options.onAction : undefined,
+    onModelError: typeof options.onModelError === 'function' ? options.onModelError : undefined,
     pending: false,
+    pendingModel: null,
   };
   CARD_FRAME_STATES.set(host, state);
   applyBindings(state);
+  applyModelBindings(state, true);
+  applyConditions(state);
   // Delegation lives inside the shadow root, so it also works for closed roots and never relies on inline handlers.
   bindActions(state, shadow);
+  bindModels(state, shadow);
 
   return host;
 }

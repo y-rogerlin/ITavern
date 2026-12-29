@@ -115,6 +115,11 @@ function build() {
       mode: 'closed',
       onWarning: (warning) => { if (warnings.length < 24) warnings.push(warning); },
       onAction: (spec) => handleAction(token, spec),
+      onModelError: (message) => {
+        if (token !== buildToken) return;
+        rollResult.value = '';
+        actionNotice.value = { kind: 'error', text: message.slice(0, 60), title: message.slice(0, 480) };
+      },
     });
   } catch (err) {
     warningLines.value = [];
@@ -124,14 +129,15 @@ function build() {
   failure.value = '';
   warningLines.value = warnings;
   const features = cardFrameFeatures(frame);
-  interactive = features.actions > 0 || features.bindings > 0;
+  const modelCount = features.models ?? 0;
+  interactive = features.actions > 0 || features.bindings > 0 || modelCount > 0;
   const sid = sessionId.value;
   host = frame;
   host.classList.add('v-card-html-host');
   host.setAttribute('data-card-html-host', '1');
   host.setAttribute('role', 'group');
   host.setAttribute('aria-label', props.label || '角色卡渲染内容（只读）');
-  if (interactive) host.setAttribute('data-card-html-declarative', features.actions > 0 ? 'actions' : 'bindings');
+  if (interactive) host.setAttribute('data-card-html-declarative', features.actions > 0 ? 'actions' : modelCount > 0 ? 'models' : 'bindings');
   // Declarative cards stay inert until session state is confirmed; static cards remain read-only.
   setInert(host, true);
   target.replaceChildren(host);
