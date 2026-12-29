@@ -273,3 +273,12 @@ node tools/mobile-layout-e2e.mjs       # 360px 安卓视口 + 760px 平板响应
 - 角色 API 暴露 `nickname`、`talkativeness`（钳制到 0–1，异常回退 0.5）、`groupOnlyGreetings`；群聊专用开场白不会混入单人开场/备选 swipes。
 - 新增 [原生卡运行时边界](docs/card-compat/NATIVE-CARD-RUNTIME.md)：区分声明式受控动作与高权限 JavaScript；后者仍需单独同意、作用域 RPC、限流撤销与真实 AutoCardUpdater 试点，当前不执行。
 - 验证：V3 字段、导入审阅、后端、世界书与宏变量回归 48 项通过。
+
+## v1.9.0 — 声明式卡片动作运行时（不执行任意 JS）
+
+- 安全富内容可声明按钮/输入动作：`data-itavern-action=set|inc|delete|roll`，`data-itavern-var` 指定变量，set 用 `data-itavern-value`，inc 用 `data-itavern-by`，roll 用 `data-itavern-formula`；`data-itavern-text=变量名` 显示服务端返回的变量值。
+- 真实登录 API：GET `/api/sessions/:id/card-state` 只读当前变量；POST `/api/sessions/:id/card-action` 仅接受白名单动作与字段，单事务原子执行，只允许会话变量，不接受表达式、宏模板或任意存储操作。
+- 只有真正的启用按钮在状态成功加载后才可触发；每卡串行锁避免双击并发。POST 失败不乐观改动界面，保持原值并可重试；GET 失败保持静态卡只读并给紧凑提示。
+- 绑定值仅用 textContent 填充，不解释 HTML。临时掷骰只显示结果，不写变量。
+- 这是面向声明式卡片的主动作层，不执行 TavernHelper/内嵌脚本，也不自动把原卡脚本按钮改写为这些属性。
+- 验证：后端动作/变量/核心等回归 82 项；真实 Edge 动作套件 21/21、安全富内容 16/16、可信正则 11/11。

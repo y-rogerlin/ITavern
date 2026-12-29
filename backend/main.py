@@ -23,7 +23,7 @@ if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 from server import auth as legacy_auth, upstream
 from backend import native_auth as native_auth_mode
-from backend import card_regex_store
+from backend import card_regex_store, card_widget_runtime
 from backend.database.repo import Repo, backfill_character_regexes
 from backend.services import importer as import_service
 from backend.services import model_runtime as mr
@@ -460,9 +460,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.8.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.9.0", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.8.2", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.9.0", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
@@ -495,7 +495,7 @@ class Handler(BaseHTTPRequestHandler):
             if path == "/api/bootstrap":
                 data = REPO.bootstrap()
                 data["authRequired"] = AUTH.enabled
-                data["version"] = "1.8.2"
+                data["version"] = "1.9.0"
                 self._json(200, data); return
             if path == "/api/settings":
                 self._json(200, REPO.get_settings()); return
@@ -633,6 +633,14 @@ class Handler(BaseHTTPRequestHandler):
                 if not (str(ctype).startswith("image/") and suffix in (".png", ".jpg", ".jpeg", ".webp", ".gif")):
                     self._error(404, "file is not a displayable image"); return
                 self._send(200, data, ctype); return
+            m = re.fullmatch(r"/api/sessions/([^/]+)/card-state", path)
+            if m:
+                sid = m.group(1)
+                with REPO.db() as conn:
+                    if not conn.execute("SELECT 1 FROM sessions WHERE id=?", (sid,)).fetchone():
+                        self._error(404, "session not found"); return
+                    state = card_widget_runtime.load_card_state(conn, sid)
+                self._json(200, {"ok": True, "sessionId": sid, "chat": state["chat"], "globals": state["globals"]}); return
             m = re.fullmatch(r"/api/sessions/([^/]+)/messages", path)
             if m:
                 q = parse_qs(parsed.query)
@@ -929,6 +937,12 @@ class Handler(BaseHTTPRequestHandler):
             self._json(200, REPO.restore_session(self._json_body())); return
         if path == "/api/sessions":
             self._json(200, REPO.create_session(self._json_body())); return
+        m = re.fullmatch(r"/api/sessions/([^/]+)/card-action", path)
+        if m:
+            payload = self._json_body(16 * 1024)
+            with REPO.db() as conn:
+                result = card_widget_runtime.apply_card_action(conn, m.group(1), payload)
+            self._json(200, result); return
         m = re.fullmatch(r"/api/sessions/([^/]+)/messages", path)
         if m:
             saved = REPO.create_message(m.group(1), self._json_body())

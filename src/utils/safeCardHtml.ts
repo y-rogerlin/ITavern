@@ -6,11 +6,40 @@ export interface CardDocument {
   warnings: string[];
 }
 
+export type CardActionName = 'set' | 'inc' | 'delete' | 'roll';
+
+/**
+ * Declarative action requested by a `data-itavern-action` control, shaped as the
+ * backend card-action payload ({action,name,value,by,formula}); never evaluated here.
+ */
+export interface CardActionSpec {
+  action: CardActionName;
+  name?: string;
+  value?: unknown;
+  by?: number;
+  formula?: string;
+}
+
 export interface CreateCardFrameOptions {
   mode?: 'open' | 'closed';
   document?: Document;
   onWarning?: (warning: string) => void;
+  onAction?: (actionSpec: CardActionSpec) => void | Promise<void>;
+  initialVariables?: Record<string, unknown>;
 }
+
+export interface CardFrameFeatures {
+  actions: number;
+  bindings: number;
+}
+
+export const CARD_ACTION_ATTR = 'data-itavern-action';
+export const CARD_VAR_ATTR = 'data-itavern-var';
+export const CARD_VALUE_ATTR = 'data-itavern-value';
+export const CARD_BY_ATTR = 'data-itavern-by';
+export const CARD_FORMULA_ATTR = 'data-itavern-formula';
+export const CARD_TEXT_ATTR = 'data-itavern-text';
+export const CARD_EMPTY_ATTR = 'data-itavern-empty';
 
 const LIMITS = {
   htmlChars: 512 * 1024,
@@ -745,6 +774,208 @@ export function sanitizeCardDocument(html: unknown): CardDocument {
   return { html: cleanHtml, css: cssResult.css, warnings: log.finish() };
 }
 
+interface CardBinding {
+  element: Element;
+  /** Authored data-itavern-empty hint, restored whenever the variable becomes missing again. */
+  emptyHint: string;
+}
+
+interface CardFrameState {
+  root: HTMLElement;
+  vars: Record<string, unknown>;
+  bindings: CardBinding[];
+  onAction?: (actionSpec: CardActionSpec) => void | Promise<void>;
+  pending: boolean;
+}
+
+/** Closed shadow roots stay private; the host element is the only public handle. */
+const CARD_FRAME_STATES = new WeakMap<HTMLElement, CardFrameState>();
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function displayText(variables: Record<string, unknown>, name: string): string | undefined {
+  if (!name || !Object.prototype.hasOwnProperty.call(variables, name)) return undefined;
+  const value = variables[name];
+  if (typeof value === 'string') return value;
+  if (typeof value === 'number' || typeof value === 'boolean' || typeof value === 'bigint') return String(value);
+  return undefined;
+}
+
+function applyBindings(state: CardFrameState): void {
+  for (const { element, emptyHint } of state.bindings) {
+    const name = element.getAttribute(CARD_TEXT_ATTR) ?? '';
+    const text = displayText(state.vars, name);
+    if (text === undefined) {
+      if (element.textContent !== '') element.textContent = '';
+      if (element.getAttribute(CARD_EMPTY_ATTR) !== emptyHint) element.setAttribute(CARD_EMPTY_ATTR, emptyHint);
+    } else {
+      if (element.textContent !== text) element.textContent = text;
+      if (element.hasAttribute(CARD_EMPTY_ATTR)) element.removeAttribute(CARD_EMPTY_ATTR);
+    }
+  }
+}
+
+/** Replace a frame's variables and refresh `data-itavern-text` bindings using textContent only. */
+export function updateCardVariables(host: HTMLElement, variables: Record<string, unknown> | null | undefined): void {
+  if (!host || typeof host !== 'object') return;
+  const state = CARD_FRAME_STATES.get(host);
+  if (!state) return;
+  state.vars = isRecord(variables) ? { ...variables } : {};
+  applyBindings(state);
+}
+
+/** Counts the declarative controls and bindings that survived sanitization in a frame. */
+export function cardFrameFeatures(host: HTMLElement): CardFrameFeatures {
+  const state = host && typeof host === 'object' ? CARD_FRAME_STATES.get(host) : undefined;
+  if (!state) return { actions: 0, bindings: 0 };
+  const actions = Array.from(state.root.querySelectorAll(`[${CARD_ACTION_ATTR}]`))
+    .filter((control) => isActionControl(control, state.root) && readActionSpec(control) !== null).length;
+  return { actions, bindings: state.bindings.length };
+}
+
+function isActionControl(control: Element, root: HTMLElement): boolean {
+  if (!root.contains(control)) return false;
+  const tag = control.localName;
+  if (tag === 'a' && control.hasAttribute('href')) return false;
+  let buttonLike = false;
+  if (tag === 'button') buttonLike = true;
+  else if (tag === 'input') {
+    const type = (control.getAttribute('type') || 'text').trim().toLowerCase();
+    buttonLike = type === 'button' || type === 'submit' || type === 'reset';
+  } else {
+    const role = (control.getAttribute('role') || '').trim().toLowerCase().split(/\s+/);
+    buttonLike = role.includes('button');
+  }
+  if (!buttonLike) return false;
+  if (control.hasAttribute('disabled')) return false;
+  if ((control.getAttribute('aria-disabled') || '').trim().toLowerCase() === 'true') return false;
+  // Native :disabled also covers controls inside a disabled <fieldset>; the sanitizer neutralizes forms but keeps fieldsets.
+  if (tag === 'button' || tag === 'input') {
+    try { if ((control as HTMLButtonElement).matches(':disabled')) return false; } catch { /* non-HTML documents may not support :disabled */ }
+  }
+  if (control.closest('fieldset[disabled]')) return false;
+  return true;
+}
+
+const NUMBER_LITERAL_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/;
+
+/** `data-itavern-value` is text, so JSON literals become native values; anything else stays a literal string. */
+function parseAttributeValue(raw: string): unknown {
+  const text = raw.trim();
+  if (!text) return '';
+  try {
+    const parsed: unknown = JSON.parse(text);
+    if (typeof parsed === 'number' && !Number.isFinite(parsed)) return raw;
+    return parsed;
+  } catch {
+    return raw;
+  }
+}
+
+function readActionSpec(control: Element): CardActionSpec | null {
+  const action = (control.getAttribute(CARD_ACTION_ATTR) || '').trim().toLowerCase();
+  const name = (control.getAttribute(CARD_VAR_ATTR) || '').trim();
+  if (action === 'set') {
+    if (!name) return null;
+    const rawValue = control.getAttribute(CARD_VALUE_ATTR);
+    if (rawValue === null) return null;
+    return { action, name, value: parseAttributeValue(rawValue) };
+  }
+  if (action === 'inc') {
+    if (!name) return null;
+    const rawBy = (control.getAttribute(CARD_BY_ATTR) || '').trim();
+    if (!rawBy) return { action, name };
+    if (!NUMBER_LITERAL_RE.test(rawBy)) return null;
+    const by = Number(rawBy);
+    if (!Number.isFinite(by) || Math.abs(by) > 1_000_000) return null;
+    return { action, name, by };
+  }
+  if (action === 'delete') {
+    if (!name) return null;
+    return { action, name };
+  }
+  if (action === 'roll') {
+    const formula = (control.getAttribute(CARD_FORMULA_ATTR) || '').trim();
+    if (!formula) return null;
+    return name ? { action, name, formula } : { action, formula };
+  }
+  return null;
+}
+
+function findActionControl(target: EventTarget | null, root: HTMLElement): Element | null {
+  const node = target as Node | null;
+  if (!node || node.nodeType !== 1) return null;
+  const element = target as Element;
+  const control = typeof element.closest === 'function' ? element.closest(`[${CARD_ACTION_ATTR}]`) : null;
+  if (!control || !isActionControl(control, root)) return null;
+  return control;
+}
+
+/** Temporarily disables the triggering control and reports how to restore its authored state. */
+function markInFlight(control: Element, root: HTMLElement): () => void {
+  root.setAttribute('aria-busy', 'true');
+  if (control.localName === 'button' || control.localName === 'input') {
+    control.setAttribute('disabled', '');
+    return () => {
+      control.removeAttribute('disabled');
+      root.removeAttribute('aria-busy');
+    };
+  }
+  const previous = control.getAttribute('aria-disabled');
+  control.setAttribute('aria-disabled', 'true');
+  control.setAttribute('data-itavern-busy', '');
+  return () => {
+    control.removeAttribute('data-itavern-busy');
+    if (previous === null) control.removeAttribute('aria-disabled');
+    else control.setAttribute('aria-disabled', previous);
+    root.removeAttribute('aria-busy');
+  };
+}
+
+async function invokeAction(state: CardFrameState, control: Element, spec: CardActionSpec): Promise<void> {
+  const onAction = state?.onAction;
+  if (!onAction || state.pending) return;
+  state.pending = true;
+  const restore = markInFlight(control, state.root);
+  try {
+    await onAction(spec);
+  } catch {
+    // The callback owns user-facing error reporting; never update state or leak an unhandled rejection here.
+  } finally {
+    state.pending = false;
+    restore();
+  }
+}
+
+function bindActions(state: CardFrameState, shadow: ShadowRoot): void {
+  shadow.addEventListener('click', (event) => {
+    const mouse = event as MouseEvent;
+    if (mouse.button !== 0) return;
+    const control = findActionControl(event.target, state.root);
+    if (!control) return;
+    const spec = readActionSpec(control);
+    if (!spec) return;
+    void invokeAction(state, control, spec);
+  });
+  shadow.addEventListener('keydown', (event) => {
+    const key = (event as KeyboardEvent).key;
+    if (key !== 'Enter' && key !== ' ' && key !== 'Spacebar') return;
+    const keyboard = event as KeyboardEvent;
+    if (keyboard.repeat || event.defaultPrevented) return;
+    if (keyboard.altKey || keyboard.ctrlKey || keyboard.metaKey) return;
+    const control = findActionControl(event.target, state.root);
+    if (!control) return;
+    // Native buttons and button-type inputs synthesize their own click for Enter/Space.
+    if (control.localName === 'button' || control.localName === 'input') return;
+    const spec = readActionSpec(control);
+    if (!spec) return;
+    event.preventDefault();
+    void invokeAction(state, control, spec);
+  });
+}
+
 export function createCardFrame(html: unknown, options: CreateCardFrameOptions = {}): HTMLElement {
   const doc = options.document ?? (typeof document !== 'undefined' ? document : null);
   if (!doc) throw new Error('createCardFrame requires a browser document.');
@@ -784,6 +1015,21 @@ export function createCardFrame(html: unknown, options: CreateCardFrameOptions =
   boundary.appendChild(root);
   shadow.appendChild(boundary);
   shadow.addEventListener('submit', (event) => event.preventDefault());
+
+  const state: CardFrameState = {
+    root,
+    vars: isRecord(options.initialVariables) ? { ...options.initialVariables } : {},
+    bindings: Array.from(root.querySelectorAll(`[${CARD_TEXT_ATTR}]`)).map((element) => ({
+      element,
+      emptyHint: element.getAttribute(CARD_EMPTY_ATTR) ?? '',
+    })),
+    onAction: typeof options.onAction === 'function' ? options.onAction : undefined,
+    pending: false,
+  };
+  CARD_FRAME_STATES.set(host, state);
+  applyBindings(state);
+  // Delegation lives inside the shadow root, so it also works for closed roots and never relies on inline handlers.
+  bindActions(state, shadow);
 
   return host;
 }

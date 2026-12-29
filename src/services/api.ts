@@ -1,5 +1,6 @@
 import { markRaw, reactive } from 'vue';
 import { normalizeRegexRules, type StRegexRule } from '../utils/stRegex';
+import type { CardActionSpec } from '../utils/safeCardHtml';
 
 export class ApiError extends Error {
   status: number;
@@ -125,6 +126,30 @@ export async function streamChat(payload: unknown, handlers: SSEHandlers, signal
     try { reader.releaseLock(); } catch { /* ignore */ }
   }
   if (!finished) handlers.onDone?.({});
+}
+
+// ---------- Declarative card widget state/actions (rich card messages only) ----------
+function recordValue(value: unknown): Record<string, unknown> | null {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Record<string, unknown> : null;
+}
+/** Reads chat-scoped card variables for one session; anything other than a record degrades to an empty map. */
+export async function fetchCardState(sessionId: string): Promise<Record<string, unknown>> {
+  const raw = await get<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}/card-state`);
+  const data = recordValue(raw) ?? {};
+  const variables = recordValue(data.chat) ?? recordValue(data.variables);
+  return variables ? { ...variables } : {};
+}
+export interface CardActionResponse {
+  variables: Record<string, unknown>;
+  result?: unknown;
+}
+/** Sends one declarative action; the server response is the only source of updated variables. */
+export async function submitCardAction(sessionId: string, action: CardActionSpec): Promise<CardActionResponse> {
+  const raw = await post<unknown>(`/api/sessions/${encodeURIComponent(sessionId)}/card-action`, action);
+  const data = recordValue(raw) ?? {};
+  const variables = recordValue(data.variables) ?? recordValue(data.chat);
+  if (!variables) throw new ApiError('卡片响应缺少变量状态', 0, data);
+  return { variables: { ...variables }, result: data.result };
 }
 
 // ---------- Character-card regex compatibility (display-only trust + rules cache) ----------
