@@ -24,7 +24,7 @@ const DISPLAY_KINDS = ['image', 'tts', 'audio'];
 const activeText = computed(() => props.message.candidates[props.message.activeSwipe] || '');
 const isStreaming = computed(() => chat.streamingId === props.message.id);
 const isAssistant = computed(() => props.message.role === 'assistant');
-const busy = computed(() => !!chat.streamingId);
+const busy = computed(() => chat.isBusy || session.messagesSessionId !== session.activeId);
 const timeLabel = computed(() => {
   const t = props.message.createdAt ? new Date(props.message.createdAt) : null;
   return t && !Number.isNaN(t.getTime()) ? t.toLocaleTimeString('zh-CN', { hour: '2-digit', minute: '2-digit' }) : '';

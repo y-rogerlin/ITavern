@@ -32,6 +32,8 @@ export const useChatStore = defineStore('chat', () => {
   const streamingId = ref<string | null>(null);
   const turnStarting = ref(false);
   const streamAbort = ref<AbortController | null>(null);
+  let turnToken = 0;
+  let streamOwner = 0;
   const error = ref('');
   const authorNoteOn = ref(false);
   const authorNote = ref('');
@@ -80,6 +82,17 @@ export const useChatStore = defineStore('chat', () => {
     useToastStore().notify(message, { kind: 'error' });
   }
   function setBusy(id: string | null) { streamingId.value = id; }
+  function beginTurn() { turnStarting.value = true; return ++turnToken; }
+  function endTurn(token: number) { if (token === turnToken) turnStarting.value = false; }
+  /** Leaving a conversation releases its preflight/stream ownership immediately so the new view is never blocked or cleared by the old turn. */
+  function cancelTurn() {
+    streamAbort.value?.abort();
+    turnToken += 1;
+    streamOwner += 1;
+    turnStarting.value = false;
+    streamingId.value = null;
+    streamAbort.value = null;
+  }
 
   async function persistFinished(origin: GenerationOrigin, target: Message, mode: 'send' | 'regenerate' | 'continue', stopped: boolean) {
     const session = useSessionStore();
@@ -142,6 +155,7 @@ export const useChatStore = defineStore('chat', () => {
     const settings = useSettingsStore();
     if (!connectionPayload(ctx)) { target.streaming = false; if (streamingId.value === target.id) setBusy(null); throw new ApiError('当前会话没有可用的对话模型。请在顶部选择「直接使用对话模型」或「使用配置」。'); }
     const ctrl = new AbortController();
+    const owner = ++streamOwner;
     streamAbort.value = ctrl;
     setBusy(target.id);
     target.streaming = true; target.stopped = false; error.value = '';
@@ -186,7 +200,7 @@ export const useChatStore = defineStore('chat', () => {
       }
     } finally {
       if (streamAbort.value === ctrl) streamAbort.value = null;
-      if (streamingId.value === target.id) setBusy(null);
+      if (streamOwner === owner) setBusy(null);
       try {
         await persistFinished(origin, target, mode, stopped);
         if (!stopped && String(target.candidates[target.activeSwipe] || '').trim()) await maybeAutoMedia(origin.sid, target);
@@ -203,7 +217,7 @@ export const useChatStore = defineStore('chat', () => {
     if (streamingId.value || turnStarting.value) return;
     const rawText = composer.value.trim();
     if (!rawText) return;
-    turnStarting.value = true;
+    const turn = beginTurn();
     try {
     // `/画 <画面描述>` stays a normal turn, but the visible user text drops the command and the image is embedded in this reply.
     const drawMatch = rawText.match(/^\/画\s+([\s\S]+)$/);
@@ -219,7 +233,7 @@ export const useChatStore = defineStore('chat', () => {
     const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
     try {
       userMsg = await session.addMessage(sid, { role: 'user', candidates: [text], activeSwipe: 0, included: true });
-      if (!stillHere()) {
+      if (turn !== turnToken || !stillHere()) {
         // The user message is already persisted on its origin; never replay it into the session now on screen.
         if (composer.value.trim() === rawText) composer.value = '';
         await session.refreshSessionSummary(sid).catch(() => null);
@@ -232,7 +246,7 @@ export const useChatStore = defineStore('chat', () => {
       const ctx = await refreshContext();
       if (!ctx) throw new ApiError('无法生成上下文');
       // Switched away while the context was being built: generation never started, so do not attach it to another session.
-      if (!stillHere()) return;
+      if (turn !== turnToken || !stillHere()) return;
       const assistant: Message = { id: localMessageId(), sequence: userMsg.sequence + 1, role: 'assistant', candidates: [''], activeSwipe: 0, included: true, usage: null, streaming: true, createdAt: new Date().toISOString() };
       session.messages.push(assistant);
       if (drawPrompt) {
@@ -243,6 +257,7 @@ export const useChatStore = defineStore('chat', () => {
           useToastStore().notify('生图失败：' + (err instanceof Error ? err.message : String(err)), { kind: 'error', ms: 5500 });
         }
       }
+      if (turn !== turnToken || !stillHere()) return;
       await runStream(sid, assistant, ctx, 'send');
     } catch (err: any) {
       const msg = err instanceof Error ? err.message : String(err);
@@ -251,20 +266,21 @@ export const useChatStore = defineStore('chat', () => {
       useToastStore().notify(msg, { kind: 'error' });
       if (!userMsg && stillHere() && !composer.value.trim()) composer.value = rawText;
     }
-    } finally { turnStarting.value = false; }
+    } finally { endTurn(turn); }
   }
 
   async function regenerateMessage(id: string) {
     const session = useSessionStore();
     if (streamingId.value || turnStarting.value) return;
     const sid = session.activeId;
-    if (!sid) return;
-    const target = session.messages.find((m) => m.id === id);
-    if (!target || target.role !== 'assistant') return;
+    if (!sid || session.messagesSessionId !== sid) return;
+    const found = session.messages.find((m) => m.id === id);
+    if (!found || found.role !== 'assistant') return;
+    let target: Message = found;
     if (!connectionPayload(contextData.value)) { fail('当前会话没有可用的对话模型或配置'); return; }
-    turnStarting.value = true;
+    const turn = beginTurn();
     error.value = '';
-    const oldLen = target.candidates.length;
+    let oldLen = target.candidates.length;
     target.candidates.push('');
     target.activeSwipe = target.candidates.length - 1;
     const rollback = () => { target.candidates.splice(oldLen); target.activeSwipe = Math.max(0, oldLen - 1); };
@@ -272,32 +288,44 @@ export const useChatStore = defineStore('chat', () => {
     try {
       const ctx = await refreshContext(id);
       if (!ctx) throw new Error('无法生成上下文');
-      if (!stillHere()) { rollback(); return; }
+      if (turn !== turnToken || !stillHere()) { rollback(); return; }
+      const visible = session.messages.find((m) => m.id === id);
+      if (!visible || visible.role !== 'assistant') { rollback(); return; }
+      if (visible !== target) {
+        // Reloading the session while context was pending replaced the array: move the reservation to the visible message.
+        rollback();
+        target = visible;
+        oldLen = target.candidates.length;
+        target.candidates.push('');
+        target.activeSwipe = target.candidates.length - 1;
+      }
       await runStream(sid, target, ctx, 'regenerate');
     } catch (err: any) {
       rollback();
       if (stillHere()) fail(err instanceof Error ? err.message : String(err));
-    } finally { turnStarting.value = false; }
+    } finally { endTurn(turn); }
   }
 
   async function continueMessage(id: string) {
     const session = useSessionStore();
     if (streamingId.value || turnStarting.value) return;
     const sid = session.activeId;
-    if (!sid) return;
-    const target = session.messages.find((m) => m.id === id);
-    if (!target || target.role !== 'assistant') return;
+    if (!sid || session.messagesSessionId !== sid) return;
+    const found = session.messages.find((m) => m.id === id);
+    if (!found || found.role !== 'assistant') return;
+    let target: Message = found;
     if (!connectionPayload(contextData.value)) { fail('当前会话没有可用的对话模型或配置'); return; }
-    turnStarting.value = true;
+    const turn = beginTurn();
     error.value = '';
     const stillHere = () => session.activeId === sid && session.messagesSessionId === sid;
     try {
       const ctx = await refreshContext(null, true);
       if (!ctx) throw new Error('无法生成上下文');
-      if (!stillHere()) return;
+      if (turn !== turnToken || !stillHere()) return;
+      target = session.messages.find((m) => m.id === id) || target;
       await runStream(sid, target, ctx, 'continue');
     } catch (err: any) { if (stillHere()) fail(err instanceof Error ? err.message : String(err)); }
-    finally { turnStarting.value = false; }
+    finally { endTurn(turn); }
   }
   function stopGeneration() { streamAbort.value?.abort(); }
   /** Open the chat backstage directly on its settings-bearing media tab. */
@@ -309,18 +337,17 @@ export const useChatStore = defineStore('chat', () => {
 
   async function swipeMessage(id: string, dir: number) {
     const session = useSessionStore();
-    if (streamingId.value) return;
+    if (streamingId.value || !session.activeId || session.messagesSessionId !== session.activeId) return;
     const m = session.messages.find((x) => x.id === id);
     if (!m || m.candidates.length <= 1) return;
     const active = ((m.activeSwipe + dir + m.candidates.length) % m.candidates.length);
-    if (!session.activeId) return;
     await session.patchMessage(session.activeId, id, { candidates: [...m.candidates], activeSwipe: active });
     refreshContext().catch(() => {});
   }
   async function editMessage(id: string, text: string) {
     const session = useSessionStore();
     const m = session.messages.find((x) => x.id === id);
-    if (!m || !session.activeId || !text.trim()) return;
+    if (!m || !session.activeId || session.messagesSessionId !== session.activeId || !text.trim()) return;
     m.candidates[m.activeSwipe] = text;
     await session.patchMessage(session.activeId, id, { candidates: [...m.candidates], activeSwipe: m.activeSwipe });
     refreshContext().catch(() => {});
@@ -328,13 +355,13 @@ export const useChatStore = defineStore('chat', () => {
   async function toggleInclude(id: string) {
     const session = useSessionStore();
     const m = session.messages.find((x) => x.id === id);
-    if (!m || !session.activeId) return;
+    if (!m || !session.activeId || session.messagesSessionId !== session.activeId) return;
     await session.patchMessage(session.activeId, id, { included: !m.included });
     refreshContext().catch(() => {});
   }
   async function deleteMessage(id: string) {
     const session = useSessionStore();
-    if (!session.activeId || streamingId.value === id) return;
+    if (!session.activeId || session.messagesSessionId !== session.activeId || streamingId.value === id) return;
     const sid = session.activeId;
     const removed = await session.deleteMessageApi(sid, id);
     session.messages = session.messages.filter((m) => m.id !== id);
@@ -356,9 +383,10 @@ export const useChatStore = defineStore('chat', () => {
   }
   async function branchMessage(id: string) {
     const session = useSessionStore();
-    if (streamingId.value || !session.activeId) return;
+    if (streamingId.value || !session.activeId || session.messagesSessionId !== session.activeId) return;
     const m = session.messages.find((x) => x.id === id);
     if (!m) return;
+    if (turnStarting.value) cancelTurn();
     const created = await post<Session>(`/api/sessions/${encodeURIComponent(session.activeId)}/branch`, { upToSequence: m.sequence });
     await session.refreshSessions();
     await session.selectSession(created.id);
@@ -368,7 +396,7 @@ export const useChatStore = defineStore('chat', () => {
   async function switchConversation(id: string) {
     const session = useSessionStore();
     if (session.activeId === id) return;
-    if (streamingId.value) stopGeneration();
+    cancelTurn();
     error.value = '';
     await session.selectSession(id);
     await refreshContext().catch(() => {});
@@ -397,7 +425,7 @@ export const useChatStore = defineStore('chat', () => {
     const cid = charId || null;
     const character = cid ? catalog.characters.find((c) => c.id === cid) : null;
     if (cid && !character) { useToastStore().notify('角色不存在', { kind: 'error' }); return null; }
-    if (streamingId.value) stopGeneration();
+    cancelTurn();
     const settings = useSettingsStore();
     const configId = settings.activeChatConfig?.id || null;
     const direct = !configId && !cid ? settings.providers.find((p) => (p.kind || 'chat') === 'chat' && p.baseUrl && p.model) : null;
@@ -422,7 +450,7 @@ export const useChatStore = defineStore('chat', () => {
   }
   async function deleteConversation(id: string) {
     const session = useSessionStore();
-    if (streamingId.value) stopGeneration();
+    cancelTurn();
     const removed = await session.deleteSession(id);
     contextData.value = null;
     const toast = useToastStore();

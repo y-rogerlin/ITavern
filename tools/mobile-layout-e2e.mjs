@@ -111,18 +111,36 @@ async function waitWindowedSidebarClosed(page) { await waitUntil(async () => pag
 
 async function verifyChat(page, width, height, label) {
   await assertNoPageOverflow(page, width, label);
+  const compact = width < 600;
   const m = await page.evaluate(() => {
     const rr = (el) => { if (!el) return null; const r = el.getBoundingClientRect(); return { left: +r.left.toFixed(2), top: +r.top.toFixed(2), right: +r.right.toFixed(2), bottom: +r.bottom.toFixed(2), width: +r.width.toFixed(2), height: +r.height.toFixed(2) }; };
     const t = document.querySelector('.thread-title-text'); const ts = t ? getComputedStyle(t) : null; const range = t ? (() => { const x = document.createRange(); x.selectNodeContents(t); return x.getBoundingClientRect().width; })() : 0;
-    return { topbar: rr(document.querySelector('.topbar')), tabs: rr(document.querySelector('.ws-tabs')), head: rr(document.querySelector('.v-thread-head')), title: { rect: rr(t), clientW: t?.clientWidth || 0, textW: +range.toFixed(2), overflow: ts?.overflowX, textOverflow: ts?.textOverflow, whiteSpace: ts?.whiteSpace, fs: ts?.fontSize }, actions: [...document.querySelectorAll('.v-thread-head button')].filter((e) => e.getBoundingClientRect().width > 0).map((e) => ({ label: (e.getAttribute('aria-label') || e.textContent || '').trim(), rect: rr(e) })), preset: rr(document.querySelector('.v-preset-select')), composer: rr(document.querySelector('.v-composer')), mic: rr(document.querySelector('[data-testid="composer-mic-btn"]')), up: rr(document.querySelector('[data-testid="composer-audio-upload-btn"]')), send: rr(document.querySelector('#send-btn')), input: rr(document.querySelector('#composer-input')) };
+    const head = document.querySelector('.v-thread-head'); const actions = document.querySelector('.v-thread-actions');
+    return { topbar: rr(document.querySelector('.topbar')), tabs: rr(document.querySelector('.ws-tabs')), head: rr(head), headWrap: head ? getComputedStyle(head).flexWrap : '', titleGroup: rr(document.querySelector('.v-thread-title-group')), actionsWrap: actions ? getComputedStyle(actions).flexWrap : '', title: { rect: rr(t), clientW: t?.clientWidth || 0, textW: +range.toFixed(2), overflow: ts?.overflowX, textOverflow: ts?.textOverflow, whiteSpace: ts?.whiteSpace, fs: ts?.fontSize }, controls: [...document.querySelectorAll('.v-thread-head button, .v-thread-head .v-preset-select')].filter((e) => { const r = e.getBoundingClientRect(); return r.width > 0 && r.height > 0; }).map((e) => ({ tag: e.tagName, label: (e.getAttribute('aria-label') || e.textContent || '').trim(), rect: rr(e) })), preset: rr(document.querySelector('.v-preset-select')), menuTrigger: rr(document.querySelector('[data-testid="chat-more-actions"]')), composer: rr(document.querySelector('.v-composer')), mic: rr(document.querySelector('[data-testid="composer-mic-btn"]')), up: rr(document.querySelector('[data-testid="composer-audio-upload-btn"]')), send: rr(document.querySelector('#send-btn')), input: rr(document.querySelector('#composer-input')) };
   });
   assert.ok(m.topbar && m.topbar.left >= -0.5 && m.topbar.right <= width + 0.5, `${label}: topbar fits viewport`);
   assert.ok(m.tabs.right <= width + 0.5, `${label}: workspace tabs stay inside viewport (scrollable strip)`);
   assert.ok(m.head.right <= width + 0.5 && m.title.rect.right <= m.head.right + 0.5, `${label}: chat header title stays inside header`);
   assertEllipsisPart(m.title, `${label}: long thread title`);
   assert.ok(parseFloat(m.title.fs) >= 13, `${label}: thread title remains readable (${m.title.fs})`);
-  for (const item of m.actions) { const r = item.rect; assert.ok(r.left >= -0.5 && r.right <= width + 0.5 && r.top >= m.head.top - 0.5 && r.bottom <= m.head.bottom + 0.5, `${label}: header button inside viewport/header: ${item.label} ${JSON.stringify(r)}`); assert.ok(r.height >= 48 && r.width >= 48, `${label}: header button ≥48px: ${item.label} ${JSON.stringify(r)}`); }
-  assert.ok(m.preset && m.preset.height >= 48 && m.preset.right <= width + 0.5 && m.preset.left >= -0.5, `${label}: model select ≥48px and inside viewport ${JSON.stringify(m.preset)}`);
+  if (compact) {
+    // Phone: one compact visual row (drawer toggle, primary title, fullscreen + overflow trigger); secondary controls live in the menu verified by mobile-chat-density-e2e.
+    assert.ok(m.head.height <= 64, `${label}: phone header is one compact row (height ${m.head.height} ≤ 64)`);
+    assert.equal(m.headWrap, 'nowrap', `${label}: phone header never wraps controls onto another row`);
+    assert.equal(m.actionsWrap, 'nowrap', `${label}: phone header actions never wrap`);
+    assert.ok(m.titleGroup && m.titleGroup.width >= 150, `${label}: truncated primary title keeps usable width ${JSON.stringify(m.titleGroup)}`);
+    const center = m.head.top + m.head.height / 2;
+    for (const item of m.controls) { const r = item.rect; assert.equal(item.tag, 'BUTTON', `${label}: only primary buttons render inline on phone; ${item.label} belongs to overflow menu`); assert.ok(r.left >= -0.5 && r.right <= width + 0.5 && r.top >= m.head.top - 0.5 && r.bottom <= m.head.bottom + 0.5, `${label}: header control inside viewport/header: ${item.label} ${JSON.stringify(r)}`); assert.ok(r.height >= 44 && r.width >= 44, `${label}: header control ≥44px: ${item.label} ${JSON.stringify(r)}`); assert.ok(Math.abs((r.top + r.height / 2) - center) <= 1.5, `${label}: header control shares the single row: ${item.label} centre ${r.top + r.height / 2} vs header ${center}`); }
+    assert.equal(m.controls.length, 3, `${label}: phone header exposes exactly drawer, fullscreen and overflow buttons (no button wall): ${JSON.stringify(m.controls.map((x) => x.label))}`);
+    assert.ok(m.controls.some((x) => x.label === '会话') && m.controls.some((x) => x.label === '更多操作') && m.controls.some((x) => x.label === '全屏'), `${label}: phone header primary controls present`);
+    assert.ok(m.menuTrigger && m.menuTrigger.width >= 44 && m.menuTrigger.height >= 44, `${label}: overflow trigger ≥44px ${JSON.stringify(m.menuTrigger)}`);
+    assert.ok(m.preset && m.preset.width === 0 && m.preset.height === 0, `${label}: inline model select is folded into the overflow menu on phone ${JSON.stringify(m.preset)}`);
+  } else {
+    for (const item of m.controls) { const r = item.rect; assert.ok(r.left >= -0.5 && r.right <= width + 0.5 && r.top >= m.head.top - 0.5 && r.bottom <= m.head.bottom + 0.5, `${label}: header control inside viewport/header: ${item.label} ${JSON.stringify(r)}`); assert.ok(r.height >= 48 && r.width >= 48, `${label}: header control ≥48px: ${item.label} ${JSON.stringify(r)}`); }
+    assert.ok(m.controls.length === 6, `${label}: tablet/desktop keeps all inline header controls (${m.controls.length})`);
+    assert.ok(m.preset && m.preset.height >= 48 && m.preset.right <= width + 0.5 && m.preset.left >= -0.5, `${label}: model select ≥48px and inside viewport ${JSON.stringify(m.preset)}`);
+    assert.ok(!m.menuTrigger || (m.menuTrigger.width === 0 && m.menuTrigger.height === 0), `${label}: overflow trigger hidden outside phone`);
+  }
   assert.ok(m.composer.left >= -0.5 && m.composer.right <= width + 0.5 && m.composer.bottom <= height + 0.5 && m.composer.top >= 0, `${label}: composer fully inside viewport ${JSON.stringify(m.composer)}`);
   for (const [name, r] of [['mic', m.mic], ['audio upload', m.up], ['send', m.send]]) { assert.ok(r && r.left >= -0.5 && r.right <= width + 0.5 && r.bottom <= height + 0.5, `${label}: ${name} inside viewport ${JSON.stringify(r)}`); assert.ok(r.width >= 48 && r.height >= 48, `${label}: ${name} target ≥48px ${JSON.stringify(r)}`); }
   assert.ok(m.input && m.input.left >= 0 && m.input.right <= width + 0.5, `${label}: composer input visible`);
@@ -212,7 +230,7 @@ async function main() {
   const phoneCtx = await browser.newContext({ viewport: { width: 360, height: 800 }, screen: { width: 360, height: 800 }, ...mobile }); const page = await phoneCtx.newPage(); page.setDefaultTimeout(15000); page.on('pageerror', (e) => pageErrors.push(String(e)));
   await page.goto(base, { waitUntil: 'domcontentloaded' }); await page.waitForFunction(() => window.__itavern?.app?.loaded === true, null, { timeout: 18000 }); await page.waitForSelector('.v-chat-layout:not(.is-fullscreen) #composer-input'); await sleep(200);
 
-  await step('360×800 窗口对话：长标题省略、48px 头部/输入区按钮全部在视口内且不相交', async () => {
+  await step('360×800 窗口对话：顶栏单行≤64px、长标题省略、头部按钮≥44px/输入区≥48px全部在视口内且不相交', async () => {
     assert.equal(await page.evaluate(() => window.__itavern.session.activeId), s3.id, 'pinned long-name conversation is active for title ellipsis check');
     await verifyChat(page, 360, 800, '360 chat');
   });
@@ -258,7 +276,7 @@ async function main() {
     await page.evaluate(() => window.__itavern.app.setView('appearance')); await page.waitForSelector('.v-appearance-view'); const globalTab = page.locator('.v-appearance-view [data-appearance-section="global"]'); if (await page.locator('.v-appearance-view .theme-card').count() === 0) await globalTab.tap(); await page.waitForSelector('.v-appearance-view .theme-card'); assert.equal(await page.locator('.v-appearance-view input[role="switch"], .v-appearance-view .setting-switch-row').count(), 0, 'appearance still visual-only after reload');
     await page.evaluate(() => window.__itavern.app.setView('chat')); await page.waitForSelector('.v-chat-layout');
   });
-  await step('412×915 竖屏回归：对话/侧栏/设置/外观均无横向溢出、按钮≥48px 不相交，侧栏选择自动收起', async () => {
+  await step('412×915 竖屏回归：对话顶栏仍单行≤64px、头部≥44px/其余触控≥48px，侧栏/设置/外观无横向溢出且按钮不相交，侧栏选择自动收起', async () => {
     await page.setViewportSize({ width: 412, height: 915 }); await sleep(300); await page.evaluate(() => { window.__itavern.app.setView('chat'); window.__itavern.chat.fullscreen = false; window.__itavern.chat.mobileConvsOpen = false; }); await page.waitForSelector('.v-chat-layout:not(.is-fullscreen) #composer-input'); await sleep(180);
     let active = await page.evaluate(() => window.__itavern.session.activeId); if (active !== s3.id) { await page.evaluate((id) => window.__itavern.chat.switchConversation(id), s3.id); await page.waitForFunction((id) => window.__itavern.session.activeId === id, s3.id); }
     await verifyChat(page, 412, 915, '412 chat');

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, ref, watch } from 'vue';
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useChatStore } from '../../stores/chat';
 import { useChatMediaStore } from '../../stores/chatMedia';
 import { useChatOptionsStore } from '../../stores/chatOptions';
@@ -17,6 +17,20 @@ const count = computed(() => chat.contextData?.total ?? 0);
 const windowSize = computed(() => chat.contextData?.window ?? 8192);
 const canSend = computed(() => !!chat.composer.trim() && !chat.isBusy && !!chat.contextData?.resolvedConfig && !!(chat.contextData?.configId || chat.contextData?.directProviderId));
 const drawCommand = computed(() => /^\/画(?:\s|$)/.test(chat.composer.trim()));
+
+const composerRoot = ref<HTMLElement | null>(null);
+let composerResizeObserver: ResizeObserver | null = null;
+function publishComposerHeight() {
+  const height = composerRoot.value?.getBoundingClientRect().height || 0;
+  if (height > 0) document.documentElement.style.setProperty('--v-composer-height', `${Math.round(height)}px`);
+}
+onMounted(() => {
+  publishComposerHeight();
+  if (typeof ResizeObserver !== 'undefined' && composerRoot.value) {
+    composerResizeObserver = new ResizeObserver(publishComposerHeight);
+    composerResizeObserver.observe(composerRoot.value);
+  }
+});
 
 const composerInput = ref<HTMLTextAreaElement | null>(null);
 const audioInput = ref<HTMLInputElement | null>(null);
@@ -292,6 +306,9 @@ watch(() => media.jobs, (list) => {
 }, { deep: true });
 onBeforeUnmount(() => {
   alive = false;
+  composerResizeObserver?.disconnect();
+  composerResizeObserver = null;
+  document.documentElement.style.removeProperty('--v-composer-height');
   discardRecording();
   cancelAutoSend(false);
   media.stopPolling();
@@ -299,7 +316,7 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="v-composer" aria-label="消息输入">
+  <section ref="composerRoot" class="v-composer" aria-label="消息输入">
     <div v-if="chat.error" class="composer-warning" role="alert">
       <span>{{ chat.error }}</span>
       <button class="icon-btn xs" type="button" aria-label="关闭错误" @click="chat.error = ''">×</button>
@@ -440,5 +457,17 @@ onBeforeUnmount(() => {
   .v-author-note .input{height:44px;font-size:16px}
   .v-voice-chip-action{min-height:32px;padding:3px 10px}
   .v-reply-options{margin-bottom:4px;gap:4px}.v-reply-options-label{display:none}.v-reply-options-list{display:grid;grid-template-columns:1fr 1fr;gap:4px;flex-basis:100%}.v-reply-option{height:32px;line-height:30px;max-width:none;font-size:11px;padding:0 8px}.v-reply-options-icon{width:32px;height:32px}.v-reply-options-spacer{display:none}
+}
+/* Phones (<600px): one horizontally scrollable row of 44px chips with ellipsis, controls always visible beside it. */
+@media(max-width:599.98px){
+  .v-reply-options{margin:0 auto 4px;gap:4px;min-height:0;flex-wrap:nowrap;align-items:center}
+  .v-reply-options-label{display:none}
+  .v-reply-options-list{display:flex;flex-wrap:nowrap;align-items:center;gap:6px;flex:1 1 0;min-width:0;overflow-x:auto;overflow-y:hidden;padding:0 0 1px;scrollbar-width:none;-webkit-overflow-scrolling:touch;overscroll-behavior-x:contain}
+  .v-reply-options-list::-webkit-scrollbar{display:none}
+  .v-reply-option{display:block;flex:0 0 auto;height:44px;min-height:44px;max-width:min(216px,62vw);padding:0 12px;line-height:42px;font-size:12px;text-align:left;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+  .v-reply-options-status{min-width:0;min-height:44px;padding:0;font-size:11px}
+  .v-reply-options-retry{height:44px;min-height:44px;padding:0 12px;font-size:11px}
+  .v-reply-options-spacer{display:none}
+  .v-reply-options-icon{width:44px;height:44px;font-size:16px}
 }
 </style>

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import type { Session } from '../../types';
 import { useAppStore } from '../../stores/app';
 import { useCatalogStore } from '../../stores/catalog';
@@ -24,6 +24,8 @@ const settings = useSettingsStore();
 const toast = useToastStore();
 
 const convQuery = ref('');
+const mobileActionsOpen = ref(false);
+const threadActionsRef = ref<HTMLElement | null>(null);
 const sessionSettingsOpen = ref(false);
 const editTitle = ref('');
 const editPinned = ref(false);
@@ -81,7 +83,27 @@ watch(() => [session.activeId, active.value?.appearance?.kind, active.value?.app
 watch(() => session.activeId, (id) => { if (id) chat.refreshContext().catch(() => {}); });
 // Fullscreen is an explicit choice for an open conversation; an empty workspace must always keep host navigation.
 watch(active, (current) => { if (!current && chat.fullscreen) chat.fullscreen = false; }, { immediate: true });
-onMounted(() => { if (session.activeId) chat.refreshContext().catch(() => {}); });
+watch(() => [session.activeId, chat.fullscreen], () => { mobileActionsOpen.value = false; });
+function onMobileActionsPointerDown(e: PointerEvent) {
+  if (!mobileActionsOpen.value) return;
+  const root = threadActionsRef.value;
+  if (root && e.target instanceof Node && !root.contains(e.target)) mobileActionsOpen.value = false;
+}
+function onMobileActionsKeydown(e: KeyboardEvent) {
+  if (e.key !== 'Escape' || !mobileActionsOpen.value) return;
+  e.stopPropagation();
+  mobileActionsOpen.value = false;
+  threadActionsRef.value?.querySelector<HTMLButtonElement>('.v-mobile-actions-btn')?.focus();
+}
+onMounted(() => {
+  if (session.activeId) chat.refreshContext().catch(() => {});
+  document.addEventListener('pointerdown', onMobileActionsPointerDown, true);
+  document.addEventListener('keydown', onMobileActionsKeydown);
+});
+onBeforeUnmount(() => {
+  document.removeEventListener('pointerdown', onMobileActionsPointerDown, true);
+  document.removeEventListener('keydown', onMobileActionsKeydown);
+});
 
 // Suggestions belong only to the latest settled, persisted assistant reply of the visible session.
 watch(() => {
@@ -128,6 +150,7 @@ async function openSessionSettings() {
   confirmDelete.value = false;
   sessionSettingsOpen.value = true;
   chat.mobileConvsOpen = false;
+  mobileActionsOpen.value = false;
 }
 async function saveSessionMeta() {
   if (!active.value) return;
@@ -139,6 +162,7 @@ async function onModelSourceChange(e: Event) {
   if (!active.value) return;
   const value = (e.target as HTMLSelectElement).value;
   if (!value || value === 'global') return;
+  mobileActionsOpen.value = false;
   try {
     if (value.startsWith('config:')) {
       await session.updateSession(active.value.id, { configId: value.slice(7) });
@@ -153,6 +177,7 @@ async function onModelSourceChange(e: Event) {
 async function onDirectPresetChange(e: Event) {
   if (!active.value?.directProviderId) return;
   const presetId = (e.target as HTMLSelectElement).value || null;
+  mobileActionsOpen.value = false;
   try {
     await session.updateSession(active.value.id, { directProviderId: active.value.directProviderId, presetId });
     toast.notify(presetId ? '已为直接模型叠加所选预设' : '已切换为模型默认参数');
@@ -230,24 +255,27 @@ async function removeSession() {
             <strong class="thread-title"><span class="thread-title-text">{{ threadTitle }}</span><span v-if="char?.version" class="version">{{ char.version }}</span><span v-if="chat.fullscreen" class="v-chat-live-state" :class="{ live: chat.isStreaming, idle: !chat.contextData?.resolvedConfig }" data-testid="chat-live-state"><i></i>{{ chat.isStreaming ? '生成中' : chat.contextData?.resolvedConfig ? '就绪' : '未选择模型' }}</span></strong>
             <span class="v-thread-sub">{{ !char || active.title === char?.name ? (active.preview || '还没有消息') : active.title }}</span>
           </div>
-          <div class="v-thread-actions">
-            <select class="select v-preset-select" aria-label="本会话模型来源" data-chat-config-select :value="modelSourceValue" @change="onModelSourceChange">
-              <option v-if="!modelSourceValue || modelSourceValue === 'global'" value="global">{{ settings.activeChatConfig ? '跟随全局 · ' + settings.activeChatConfig.name : '请选择对话模型或配置' }}</option>
-              <optgroup label="使用配置（模型 + 预设）">
-                <option v-for="c in settings.chatConfigs" :key="c.id" :value="'config:' + c.id" :disabled="!c.valid">配置 · {{ c.name }}{{ c.isDefault ? ' · 默认' : '' }}{{ c.valid ? '' : '（失效）' }}</option>
-              </optgroup>
-              <optgroup label="直接使用对话模型">
-                <option v-for="p in chatProviders" :key="p.id" :value="'model:' + p.id">模型 · {{ p.name }}（{{ p.model }}）</option>
-              </optgroup>
-            </select>
-            <select v-if="active.directProviderId" class="select v-preset-select v-direct-preset-select" aria-label="直接模型叠加预设（可选）" data-chat-direct-preset :value="active.presetId || ''" @change="onDirectPresetChange">
-              <option value="">模型默认参数（不叠加预设）</option>
-              <option v-for="p in chatPresets" :key="p.id" :value="p.id">预设 · {{ p.name }}</option>
-            </select>
-            <button class="btn btn-secondary btn-sm v-chat-action-secondary" type="button" title="本轮上下文 F2" @click="chat.inspectorOpen = !chat.inspectorOpen">上下文</button>
-            <button class="btn btn-secondary btn-sm v-chat-backstage-btn" :class="{ 'is-active': chat.backstageOpen }" type="button" data-testid="chat-backstage-toggle" :aria-expanded="chat.backstageOpen" @click="chat.backstageOpen = !chat.backstageOpen">后台</button>
-            <button class="btn btn-secondary btn-sm" type="button" data-testid="chat-fullscreen-toggle" @click="chat.fullscreen = !chat.fullscreen">{{ chat.fullscreen ? '退出全屏' : '全屏' }}</button>
-            <button id="conv-settings-btn" class="btn btn-secondary btn-sm v-chat-action-secondary" type="button" @click="openSessionSettings">会话设置</button>
+          <div ref="threadActionsRef" class="v-thread-actions" :class="{ 'is-open': mobileActionsOpen }">
+            <div id="thread-actions-panel" class="v-thread-action-items">
+              <select class="select v-preset-select" aria-label="本会话模型来源" data-chat-config-select :value="modelSourceValue" @change="onModelSourceChange">
+                <option v-if="!modelSourceValue || modelSourceValue === 'global'" value="global">{{ settings.activeChatConfig ? '跟随全局 · ' + settings.activeChatConfig.name : '请选择对话模型或配置' }}</option>
+                <optgroup label="使用配置（模型 + 预设）">
+                  <option v-for="c in settings.chatConfigs" :key="c.id" :value="'config:' + c.id" :disabled="!c.valid">配置 · {{ c.name }}{{ c.isDefault ? ' · 默认' : '' }}{{ c.valid ? '' : '（失效）' }}</option>
+                </optgroup>
+                <optgroup label="直接使用对话模型">
+                  <option v-for="p in chatProviders" :key="p.id" :value="'model:' + p.id">模型 · {{ p.name }}（{{ p.model }}）</option>
+                </optgroup>
+              </select>
+              <select v-if="active.directProviderId" class="select v-preset-select v-direct-preset-select" aria-label="直接模型叠加预设（可选）" data-chat-direct-preset :value="active.presetId || ''" @change="onDirectPresetChange">
+                <option value="">模型默认参数（不叠加预设）</option>
+                <option v-for="p in chatPresets" :key="p.id" :value="p.id">预设 · {{ p.name }}</option>
+              </select>
+              <button class="btn btn-secondary btn-sm v-chat-action-secondary" type="button" title="本轮上下文 F2" @click="chat.inspectorOpen = !chat.inspectorOpen; mobileActionsOpen = false">上下文</button>
+              <button class="btn btn-secondary btn-sm v-chat-backstage-btn" :class="{ 'is-active': chat.backstageOpen }" type="button" data-testid="chat-backstage-toggle" :aria-expanded="chat.backstageOpen" @click="chat.backstageOpen = !chat.backstageOpen; mobileActionsOpen = false">后台</button>
+              <button class="btn btn-secondary btn-sm v-chat-fullscreen-toggle" type="button" data-testid="chat-fullscreen-toggle" @click="chat.fullscreen = !chat.fullscreen">{{ chat.fullscreen ? '退出全屏' : '全屏' }}</button>
+              <button id="conv-settings-btn" class="btn btn-secondary btn-sm v-chat-action-secondary" type="button" @click="openSessionSettings">会话设置</button>
+            </div>
+            <button class="btn btn-secondary btn-sm v-mobile-actions-btn" type="button" data-testid="chat-more-actions" title="更多操作" aria-label="更多操作" aria-haspopup="true" aria-controls="thread-actions-panel" :aria-expanded="mobileActionsOpen" @click="mobileActionsOpen = !mobileActionsOpen"><span aria-hidden="true">⋯</span></button>
           </div>
         </header>
         <div class="v-thread-body">

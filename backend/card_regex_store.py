@@ -8,6 +8,7 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 import uuid
 from collections.abc import Iterable, Mapping
 from contextlib import contextmanager
@@ -107,23 +108,45 @@ _AU_TRIGGER = """CREATE TRIGGER trg_character_regex_scripts_au_revoke_trust
     END"""
 
 
-def ensure_schema(conn: sqlite3.Connection) -> None:
-    """Create the additive regex/trust/version tables and triggers if absent.
+_SCHEMA_LOCK = threading.RLock()
+_REQUIRED_TABLES = frozenset(("character_regex_scripts", "character_regex_trust", "message_text_versions"))
+_TRIGGER_NAMES = frozenset(("trg_character_regex_scripts_ai_revoke_trust", "trg_character_regex_scripts_ad_revoke_trust", "trg_character_regex_scripts_au_revoke_trust"))
 
-    Idempotently adds ``substitute_regex`` (default 0) to pre-existing tables.
-    Adding the column does not alter stored rules or fingerprints, so existing
-    trust grants for unchanged rules remain valid.
-    """
-    for statement in _SCHEMA:
-        conn.execute(statement)
+
+def _schema_is_current(conn: sqlite3.Connection) -> bool:
+    """Read-only fast path. DDL on a GET is unnecessary and a schema-write-lock hazard."""
+    objects = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type IN ('table','trigger') AND name IN (?,?,?,?,?,?)",
+        (*sorted(_REQUIRED_TABLES), *sorted(_TRIGGER_NAMES)),
+    ).fetchall()
+    found = {row["name"]: row["sql"] or "" for row in objects}
+    if set(found) != _REQUIRED_TABLES | _TRIGGER_NAMES:
+        return False
+    if "substitute_regex" not in found["trg_character_regex_scripts_au_revoke_trust"]:
+        return False
     columns = {row[1] for row in conn.execute("PRAGMA table_info(character_regex_scripts)").fetchall()}
-    if "substitute_regex" not in columns:
-        conn.execute(
-            "ALTER TABLE character_regex_scripts ADD COLUMN substitute_regex INTEGER NOT NULL DEFAULT 0 "
-            "CHECK (substitute_regex IN (0, 1, 2))"
-        )
-    conn.execute("DROP TRIGGER IF EXISTS trg_character_regex_scripts_au_revoke_trust")
-    conn.execute(_AU_TRIGGER)
+    return "substitute_regex" in columns
+
+
+def ensure_schema(conn: sqlite3.Connection) -> None:
+    """Create additive tables and migrate triggers once, never on every read.
+
+    Serialized within the single-server process. Once current, this performs no
+    writes and does not contend for SQLite's schema writer lock. Multi-process
+    deployment must run migrations before serving.
+    """
+    if _schema_is_current(conn):
+        return
+    with _SCHEMA_LOCK:
+        if _schema_is_current(conn):
+            return
+        for statement in _SCHEMA:
+            conn.execute(statement)
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(character_regex_scripts)").fetchall()}
+        if "substitute_regex" not in columns:
+            conn.execute("ALTER TABLE character_regex_scripts ADD COLUMN substitute_regex INTEGER NOT NULL DEFAULT 0 CHECK (substitute_regex IN (0, 1, 2))")
+        conn.execute("DROP TRIGGER IF EXISTS trg_character_regex_scripts_au_revoke_trust")
+        conn.execute(_AU_TRIGGER)
 
 
 @contextmanager

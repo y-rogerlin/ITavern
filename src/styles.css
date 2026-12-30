@@ -59,6 +59,8 @@
 .thread-title .version, .thread-title .v-chat-live-state { flex: none; }
 .v-thread-sub { color: var(--text-3); font-size: 10.3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .v-thread-actions { display: flex; align-items: center; justify-content: flex-end; gap: 5px; flex: none; min-width: 0; }
+.v-thread-action-items { display: contents; }
+.v-mobile-actions-btn { display: none; }
 .v-preset-select { width: 150px; height: 26px; padding: 0 6px; font-size: 10.5px; flex: 0 1 150px; min-width: 80px; }
 .v-mobile-convs-btn { display: none; flex: none; color: var(--text); border-color: var(--line-2); background: var(--surface-canvas); padding: 4px 8px; }
 
@@ -870,10 +872,6 @@ body.glass-on #app .v-provider-picker {
   .v-composer .v-text-btn { min-width: 48px; min-height: 48px; padding: 0 10px; font-size: 12px; }
   .v-composer .send-btn, .v-composer #stop-btn { min-height: 48px; }
   #app .v-composer .v-composer-icon-btn { width: 48px; height: 48px; border-radius: 10px; }
-  #app .v-composer .v-reply-option { display: inline-flex; align-items: center; height: auto; min-height: 48px; padding: 6px 12px; line-height: 1.35; font-size: 12px; }
-  #app .v-composer .v-reply-options-icon { width: 48px; height: 48px; }
-  #app .v-composer .v-reply-options-retry { height: auto; min-height: 48px; padding: 0 12px; }
-
   .v-settings-drawer .icon-btn, .v-session-drawer .icon-btn { width: 48px; height: 48px; }
   .v-settings-drawer .btn, .v-session-drawer .btn { min-height: 48px; }
   .v-settings-drawer .input, .v-session-drawer .input, .v-session-drawer .select { height: 48px; font-size: 16px; }
@@ -898,6 +896,13 @@ body.glass-on #app .v-provider-picker {
   .v-appearance-view .setting-row input[type="range"]::-moz-range-thumb { width: 24px; height: 24px; }
 }
 
+/* Tablets keep the larger reply-option touch targets; phones use the compact scrolling row in ChatComposer. */
+@media (min-width: 600px) and (max-width: 839.98px) {
+  #app .v-composer .v-reply-option { display: inline-flex; align-items: center; height: auto; min-height: 48px; padding: 6px 12px; line-height: 1.35; font-size: 12px; }
+  #app .v-composer .v-reply-options-icon { width: 48px; height: 48px; }
+  #app .v-composer .v-reply-options-retry { height: auto; min-height: 48px; padding: 0 12px; }
+}
+
 @media (max-width: 760px) {
   .v-toast { padding: 6px 6px 6px 12px; }
   .v-settings-drawer, .v-session-drawer { width: 100%; max-width: none; }
@@ -919,6 +924,28 @@ body.glass-on #app .v-provider-picker {
   .v-settings-drawer .settings-feature-list .setting-switch-copy small { font-size: 11.5px; }
   .v-appearance-view .bg-options.bg-options-four { gap: 8px; }
   .v-appearance-view .bg-option-name { font-size: 11px; padding-left: 2px; padding-right: 2px; }
+}
+
+/* ---------- phone chat density (<600px): one-row header, compact overflow menu, composer-safe toast ---------- */
+@media (max-width: 599.98px) {
+  /* Drawer toggle, truncated title, fullscreen and overflow menu share a single row. */
+  .v-chat-layout .v-thread-head { min-height: 44px; padding: 4px 6px 4px 8px; gap: 4px; flex-wrap: nowrap; align-items: center; }
+  .v-chat-layout.is-fullscreen .v-thread-head { padding: 4px 6px; gap: 4px; }
+  .v-chat-layout .v-thread-head .v-thread-title-group { flex: 1 1 0; width: auto; min-width: 0; }
+  .v-chat-layout .v-thread-head .v-text-btn { min-width: 44px; min-height: 44px; height: 44px; padding: 0 8px; font-size: 12px; }
+  .v-chat-layout .v-thread-head .v-thread-actions { position: relative; flex: none; flex-wrap: nowrap; justify-content: flex-end; gap: 4px; padding-bottom: 0; min-width: 0; width: auto; }
+  .v-chat-layout .v-thread-head .v-thread-action-items { display: flex; align-items: center; gap: 4px; min-width: 0; }
+  .v-chat-layout .v-thread-head .v-thread-actions:not(.is-open) .v-thread-action-items > :not(.v-chat-fullscreen-toggle) { display: none; }
+  .v-chat-layout .v-thread-head .v-thread-actions .btn { min-width: 44px; min-height: 44px; height: 44px; padding: 0 9px; font-size: 12px; }
+  .v-chat-layout .v-thread-head .v-thread-actions .v-mobile-actions-btn { display: inline-flex; width: 44px; min-width: 44px; padding: 0; justify-content: center; font-size: 18px; line-height: 1; }
+  /* The open menu reuses the same controls (model source, context, backstage, settings) in one column below the header. */
+  .v-chat-layout .v-thread-head .v-thread-actions.is-open .v-thread-action-items { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: min(232px, calc(100vw - 24px)); max-height: calc(100dvh - 96px); overflow-y: auto; padding: 6px; background: var(--surface-panel); border: 1px solid var(--line-3); border-radius: 10px; box-shadow: 0 14px 36px rgba(0, 0, 0, .5); }
+  .v-chat-layout .v-thread-head .v-thread-actions.is-open .v-thread-action-items > .v-preset-select { display: block; flex: none; width: 100%; min-width: 0; height: 44px; font-size: 16px; }
+  .v-chat-layout .v-thread-head .v-thread-actions.is-open .v-thread-action-items > .btn { display: inline-flex; width: 100%; min-width: 0; justify-content: flex-start; padding: 0 10px; font-size: 12.5px; }
+  .v-chat-layout.is-fullscreen .v-thread-head .v-thread-actions.is-open .v-thread-action-items > .v-chat-action-secondary { display: none; }
+
+  /* Lift the toast above the measured composer; fallback keeps the previous offset outside chat. */
+  .v-toast { width: max-content; max-width: calc(100vw - 24px); bottom: calc(var(--v-composer-height, 18px) + 10px + env(safe-area-inset-bottom, 0px)); }
 }
 
 .inline-alert-help{display:inline-flex;align-items:center;margin-left:6px;color:var(--text-3);font-size:11px}

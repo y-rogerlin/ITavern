@@ -53,7 +53,7 @@ AUTH = legacy_auth.AuthGate(
     session_ttl=int(os.environ.get("LIN_TAVERN_SESSION_TTL", str(7 * 24 * 3600)) or 7 * 24 * 3600),
 )
 PING = "\u4e00"
-APP_VERSION = "1.17.1"
+APP_VERSION = "1.17.2"
 
 
 def _character_regex_payload(character_id: str) -> dict:
@@ -468,9 +468,9 @@ class Handler(BaseHTTPRequestHandler):
                 else:
                     health_ok = not AUTH.enabled or AUTH.is_authenticated(self)
                 if health_ok:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.1", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.2", "architecture": "normalized", "auth": "required" if AUTH.enabled else "disabled", "storage": REPO.stats(), "db": str(REPO.db_path)})
                 else:
-                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.1", "auth": "required"})
+                    self._json(200, {"ok": True, "app": "itavern", "version": "1.17.2", "auth": "required"})
                 return
             if path == "/login":
                 AUTH.handle_login_get(self); return
