@@ -937,9 +937,13 @@ body.glass-on #app .v-provider-picker {
   .v-chat-layout .v-thread-head .v-thread-action-items { display: flex; align-items: center; gap: 4px; min-width: 0; }
   .v-chat-layout .v-thread-head .v-thread-actions:not(.is-open) .v-thread-action-items > :not(.v-chat-fullscreen-toggle) { display: none; }
   .v-chat-layout .v-thread-head .v-thread-actions .btn { min-width: 44px; min-height: 44px; height: 44px; padding: 0 9px; font-size: 12px; }
-  .v-chat-layout .v-thread-head .v-thread-actions .v-mobile-actions-btn { display: inline-flex; width: 44px; min-width: 44px; padding: 0; justify-content: center; font-size: 18px; line-height: 1; }
-  /* The open menu reuses the same controls (model source, context, backstage, settings) in one column below the header. */
-  .v-chat-layout .v-thread-head .v-thread-actions.is-open .v-thread-action-items { position: absolute; top: calc(100% + 6px); right: 0; z-index: 30; display: flex; flex-direction: column; align-items: stretch; gap: 4px; width: min(232px, calc(100vw - 24px)); max-height: calc(100dvh - 96px); overflow-y: auto; padding: 6px; background: var(--surface-panel); border: 1px solid var(--line-3); border-radius: 10px; box-shadow: 0 14px 36px rgba(0, 0, 0, .5); }
+  .v-chat-layout .v-thread-head .v-thread-actions { order: 1; }
+  .v-chat-layout .v-thread-head .v-thread-title-group { order: 2; }
+  .v-chat-layout .v-thread-head .v-mobile-convs-btn { order: 0; }
+  .v-chat-layout .v-thread-head .v-thread-actions .v-mobile-actions-btn { display: inline-flex; width: 44px; min-width: 44px; padding: 0; justify-content: center; font-size: 18px; line-height: 1; border-color: var(--line-2); background: var(--surface-raised); }
+  /* Collapsed top-left menu: only the small trigger stays in the row; settings, model source and workspace controls open below it. */
+  .v-chat-layout .v-thread-head .v-thread-actions:not(.is-open) .v-thread-action-items > * { display: none; }
+  .v-chat-layout .v-thread-head .v-thread-actions.is-open .v-thread-action-items { position: absolute; top: calc(100% + 8px); left: 0; right: auto; z-index: 30; display: flex; flex-direction: column; align-items: stretch; gap: 3px; width: min(204px, calc(100vw - 88px)); max-height: calc(100dvh - 96px); overflow-y: auto; padding: 5px; background: var(--surface-panel); border: 1px solid var(--line-3); border-radius: 10px; box-shadow: 0 14px 36px rgba(0, 0, 0, .5); }
   .v-chat-layout .v-thread-head .v-thread-actions.is-open .v-thread-action-items > .v-preset-select { display: block; flex: none; width: 100%; min-width: 0; height: 44px; font-size: 16px; }
   .v-chat-layout .v-thread-head .v-thread-actions.is-open .v-thread-action-items > .btn { display: inline-flex; width: 100%; min-width: 0; justify-content: flex-start; padding: 0 10px; font-size: 12.5px; }
   .v-chat-layout.is-fullscreen .v-thread-head .v-thread-actions.is-open .v-thread-action-items > .v-chat-action-secondary { display: none; }

@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, watch } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue';
 import { useAppStore } from './stores/app';
 import { useSettingsStore } from './stores/settings';
 import { useCatalogStore } from './stores/catalog';
@@ -60,6 +60,8 @@ watch(() => [app.commandOpen, app.settingsOpen], () => {
 });
 function openConfig(tab: 'models' | 'presets' | 'configs') { app.configTab = tab; app.view = 'config'; }
 const importCount = computed(() => imports.rows.filter((r) => r.status === 'ready' || r.status === 'review' || r.status === 'error').length);
+const mobileNavOpen = ref(false);
+watch(() => app.view, () => { mobileNavOpen.value = false; });
 
 function onKey(e: KeyboardEvent) {
   const target = e.target as HTMLElement | null;
@@ -67,6 +69,7 @@ function onKey(e: KeyboardEvent) {
   const typing = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag) || target?.isContentEditable;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); app.commandOpen = !app.commandOpen; return; }
   if (e.key === 'Escape') {
+    if (mobileNavOpen.value) { mobileNavOpen.value = false; return; }
     if (app.commandOpen) { app.commandOpen = false; return; }
     if (app.settingsOpen) { app.settingsOpen = false; return; }
     if (app.view === 'chat' && chat.backstageOpen) { chat.backstageOpen = false; return; }
@@ -95,11 +98,12 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
   <div id="ui-bg" aria-hidden="true"></div>
   <div id="app" :class="{ 'is-chat-immersive': app.view === 'chat' && chat.fullscreen, 'is-chat-backstage': app.view === 'chat' && chat.backstageOpen }">
     <header class="topbar">
-      <button class="brand" type="button" title="ITavern · 对话工作台" @click="app.setView('chat')">
+      <button class="v-mobile-ws-toggle" type="button" data-testid="mobile-nav-toggle" aria-label="工作区导航" title="工作区导航" aria-haspopup="true" aria-controls="workspace-tabs" :aria-expanded="mobileNavOpen" @click="mobileNavOpen = !mobileNavOpen"><span aria-hidden="true">☰</span></button>
+      <button class="brand" type="button" title="ITavern · 对话工作台" @click="app.setView('chat'); mobileNavOpen = false">
         <span class="brand-name">ITavern</span>
       </button>
-      <nav class="ws-tabs" aria-label="工作区">
-        <button v-for="t in tabs" :key="t.id" class="ws-tab" :class="{ active: app.view === t.id }" :data-id="t.id" @click="app.setView(t.id)">
+      <nav id="workspace-tabs" class="ws-tabs" :class="{ 'is-mobile-open': mobileNavOpen }" aria-label="工作区">
+        <button v-for="t in tabs" :key="t.id" class="ws-tab" :class="{ active: app.view === t.id }" :data-id="t.id" @click="app.setView(t.id); mobileNavOpen = false">
           <span class="v-tab-glyph">{{ t.glyph }}</span><span>{{ t.label }}</span>
           <span v-if="t.id === 'import' && importCount" class="nav-count">{{ importCount }}</span>
         </button>
@@ -114,6 +118,7 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
         <button class="icon-btn" type="button" title="设置" aria-label="设置" @click="app.settingsOpen = true; app.settingsTab = 'data'">⚙</button>
       </div>
     </header>
+    <button v-if="mobileNavOpen" class="v-mobile-nav-scrim" type="button" aria-label="关闭工作区导航" @click="mobileNavOpen = false"></button>
     <main id="main">
       <div v-if="app.loading && !app.loaded" class="v-app-loading" role="status" aria-live="polite" data-testid="app-loading">
         <div class="v-app-loading-mark" aria-hidden="true">IT</div>
@@ -182,4 +187,21 @@ watch(() => plugins.stEnabled.length, (count) => { if (!count && app.view === 'c
 .v-catalog-loading { min-height: calc(100dvh - 54px); }
 .v-catalog-loading .foot-note { margin-top: 2px; }
 .v-offline-banner .btn { margin-left: 6px; vertical-align: middle; }
+
+/* Phone shell: workspace tabs fold into a compact top-left explorer instead of a clipped second header row. */
+.v-mobile-ws-toggle, .v-mobile-nav-scrim { display: none; }
+@media (max-width: 599.98px) {
+  .topbar { position: relative; z-index: 61; height: 48px; grid-template-columns: 44px minmax(0, 1fr); grid-template-areas: "menu actions"; align-items: center; }
+  .brand { display: none; }
+  .topbar-right { grid-area: actions; height: 48px; }
+  .v-mobile-ws-toggle { display: inline-grid; place-items: center; grid-area: menu; width: 44px; height: 44px; margin-left: 2px; padding: 0; border: 1px solid var(--line-2); border-radius: 10px; background: var(--surface-raised); color: var(--accent-hover); font-size: 19px; line-height: 1; }
+  .v-mobile-ws-toggle:focus-visible, .v-mobile-nav-scrim:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+  .topbar .ws-tabs { display: none; }
+  .topbar .ws-tabs.is-mobile-open { position: absolute; top: calc(100% + 5px); left: 6px; z-index: 65; display: flex; flex-direction: column; align-items: stretch; width: min(204px, calc(100vw - 24px)); height: auto; max-height: calc(100dvh - 68px); margin: 0; padding: 5px; overflow-y: auto; border: 1px solid var(--line-3); border-radius: 11px; background: var(--surface-panel); box-shadow: 0 14px 36px rgba(0, 0, 0, .52); }
+  .topbar .ws-tabs .ws-tab { flex: none; width: 100%; height: 42px; padding: 0 10px; justify-content: flex-start; gap: 8px; border-radius: 7px; font-size: 12.5px; }
+  .topbar .ws-tabs .ws-tab.active { background: var(--accent-wash); }
+  .topbar .ws-tabs .ws-tab.active::after { display: none; }
+  .topbar .ws-tabs .nav-count { margin-left: auto; }
+  .v-mobile-nav-scrim { display: block; position: fixed; inset: 48px 0 0; z-index: 50; width: 100%; height: calc(100dvh - 48px); padding: 0; border: 0; background: rgba(0, 0, 0, .24); }
+}
 </style>

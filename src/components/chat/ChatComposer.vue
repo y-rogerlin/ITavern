@@ -373,8 +373,21 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="v-composer-tools">
-        <button class="v-text-btn" type="button" :class="{ 'is-active': chat.authorNoteOn }" @click="chat.authorNoteOn = !chat.authorNoteOn">作者注</button>
-        <button class="v-text-btn" type="button" @click="chat.inspectorOpen = !chat.inspectorOpen">上下文</button>
+        <button class="v-text-btn v-composer-desktop-tool" type="button" :class="{ 'is-active': chat.authorNoteOn }" @click="chat.authorNoteOn = !chat.authorNoteOn">作者注</button>
+        <button class="v-text-btn v-composer-desktop-tool" type="button" @click="chat.inspectorOpen = !chat.inspectorOpen">上下文</button>
+        <details class="v-composer-fold">
+          <summary class="v-composer-icon-btn v-composer-fold-toggle" title="写作工具" aria-label="展开作者注与上下文工具">
+            <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 20h4L19 9l-4-4L4 16v4Z"/><path d="m13.5 6.5 4 4"/></svg>
+          </summary>
+          <div class="v-composer-fold-tray" role="group" aria-label="写作工具">
+            <button class="v-composer-icon-btn" type="button" :class="{ 'is-active': chat.authorNoteOn }" data-testid="composer-author-tool" aria-label="作者注" title="作者注" :aria-pressed="chat.authorNoteOn" @click="chat.authorNoteOn = !chat.authorNoteOn">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L8 18l-4 1 1-4Z"/></svg>
+            </button>
+            <button class="v-composer-icon-btn" type="button" :class="{ 'is-active': chat.inspectorOpen && !chat.fullscreen }" data-testid="composer-context-tool" aria-label="上下文" title="上下文" :aria-pressed="chat.inspectorOpen && !chat.fullscreen" @click="chat.inspectorOpen = !chat.inspectorOpen">
+              <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12Z"/><circle cx="12" cy="12" r="3"/></svg>
+            </button>
+          </div>
+        </details>
         <span class="v-composer-media-tools" role="group" aria-label="语音与媒体">
           <button
             type="button"
@@ -428,7 +441,9 @@ onBeforeUnmount(() => {
 .v-reply-options-icon:hover{color:var(--text-strong);border-color:var(--line);background:var(--surface-raised)}
 .v-composer-media-tools{display:inline-flex;align-items:center;gap:1px;margin-left:1px;padding-left:4px;border-left:1px solid var(--line)}
 .v-composer-icon-btn{display:inline-grid;place-items:center;width:28px;height:26px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text-2);cursor:pointer;transition:color .15s ease,background .15s ease,border-color .15s ease}
+.v-composer-fold{display:none}
 .v-composer-icon-btn:hover{color:var(--accent-hover);background:var(--surface-raised);border-color:var(--line)}
+.v-composer-icon-btn.is-active{color:var(--accent-hover);background:var(--accent-wash);border-color:var(--line-2)}
 .v-composer-icon-btn:active{transform:translateY(1px)}
 .v-composer-icon-btn:focus-visible{outline:2px solid var(--accent);outline-offset:1px}
 .v-composer-icon-btn.is-recording{color:#f2b3a8;background:rgba(192,62,53,.16);border-color:rgba(225,138,128,.45);animation:vComposerMicPulse 1.35s ease-in-out infinite}
@@ -469,5 +484,24 @@ onBeforeUnmount(() => {
   .v-reply-options-retry{height:44px;min-height:44px;padding:0 12px;font-size:11px}
   .v-reply-options-spacer{display:none}
   .v-reply-options-icon{width:44px;height:44px;font-size:16px}
+  /* Phone composer: one compact icon row; author note and context live in a folded tray. */
+  .v-composer-desktop-tool{display:none !important}
+  .v-context-count{display:none}
+  .v-composer-tools{flex-wrap:nowrap;gap:2px;padding-top:0;min-height:44px}
+  .v-composer-icon-btn{width:44px;height:44px;min-width:44px;border-radius:10px}
+  .v-composer-fold{display:block;position:relative;flex:none}
+  .v-composer-fold-toggle{list-style:none;cursor:pointer}
+  .v-composer-fold-toggle::-webkit-details-marker{display:none}
+  .v-composer-fold-toggle::marker{content:''}
+  .v-composer-fold[open] .v-composer-fold-toggle{color:var(--accent-hover);background:var(--accent-wash);border-color:var(--line-2)}
+  .v-composer-fold:not([open]) .v-composer-fold-tray{display:none}
+  .v-composer-fold[open] .v-composer-fold-tray{position:absolute;left:0;bottom:calc(100% + 7px);z-index:20;display:flex;align-items:center;gap:4px;padding:5px;border:1px solid var(--line-2);border-radius:12px;background:var(--surface-panel);box-shadow:0 10px 26px rgba(0,0,0,.48)}
+  .v-composer-fold-tray .v-composer-icon-btn{border-radius:9px}
+  .v-composer-media-tools{margin-left:0;padding-left:2px;gap:0}
+  .v-composer-spacer{flex:1 1 auto}
+  .v-composer-tools .send-btn,.v-composer-tools #stop-btn{min-width:68px;min-height:44px;height:44px;padding:0 12px}
+  .v-composer-textarea{min-height:40px;padding:2px 2px 0;max-height:140px}
+  .v-author-note{gap:6px !important}
+  .v-author-note .input{min-width:0}
 }
 </style>
