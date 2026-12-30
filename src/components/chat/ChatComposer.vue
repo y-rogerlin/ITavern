@@ -20,11 +20,15 @@ const drawCommand = computed(() => /^\/画(?:\s|$)/.test(chat.composer.trim()));
 
 const composerRoot = ref<HTMLElement | null>(null);
 let composerResizeObserver: ResizeObserver | null = null;
+const phoneComposer = ref(false);
+let phoneComposerQuery: MediaQueryList | null = null;
+function syncPhoneComposer(e?: MediaQueryListEvent) { phoneComposer.value = e ? e.matches : !!phoneComposerQuery?.matches; }
 function publishComposerHeight() {
   const height = composerRoot.value?.getBoundingClientRect().height || 0;
   if (height > 0) document.documentElement.style.setProperty('--v-composer-height', `${Math.round(height)}px`);
 }
 onMounted(() => {
+  phoneComposerQuery = window.matchMedia('(max-width: 599.98px)'); syncPhoneComposer(); phoneComposerQuery.addEventListener('change', syncPhoneComposer);
   publishComposerHeight();
   if (typeof ResizeObserver !== 'undefined' && composerRoot.value) {
     composerResizeObserver = new ResizeObserver(publishComposerHeight);
@@ -305,6 +309,7 @@ watch(() => media.jobs, (list) => {
   }
 }, { deep: true });
 onBeforeUnmount(() => {
+  phoneComposerQuery?.removeEventListener('change', syncPhoneComposer); phoneComposerQuery = null;
   alive = false;
   composerResizeObserver?.disconnect();
   composerResizeObserver = null;
@@ -337,12 +342,14 @@ onBeforeUnmount(() => {
       <button type="button" class="v-reply-options-icon" data-testid="reply-options-dismiss" title="收起选项" aria-label="收起回复选项" @click="replyOptions.clear()">×</button>
     </div>
     <div class="v-composer-inner">
+      <div class="v-composer-entry">
       <textarea
         id="composer-input"
         ref="composerInput"
         v-model="chat.composer"
         class="v-composer-textarea"
         rows="2"
+        :placeholder="phoneComposer ? '说点什么…' : undefined"
         aria-description="输入 /画 加画面描述可在回复内嵌生图"
         spellcheck="false"
         @select="rememberCaret"
@@ -351,6 +358,11 @@ onBeforeUnmount(() => {
         @input="rememberCaret"
         @keydown.enter.exact.prevent="manualSend"
       ></textarea>
+      <div class="v-composer-send-slot">
+        <button v-if="chat.isStreaming" id="stop-btn" class="btn btn-secondary btn-sm" type="button" @click="chat.stopGeneration()">停止生成</button>
+        <button v-else id="send-btn" class="btn btn-primary btn-sm send-btn" type="button" :disabled="!canSend" @click="manualSend">发送</button>
+      </div>
+      </div>
 
       <div v-if="recording || (!recording && sttBusy) || autoSendCountdown > 0 || drawCommand" class="v-composer-voicebar">
         <span v-if="recording" class="v-voice-chip is-recording" data-testid="voice-recording-state" role="status">
@@ -417,8 +429,6 @@ onBeforeUnmount(() => {
         <span class="mono dim v-context-count">≈ {{ count ? count.toLocaleString() : '—' }} / {{ windowSize.toLocaleString() }} tokens</span>
         <span v-if="!chat.contextData?.resolvedConfig || !(chat.contextData?.configId || chat.contextData?.directProviderId)" class="foot-note v-composer-off">当前会话未选择可用模型或配置</span>
         <span class="v-composer-spacer"></span>
-        <button v-if="chat.isStreaming" id="stop-btn" class="btn btn-secondary btn-sm" type="button" @click="chat.stopGeneration()">停止生成</button>
-        <button v-else id="send-btn" class="btn btn-primary btn-sm send-btn" type="button" :disabled="!canSend" @click="manualSend">发送</button>
       </div>
       <input ref="audioInput" type="file" accept="audio/*,video/webm" hidden data-testid="chat-media-audio-file" @change="onAudioPicked" />
     </div>
@@ -441,6 +451,7 @@ onBeforeUnmount(() => {
 .v-reply-options-icon:hover{color:var(--text-strong);border-color:var(--line);background:var(--surface-raised)}
 .v-composer-media-tools{display:inline-flex;align-items:center;gap:1px;margin-left:1px;padding-left:4px;border-left:1px solid var(--line)}
 .v-composer-icon-btn{display:inline-grid;place-items:center;width:28px;height:26px;padding:0;border:1px solid transparent;border-radius:8px;background:transparent;color:var(--text-2);cursor:pointer;transition:color .15s ease,background .15s ease,border-color .15s ease}
+.v-composer-entry,.v-composer-send-slot{display:contents}
 .v-composer-fold{display:none}
 .v-composer-icon-btn:hover{color:var(--accent-hover);background:var(--surface-raised);border-color:var(--line)}
 .v-composer-icon-btn.is-active{color:var(--accent-hover);background:var(--accent-wash);border-color:var(--line-2)}
@@ -490,6 +501,7 @@ onBeforeUnmount(() => {
   .v-composer-tools{flex-wrap:nowrap;gap:2px;padding-top:0;min-height:44px}
   .v-composer-icon-btn{width:44px;height:44px;min-width:44px;border-radius:10px}
   .v-composer-fold{display:block;position:relative;flex:none}
+  .v-composer-fold-toggle,.v-composer-icon-btn,.v-composer-send-slot .btn{-webkit-tap-highlight-color:transparent}
   .v-composer-fold-toggle{list-style:none;cursor:pointer}
   .v-composer-fold-toggle::-webkit-details-marker{display:none}
   .v-composer-fold-toggle::marker{content:''}
@@ -500,7 +512,16 @@ onBeforeUnmount(() => {
   .v-composer-media-tools{margin-left:0;padding-left:2px;gap:0}
   .v-composer-spacer{flex:1 1 auto}
   .v-composer-tools .send-btn,.v-composer-tools #stop-btn{min-width:68px;min-height:44px;height:44px;padding:0 12px}
-  .v-composer-textarea{min-height:40px;padding:2px 2px 0;max-height:140px}
+  .v-composer-entry{display:flex;align-items:flex-end;gap:6px}
+  .v-composer-send-slot{display:flex;align-items:flex-end;flex:none}
+  .v-composer-textarea{flex:1 1 0;min-width:0;min-height:46px;padding:10px 4px 8px;max-height:140px}
+  .v-composer-textarea::placeholder{color:var(--text-3);opacity:.92}
+  .v-composer-send-slot .btn{min-width:52px;min-height:44px;height:44px;padding:0 10px;border-radius:10px;font-size:13px}
+  .v-composer-tools{min-height:44px;margin-top:2px;padding-top:2px;border-top:1px solid var(--line);gap:0}
+  .v-composer-media-tools{order:1;flex-direction:row-reverse;padding-left:0;border-left:0}
+  .v-composer-media-tools .v-composer-icon-btn+.v-composer-icon-btn{border-left:1px solid var(--line);border-radius:0 9px 9px 0;margin-left:1px;padding-left:2px}
+  .v-composer-fold{order:2;padding-left:3px;border-left:1px solid var(--line);margin-left:1px}
+  .v-composer-tools .v-composer-spacer{order:4}
   .v-author-note{gap:6px !important}
   .v-author-note .input{min-width:0}
 }

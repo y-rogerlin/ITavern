@@ -1,6 +1,6 @@
 {
   "name": "lin-tavern",
-  "version": "1.17.3",
+  "version": "1.17.4",
   "private": true,
   "description": "ITavern — local-first AI roleplay and writing workbench with typed multi-model media, optional Stage plugin and isolated SillyTavern compatibility layer",
   "engines": {

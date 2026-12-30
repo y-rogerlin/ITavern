@@ -109,7 +109,9 @@ async function probeTip(page, btn, label, { tap = false, close } = {}) {
 
 async function goView(page, id, { tap = false } = {}) {
   const tab = page.locator(`.ws-tab[data-id="${id}"]`);
-  if (tap) await tab.tap(); else await tab.click();
+  if (tap && (page.viewportSize()?.width || 1440) <= 599.98) {
+    await page.locator('[data-testid="mobile-nav-toggle"]').tap(); await page.waitForSelector('.ws-tabs.is-mobile-open'); await tab.tap();
+  } else if (tap) await tab.tap(); else await tab.click();
   await page.waitForFunction((view) => window.__itavern?.app?.view === view, id, { timeout: 8000 });
   await sleep(120);
 }
@@ -448,7 +450,7 @@ async function main() {
 
     await goView(mp, 'chat', { tap: true });
     await mp.waitForFunction((id) => window.__itavern.session.activeId === id, session.id, { timeout: 9000 }).catch(async () => { await mp.evaluate(async (id) => { await window.__itavern.chat.switchConversation(id); }, session.id); await mp.waitForFunction((id) => window.__itavern.session.activeId === id, session.id, { timeout: 9000 }); });
-    await mp.locator('[data-testid="chat-backstage-toggle"]').tap();
+    await mp.locator('[data-testid="chat-more-actions"]').tap(); await mp.waitForSelector('#thread-actions-panel [data-testid="chat-backstage-toggle"]'); await mp.locator('[data-testid="chat-backstage-toggle"]').tap();
     const mbs = mp.locator('[data-testid="chat-backstage"]'); await mbs.waitFor({ state: 'visible' });
     await visit('mobile backstage budget', mbs.locator('.v-chat-bs-budget .help-tip-btn'), mbs.locator('.v-chat-bs-head h2'));
     await mbs.locator('[data-tab="media"]').tap();
